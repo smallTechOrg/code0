@@ -193,7 +193,7 @@ def mcp_config(build_id: str, token: str, settings: Settings | None = None,
     if extra_env:
         env.update(extra_env)
     return {"mcpServers": {"code0": {"command": python or sys.executable,
-                                     "args": ["-m", "code0.askbridge"], "env": env}}}
+                                     "args": ["-P", "-m", "code0.askbridge"], "env": env}}}
 
 
 # ---- process helpers ---------------------------------------------------------------------------

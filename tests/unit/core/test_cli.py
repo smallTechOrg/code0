@@ -80,7 +80,7 @@ def test_discover_harness_dir(tmp_path, monkeypatch):
 def test_mcp_config_document():
     doc = cli.mcp_config("b_x", "tok", settings(port=8001, answer_timeout_min=30), python="/py")
     server = doc["mcpServers"]["code0"]
-    assert server["command"] == "/py" and server["args"] == ["-m", "code0.askbridge"]
+    assert server["command"] == "/py" and server["args"] == ["-P", "-m", "code0.askbridge"]
     assert server["env"] == {"CODE0_API_URL": "http://127.0.0.1:8001", "CODE0_BUILD_ID": "b_x",
                              "CODE0_BUILD_TOKEN": "tok", "CODE0_ANSWER_TIMEOUT_MIN": "30.0"}
 
@@ -417,3 +417,31 @@ def test_real_cli_says_ok(real_claude_bin, tmp_path):
     res = cli.run_json("Reply with exactly: OK", argv=cli.intake_argv(get_settings()),
                        cwd=tmp_path, env=cli.child_env("smalltech"), kind="spike")
     assert res.ok and res.result_text.strip() == "OK"
+
+
+def test_mcp_config_bridge_cannot_be_shadowed_by_workspace_package(tmp_path):
+    """The CLI starts the bridge with cwd = the build workspace; a generated ``code0/`` there must not win."""
+    fake = tmp_path / "code0" / "askbridge"
+    fake.mkdir(parents=True)
+    (tmp_path / "code0" / "__init__.py").write_text("")
+    (fake / "__init__.py").write_text("")
+    (fake / "__main__.py").write_text("print('SHADOWED')\n")
+    server = cli.mcp_config("b_x", "tok", settings(port=8001))["mcpServers"]["code0"]
+    argv = [server["command"], *server["args"]]
+    env = {**os.environ, **server["env"]}
+    env.pop("PYTHONPATH", None)
+
+    # negative control: the old `-m` form really is shadowed from this cwd
+    unsafe = subprocess.run([sys.executable, "-m", "code0.askbridge"], cwd=tmp_path, env=env,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert "SHADOWED" in unsafe.stdout
+
+    # the configured command resolves the real package and starts the real bridge (exits on stdin EOF)
+    flags = server["args"][:server["args"].index("-m")]
+    probe = subprocess.run([server["command"], *flags, "-c", "import code0.askbridge.__main__ as m; print(m.__file__)"],
+                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+    assert probe.returncode == 0, probe.stderr
+    assert Path(probe.stdout.strip()).resolve() == (Path(cli.__file__).resolve().parents[1] / "askbridge" / "__main__.py")
+    real = subprocess.run(argv, cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=30)
+    assert "SHADOWED" not in real.stdout

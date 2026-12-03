@@ -240,11 +240,13 @@ RUN MANIFEST (mandatory) — commit `code0.json` at the repo root:
   {"version": 1, "kind": "asgi" | "wsgi", "app": "<module>:<attribute>", "health_path": "/"}
   code0 runs `uv sync --frozen` then starts the app itself; do not rely on any other start script.
   health_path is relative to the base path and must return HTTP 200 without login.
+  No other keys in code0.json. pyproject.toml and uv.lock must be regular committed files (no symlinks).
 
 HOW TO WORK
 - Follow the zero-shot-harness build doctrine for everything else (spec → scaffold → phases → gates).
 - Git: commit locally on `main` after the scaffold and after every phase (`git commit -m "phase-N: …"`).
   There is NO remote: skip push, branches-for-PR and `gh pr create` — they are not failures.
+  Finish with HEAD on `main` and everything committed.
 - Questions: the person may be away. Only when a decision truly blocks you and no safe default exists,
   call the tool mcp__code0__ask_user (1–4 multi-select questions, each with a default). It may take
   minutes to return; wait for it. It returns the answers, or the defaults when nobody answered — treat
@@ -309,7 +311,7 @@ A heartbeat thread updates `builds.heartbeat_at` every 30 s and polls `builds.ca
 ## 5. Question round-trip (headless session → UI → answer)
 
 **Decided: mechanism (a) for in-build questions** — an MCP tool `ask_user` served by a **stdio MCP bridge**
-(`python -m code0.askbridge`, `mcp` SDK) that the CLI launches from `.code0/mcp.json`; the bridge talks to
+(`python -P -m code0.askbridge`, `mcp` SDK; `-P` keeps the build workspace — the CLI's cwd — off `sys.path`, so a generated `code0/` package cannot shadow the bridge) that the CLI launches from `.code0/mcp.json`; the bridge talks to
 code0's internal HTTP API by short polling. Combined with **(c) for intake** (§3) and
 `--disallowedTools AskUserQuestion`.
 
@@ -322,7 +324,7 @@ undocumented `updatedInput` semantics for that tool — kept only as the spike f
 
 `.code0/mcp.json`:
 ```json
-{"mcpServers": {"code0": {"command": "<sys.executable>", "args": ["-m", "code0.askbridge"],
+{"mcpServers": {"code0": {"command": "<sys.executable>", "args": ["-P", "-m", "code0.askbridge"],
   "env": {"CODE0_API_URL": "http://127.0.0.1:8001", "CODE0_BUILD_ID": "<id>",
           "CODE0_BUILD_TOKEN": "<per-build random token>", "CODE0_ANSWER_TIMEOUT_MIN": "30"}}}}
 ```
@@ -373,7 +375,7 @@ by suffix (`zero-shot-harness:spec-writer` and `spec-writer` both match).
 | 5 | … ~ `code-generator` otherwise | `subagent` "Slice k: <description>" (k = count so far) |
 | 6 | … ~ `qa-auditor` | `stage` `gate` "Checking quality" (once per phase) + `subagent` "Review: <description>" |
 | 7 | any other Task/Agent | `subagent` "<subagent_type>: <description>" |
-| 8 | `tool_use` `Bash` whose `command` matches `(?i)\b(pytest|alembic (upgrade|current)|playwright|ruff check|mypy)\b` | none; remember `id` as pending gate |
+| 8 | `tool_use` `Bash` whose `command` matches `(?i)\b(pytest|alembic (upgrade|current)|playwright|ruff check|mypy)\b` and not rule 10's `\bgit commit\b` (a commit message may name a tool) | none; remember `id` as pending gate |
 | 9 | `user` `tool_result` for a pending gate id | `gate_pass` if `is_error` is false and the text has no `\b\d+ (failed|errors?)\b`; else `gate_fail`. Title from the summary line: `Tests: 23 passed`, `Tests failed: 2 failed, 21 passed`, `Migrations applied`, else `Check passed/failed: <cmd ≤ 60>` |
 | 10 | `tool_use` `Bash` matching `\bgit commit\b` | pending commit |
 | 11 | `tool_result` for a pending commit, not error | `commit` "Committed: <message ≤ 100>" (message from `-m "…"` or the `[main abc1234] msg` output line) → triggers checkpoint |

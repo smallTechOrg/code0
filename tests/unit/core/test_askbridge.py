@@ -23,7 +23,7 @@ async def _session(env_extra, action):
 
     env = dict(os.environ)
     env.update(env_extra)
-    params = StdioServerParameters(command=sys.executable, args=["-m", "code0.askbridge"], env=env)
+    params = StdioServerParameters(command=sys.executable, args=["-P", "-m", "code0.askbridge"], env=env)
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -88,7 +88,7 @@ async def test_tool_advertises_the_ask_user_input_schema():
     assert question["default"]["minItems"] == 1
 
 
-async def test_http_mode_not_yet_is_tool_error():
+async def test_http_mode_without_settings_is_tool_error():
     env = {k: v for k, v in os.environ.items() if not k.startswith("CODE0_ASKBRIDGE")}
     os_env = os.environ.copy()
     try:
@@ -97,7 +97,7 @@ async def test_http_mode_not_yet_is_tool_error():
     finally:
         os.environ.clear()
         os.environ.update(os_env)
-    assert is_error and "1B" in text
+    assert is_error and "not configured" in text and "CODE0_API_URL" in text
     assert env is not None
 
 

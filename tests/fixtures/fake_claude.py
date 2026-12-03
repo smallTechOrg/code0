@@ -16,6 +16,13 @@ Env:
     directives ``{"_sleep": s}``, ``{"_exit": n}``, ``{"_stderr": "text"}`` and
     ``{"_ask_user": {...tool input...}}`` — the last starts server ``code0`` from ``--mcp-config``,
     calls the real ``ask_user`` tool over MCP stdio and prints matching ``tool_use``/``tool_result``.
+    Workspace directives (slice 1B — act on the cwd for real, then print matching
+    ``tool_use``/``tool_result`` lines): ``{"_write": {"file_path": "rel", "content": "…"}}``
+    (a ``Write``), ``{"_copy_fixture": "dir"}`` (copies a directory's files into the cwd, path
+    relative to the scenario file, else to ``tests/fixtures``; no lines printed) and ``{"_commit": "message"}`` (a ``Bash``
+    ``git add -A && git commit -m …`` with git's real output). ``{{now+N}}`` in a line becomes the
+    epoch second N seconds from now.
+  * a directory also matches ``call_<k>.jsonl`` (stream scenarios that differ per call).
 - ``FAKE_CLAUDE_SCENARIO_RESUME`` — used instead when ``--resume <id>`` is passed.
 - ``FAKE_CLAUDE_RECORD=<file>`` — appends ``{"argv": [...], "stdin": "..."}`` per call.
 - No scenario: replies ``OK`` (json) or init + success result (stream-json).
@@ -66,7 +73,7 @@ def _record(argv: list[str], prompt: str) -> int:
 
 
 def _pick_from_dir(d: Path, call_no: int, prompt: str) -> Path | None:
-    candidates = [d / f"call_{call_no}.json"]
+    candidates = [d / f"call_{call_no}.json", d / f"call_{call_no}.jsonl"]
     m = re.search(r"This is round (\d+)", prompt)
     if m:
         candidates.append(d / f"round_{m.group(1)}.json")
@@ -115,6 +122,42 @@ async def _call_ask_user(server: dict, tool_input: dict) -> tuple[str, bool]:
     return text, bool(result.is_error)
 
 
+_NOW_RE = re.compile(r"\{\{now\+(\d+)\}\}")
+
+
+def _now_plus(raw: str) -> str:
+    return _NOW_RE.sub(lambda m: str(int(time.time()) + int(m.group(1))), raw)
+
+
+def _tool_pair(tid: str, name: str, tool_input: dict, text: str, is_error: bool = False) -> None:
+    _emit({"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION_ID,
+           "message": {"role": "assistant", "content": [
+               {"type": "tool_use", "id": tid, "name": name, "input": tool_input}]}})
+    _emit({"type": "user", "parent_tool_use_id": None, "session_id": SESSION_ID,
+           "message": {"role": "user", "content": [
+               {"type": "tool_result", "tool_use_id": tid, "is_error": is_error,
+                "content": [{"type": "text", "text": text}]}]}})
+
+
+def _copy_fixture(src: Path) -> None:
+    import shutil
+
+    skip = shutil.ignore_patterns(".venv", "data", "__pycache__", ".git")
+    shutil.copytree(src, Path.cwd(), dirs_exist_ok=True, ignore=skip)
+
+
+def _commit(message: str) -> tuple[str, bool]:
+    import subprocess
+
+    out = []
+    for args in (["git", "add", "-A"], ["git", "commit", "-m", message]):
+        r = subprocess.run(args, capture_output=True, text=True)
+        out.append(r.stdout + r.stderr)
+        if r.returncode != 0:
+            return "".join(out), True
+    return "".join(out), False
+
+
 def _stream_mode(path: Path | None, argv: list[str]) -> int:
     if path is None:
         _emit({"type": "system", "subtype": "init", "session_id": SESSION_ID, "model": "fake",
@@ -125,6 +168,7 @@ def _stream_mode(path: Path | None, argv: list[str]) -> int:
     for raw in path.read_text().splitlines():
         if not raw.strip():
             continue
+        raw = _now_plus(raw)
         try:
             obj = json.loads(raw)
         except ValueError:
@@ -139,6 +183,25 @@ def _stream_mode(path: Path | None, argv: list[str]) -> int:
         elif "_stderr" in obj:
             sys.stderr.write(str(obj["_stderr"]) + "\n")
             sys.stderr.flush()
+        elif "_write" in obj:
+            tool_n += 1
+            spec = obj["_write"]
+            target = Path.cwd() / spec["file_path"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(spec.get("content", ""))
+            _tool_pair(f"toolu_fake_{tool_n:04d}", "Write",
+                       {"file_path": str(target), "content": spec.get("content", "")},
+                       f"File created successfully at: {target}")
+        elif "_copy_fixture" in obj:
+            rel = obj["_copy_fixture"]
+            src = path.parent / rel
+            _copy_fixture((src if src.is_dir() else Path(__file__).resolve().parent / rel).resolve())
+        elif "_commit" in obj:
+            tool_n += 1
+            text, is_error = _commit(str(obj["_commit"]))
+            _tool_pair(f"toolu_fake_{tool_n:04d}", "Bash",
+                       {"command": f"git add -A && git commit -m {json.dumps(obj['_commit'])}",
+                        "description": "Commit"}, text, is_error)
         elif "_ask_user" in obj:
             tool_n += 1
             tid = f"toolu_fake_{tool_n:04d}"
