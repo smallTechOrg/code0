@@ -22,7 +22,7 @@ the single place that spawns it). Model names are env-configurable (`CODE0_INTAK
 | 13 | Human-in-the-loop | "needs you" cards (intake rounds and in-build `ask_user`), with timeout → lowest-risk default | person is often away; must never block forever |
 | 10 | MCP | `ask_user` tool served to the build session by a stdio MCP bridge | the only reliable way to get a blocking question out of `claude -p` |
 | 12 | Exception handling & recovery | usage-limit pause/auto-resume, transient retry, demo repair resumes, failure taxonomy | Pro quota is finite; long runs fail in known ways |
-| 18 | Guardrails | intake JSON schema validation + one repair; run-manifest validation; `--disallowedTools AskUserQuestion`; strict MCP config; `ANTHROPIC_API_KEY` stripped from the child env | untrusted model output drives UI and process launch |
+| 18 | Guardrails | intake JSON schema validation + one repair; run-manifest validation; `--disallowedTools AskUserQuestion`; strict MCP config; `ANTHROPIC_API_KEY` and every `CODE0_*` variable stripped from the child env (§4.2) | untrusted model output drives UI and process launch |
 | 19 | Evaluation & monitoring | rule-based highlights, `claude_call` / `highlight` structured logs, raw stream log kept in storage | the user sees progress without transcripts; operators can audit |
 
 Considered and rejected:
@@ -106,6 +106,9 @@ BriefReply:
   assumptions: list[str]             # every "Assumed:" decision, incl. timed-out answers
 ```
 
+> **Amended by the scaffold spike (2026-12-03):** the "Length limits" rule line was added to the template
+> after a real round-1 reply had a 229-character `ack` and failed validation; the schema limits are unchanged.
+
 Invalid reply → one repair call (`prompts/intake_repair.md`: the validation error + "reply with only the
 JSON object") → still invalid → card status `error` with Retry.
 
@@ -128,6 +131,8 @@ RULES
 - This is round {{round}}. Ask at least {{min_rounds}} rounds in total and at most {{max_rounds}}.
 - Every question and every option must be specific to THIS idea. Generic options are a failure.
 - 2–4 questions per round, 2–5 options each, each option = short label + one-line description.
+- Length limits (hard): ack ≤ 200 characters (one short sentence), question text ≤ 200, option label ≤ 60,
+  option description ≤ 140; brief title ≤ 60, phase1_path ≤ 400.
 - Mark the lowest-risk, most typical choice(s) of each question with "default": true.
 - Each round covers a NEW dimension: what it works on & produces → who uses it and how → feature depth →
   edge cases & errors → data & privacy → anything left that would change Phase 1. Never repeat covered ground.
@@ -159,9 +164,15 @@ containing `.code0/` and `.env`. The Claude session's cwd is this directory. No 
   `OwnerLoginProvider`: returns `{"CLAUDE_CODE_OAUTH_TOKEN": <value>}` if set in code0's env (cloud),
   else `{}` (local: the logged-in CLI's own credentials). Per-tenant providers come in Phase 4.
 - The child env is code0's env **minus `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_API_KEY`**
-  (so the subscription is always used), plus the provider env, plus
+  (so the subscription is always used) **and minus every `CODE0_*` variable** — code0's own config,
+  including its secrets `CODE0_SESSION_SECRET`, `CODE0_ZER0_CLIENT_SECRET` and the database URLs
+  (`CODE0_DATABASE_URL`, `CODE0_TEST_DATABASE_URL`), which the `bypassPermissions` session and
+  everything it runs must never see; neither can be re-added by a caller. Plus the provider env
+  (`CLAUDE_CODE_OAUTH_TOKEN` is kept: it is the CLI's own auth), plus
   `MCP_TOOL_TIMEOUT=(CODE0_ANSWER_TIMEOUT_MIN + 10) * 60000`, `DISABLE_AUTOUPDATER=1`,
-  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The ask bridge does not inherit its settings: it gets
+  exactly `CODE0_API_URL` (from `CODE0_INTERNAL_URL`), `CODE0_BUILD_ID`, `CODE0_BUILD_TOKEN` and
+  `CODE0_ANSWER_TIMEOUT_MIN` through the `env` block of `.code0/mcp.json` (§5).
 
 ### 4.3 Build call (kind `build`, `resume`, `repair`)
 
@@ -172,14 +183,19 @@ claude -p                                   # prompt on stdin
   --disallowedTools AskUserQuestion
   --mcp-config .code0/mcp.json --strict-mcp-config
   [--model $CODE0_BUILD_MODEL]              # empty = CLI default for the Pro plan
+  [--plugin-dir <harness dir>]               # slash mode (§4.3, §9)
   [--resume <claude_session_id>]            # resume / repair / after-limit
 cwd: workspace; process group of its own (start_new_session) so cancel kills the whole tree,
-including any dev server the harness launched.
+including any dev server the harness launched; `cli.run_stream` also terminates the group when the
+session ends (normally, or because a line callback raised), so nothing it started outlives it.
 ```
 
 Harness invocation (`CODE0_HARNESS_MODE`):
-- `slash` (default): the prompt's first line is `/zero-shot-harness:build` followed by the rendered
-  `build.md` body as its arguments. The plugin is the user-installed one locally; baked into the image in Phase 2.
+- `slash` (default): the prompt's first line is `/zero-shot-harness:zero-shot-build` followed by the
+  rendered `build.md` body as its arguments, and the build argv adds `--plugin-dir <harness dir>`
+  (`CODE0_HARNESS_DIR`, else auto-discovered from `~/.claude/plugins/installed_plugins.json`) so the plugin
+  loads in the build workspace even when it is installed project-scoped (spike result, §9). Baked into the
+  image in Phase 2.
 - `skillfile` (fallback if the spike shows the slash command is unavailable in `-p`): the first line is
   `Read {{CODE0_HARNESS_DIR}}/skills/zero-shot-build/SKILL.md and act as its ROOT SESSION for the build below.`
 
@@ -267,7 +283,7 @@ def run_build(build_id):
                 problem = manifest.check(ws)              # code0.json present + valid
                 if not problem:
                     checkpoint.snapshot(ws, build_id)     # git bundle → storage
-                    v = demos.launcher.verify_snapshot(build_id, ws)
+                    v = demos.launcher.verify_snapshot(build_id, storage)
                     if v.ok: return succeed(build_id)     # demo_status=ready, highlights demo_ready + done
                     problem = v.reason, v.log_tail
                 if repairs < 2:
@@ -324,7 +340,10 @@ result (text, JSON): {"answers": [{"question": "...", "selected": ["..."], "othe
 ```
 
 Flow:
-1. Bridge validates input (bad input → tool error text explaining the schema, so the model retries).
+1. Bridge validates input (bad input → tool error text explaining the schema, so the model retries):
+   the failing fields plus the input summary above (`questions.ask_user_input_problem`). The tool is
+   registered with untyped parameters and `AskUserInput`'s JSON schema as its input schema, so the
+   `mcp` SDK never answers with its own raw validation text.
 2. `POST /internal/builds/{id}/questions` (Bearer build token) → server creates `question_cards`
    (source `build`, `deadline_at = now + timeout`), sets build `waiting`, writes `needs_you` highlight.
 3. Bridge polls `GET /internal/builds/{id}/questions/{card_id}` every 2 s until `answered` | `assumed`.
@@ -422,11 +441,51 @@ and a fresh session on the checkpointed repo (`interrupted`, `crashed`).
 
 ## 9. Spike results (recorded by the scaffold gate)
 
-The scaffold builder replaces this paragraph with the observed facts from `scripts/spike_cli.py`:
-CLI version; whether `--tools ""` is accepted; the exact `system/init` keys (`slash_commands`,
-`plugins`, `mcp_servers`, `model`); the effective `ask_user` block that survived (≥ 75 s) and the
-`MCP_TOOL_TIMEOUT` used; whether sub-agent messages carry `parent_tool_use_id` in `--verbose` streams;
-the chosen `CODE0_HARNESS_MODE`. Until then the defaults above apply.
+Observed on 2026-12-03 by `uv run python scripts/spike_cli.py` (all four `SPIKE … PASS`), owner's Pro
+login, no API key in the env. Fixtures: `tests/fixtures/streams/spike_ask_user.jsonl`,
+`tests/fixtures/intake/spike_round.json` (session ids → `REDACTED`, local paths → `~`/`<redacted>`).
+
+- **CLI version:** `2.1.331 (Claude Code)`. Default model for `-p` on this Pro login: `claude-opus-5-5`;
+  `--model sonnet` resolves to `claude-sonnet-5-5`.
+- **`--tools ""` is accepted** (init `tools: []`, the call succeeds) → intake uses it; the
+  `--disallowedTools …` fallback is kept in `cli.intake_argv(tools_flag=False)` but unused.
+- **`system/init` keys:** `additional_directories, agents, analytics_disabled, apiKeySource,
+  capabilities, claude_code_version, cwd, fast_mode_disabled_reason, fast_mode_state, mcp_servers,
+  memory_paths, messaging_socket_path, model, original_cwd, output_style, per_turn_effort_active,
+  permissionMode, plugins, product_feedback_disabled, sandbox_enabled, served_by_anthropic, session_id,
+  skills, slash_commands, subtype, terminal_slash_commands, tools, type, ultrathink_available,
+  ultrathink_typed_raises, uuid, view_mode`. `plugins` is a list of `{name, path, source[, version]}`;
+  `mcp_servers` is `[{"name": "code0", "status": "connected", "source": "dynamic"}]`; `agents` lists
+  plugin agents as `zero-shot-harness:spec-writer` etc.; `apiKeySource` was `"none"`.
+- **ask_user (mechanism (a)) works:** the tool blocked **75.1 s** and returned normally; the model replied
+  exactly `blue`. `MCP_TOOL_TIMEOUT` used: `2400000` ms (= (`CODE0_ANSWER_TIMEOUT_MIN` 30 + 10) min).
+  Shape notes for 1B: (1) MCP tools are **deferred** — the model first calls the built-in `ToolSearch`
+  (`{"query": "select:mcp__code0__ask_user"}`) and only then `mcp__code0__ask_user`; (2) while the tool
+  blocks, the stream emits `{"type": "tool_progress", "parent_tool_use_id": "<the tool_use id>", …}`
+  events — they are NOT sub-agent messages; (3) the bridge must register the tool with
+  `structured_output=False` (mcp SDK 2.x), otherwise the CLI shows the result wrapped as
+  `{"result": "<json string>"}`. The `mcp` SDK resolved is **2.3.0** (`mcp.server.mcpserver.MCPServer`;
+  FastMCP is gone in 2.x; deliberate tool errors must raise `ToolError` to reach the model).
+- **`parent_tool_use_id`:** present (null) on every top-level `assistant`/`user` event in `--verbose`
+  streams; a non-null value on a sub-agent message was not observed (the spike spawns no sub-agent).
+  §6 keeps "non-null `parent_tool_use_id` on assistant/user = sub-agent message" as > **Assumed:**;
+  1B must ignore `tool_progress` events for that rule.
+- **Harness:** the plugin is installed **project-scoped** to the code0 repo
+  (`~/.claude/plugins/installed_plugins.json`, `scope: project`), so in a build workspace
+  (`data/workspaces/<id>/`, its own git repo) it is NOT loaded by default (init `plugins` lacked it).
+  Passing **`--plugin-dir <plugin dir>`** loads it in any cwd: init then lists plugin
+  `zero-shot-harness` (source `zero-shot-harness@inline`), slash commands
+  `zero-shot-harness:zero-shot-build`, `…:zero-shot-fix`, `…:zero-shot-sync`, and the four harness agents.
+  The build slash command is **`/zero-shot-harness:zero-shot-build`** (not `…:build`).
+- **Chosen `CODE0_HARNESS_MODE`: `slash`**, with `cli.build_argv` adding `--plugin-dir` =
+  `CODE0_HARNESS_DIR`, or — when unset — the `installPath` auto-discovered from
+  `~/.claude/plugins/installed_plugins.json` (`cli.discover_harness_dir()`). `skillfile` stays as the
+  fallback. Phase 2's image sets `CODE0_HARNESS_DIR` to the baked-in plugin.
+- **Rate-limit events:** every call emits `{"type": "rate_limit_event", "rate_limit_info": {"status":
+  "allowed", "resetsAt": <epoch s>, "rateLimitType": "five_hour", "overageStatus": "rejected",
+  "unifiedWindows": {…}}}`. Only `status` drives §7 (an `overageStatus` of `rejected` is normal on Pro).
+- **Intake prompt:** a real round-1 reply had a 229-char `ack`; the "Length limits" rule line was added to
+  the §3 template, after which the reply validated (4 questions, 3–5 options each).
 
 ## 10. Observability
 

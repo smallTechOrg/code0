@@ -1,21 +1,29 @@
 [project]
-name = "ontheroad"
+name = "code0"
 version = "0.1.0"
-description = "On The Road — steer coding agents from your phone"
+description = "code0 — smallTech's build agent (Zer0 line): idea -> intake -> autonomous harness build -> live demo"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
-    "aiosqlite>=0.20",
     "httpx>=0.27",
-    "websockets>=13",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.4",
+    "sqlalchemy>=2.0.30",
+    "psycopg[binary]>=3.2",
+    "alembic>=1.13",
+    "mcp>=2.3",
+    "pyjwt[crypto]>=2.9",
+    "itsdangerous>=2.2",
+    "python-multipart>=0.0.9",
 ]
 
 [dependency-groups]
 dev = [
-    "playwright>=1.62.0",
     "pytest>=8",
     "pytest-asyncio>=0.24",
+    "pytest-timeout>=2.3",
+    "playwright>=1.47",
 ]
 
 [build-system]
@@ -23,8 +31,16 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/ontheroad"]
+packages = ["src/code0"]
 
 [tool.pytest.ini_options]
+# importlib: same-named test files in different tests/unit/<area>/ dirs (no __init__.py) must not clash
+addopts = "--import-mode=importlib"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+timeout = 120
+markers = [
+    "real_claude: runs the real claude CLI (needs CODE0_REAL_CLAUDE=1)",
+    "real_e2e: the long real end-to-end build (needs CODE0_REAL_E2E=1)",
+]

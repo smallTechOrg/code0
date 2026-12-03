@@ -30,7 +30,7 @@ whether the worker is a local process or a cloud job.
 | App factory | `main.py` | `create_app()`: logging, error handlers, request-log middleware, routers, lifespan starting each slice's `start(app)`/`stop(app)` |
 | Config | `config.py` | `Settings` (env prefix `CODE0_`, `.env`), validation (dev login only in local), `get_settings()` / `reset_settings()` |
 | DB | `db/engine.py`, `db/models.py`, `db/migrations/` | engine + `session_scope()` (reset seam for tests), ORM models for all tables in spec/data.md, Alembic |
-| Event log | `events.py` | `append(session, build_id, kind, title, detail) -> Event` (row-locks the build, `last_seq+1`), `since(session, build_id, seq, limit)`; logs `event=highlight` |
+| Event log | `events.py` | `append(session, build_id, kind, title, detail) -> Event` (row-locks the build, `last_seq+1`), `since(session, build_id, seq, limit)`; logs `event=highlight` when the appending transaction commits |
 | Question cards | `questions.py` | create card, validate answers against options, `answer()`, `assume_defaults()`, `cancel_pending()`; pure validation helpers |
 | Storage | `storage/base.py`, `storage/local.py` | `Storage` protocol + `LocalBucket`; `get_storage()` |
 | Claude CLI layer | `claude/cli.py`, `claude/limits.py`, `claude/credentials.py` | the only place that spawns `claude`: argv builders per call kind, env hygiene, `run_json()` (intake), `run_stream()` (build, line callback, cancel hook, process group), `event=claude_call` logging; limit detection + reset parsing; per-tenant credential seam |
@@ -109,7 +109,7 @@ cookie, sets `X-Forwarded-Prefix`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and 
 |---|---|
 | Python ≥3.12, uv | **Binding** (intake). One interpreter for service, worker, bridge, and the MVPs it builds. |
 | FastAPI + uvicorn | **Binding**. Async where it matters (SSE, reverse proxy, background loops). |
-| Postgres 17 (local: `code0` / `code0_test` on `/tmp:5432`; cloud: Cloud SQL `ai-agent-db`, database `code0`) | **Binding**. Never SQLite for code0's own data. |
+| Postgres 17 (local: `code0` / `code0_test` on `/tmp:5432`; cloud: Cloud SQL `ai-agent-db`, database `code0`) | **Binding**. Never SQLite for code0's own data. The local server is Postgres 14.20, so code and migrations use nothing newer than 14 (no `MERGE`, `NULLS NOT DISTINCT`, SQL/JSON constructors). |
 | SQLAlchemy 2.0 ORM (sync) + psycopg 3 (`psycopg[binary]`) + Alembic | **Binding** (SQLAlchemy + Alembic). Sync sessions keep the worker a plain process and models shared; async endpoints call DB through `run_in_threadpool`. > **Assumed:** sync over async SQLAlchemy — fewer moving parts, DB load is tiny. |
 | pydantic v2 + pydantic-settings | typed config and the intake/ask_user/manifest schemas with clear validation errors fed back to Claude. |
 | `claude` CLI (Node, installed globally; `CODE0_CLAUDE_BIN`) | **Binding**: Pro subscription, no API key; the harness plugin runs inside it. |
@@ -249,7 +249,7 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_INTERNAL_URL` | `http://127.0.0.1:${CODE0_PORT}` | what the ask bridge calls |
 | `CODE0_DATABASE_URL` | `postgresql+psycopg://sai@/code0?host=/tmp` | |
 | `CODE0_TEST_DATABASE_URL` | `postgresql+psycopg://sai@/code0_test?host=/tmp` | tests only |
-| `CODE0_SESSION_SECRET` | — (required, ≥ 32 chars) | signs `code0_login` cookie |
+| `CODE0_SESSION_SECRET` | required in production (≥ 32 chars); local generates an ephemeral per-process secret with a warning | signs `code0_login` cookie |
 | `CODE0_ZER0_ISSUER` | unset (Zer0 sign-in off) | e.g. `http://localhost:8090` |
 | `CODE0_ZER0_CLIENT_ID` | `code0` | |
 | `CODE0_ZER0_CLIENT_SECRET` | — | secret |
@@ -259,7 +259,7 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CLAUDE_CODE_OAUTH_TOKEN` | unset locally | owner's `claude setup-token` value (cloud) |
 | `CODE0_INTAKE_MODEL` | `sonnet` | |
 | `CODE0_BUILD_MODEL` | empty (CLI default) | |
-| `CODE0_HARNESS_MODE` / `CODE0_HARNESS_DIR` | `slash` / unset | spec/agent.md §4.3 |
+| `CODE0_HARNESS_MODE` / `CODE0_HARNESS_DIR` | `slash` / unset (auto-discovered from `~/.claude/plugins/installed_plugins.json`) | spec/agent.md §4.3, §9 (passed as `--plugin-dir`) |
 | `CODE0_INTAKE_MIN_ROUNDS` / `CODE0_INTAKE_MAX_ROUNDS` | `3` / `6` | |
 | `CODE0_ANSWER_TIMEOUT_MIN` | `30` | needs-you timeout (float minutes) |
 | `CODE0_BUILD_MAX_HOURS` | `6` | active-time cap |
@@ -276,7 +276,7 @@ spec capability files listed in `spec/capabilities/index.md`.
 ## Conventions
 
 - **Naming:** modules `snake_case`; ORM classes singular `CamelCase` (`Build`, `QuestionCard`), tables plural `snake_case`; build ids `b_xxxxxxxxxx`; event kinds and statuses lower `snake_case` strings (spec/data.md), defined once as `StrEnum`s in `db/models.py`.
-- **Error envelope** at every API boundary: `{"error": {"code": "<snake_case>", "message": "<plain English>", "detail": {}}}`. Codes: `unauthenticated` 401, `forbidden` 403, `csrf` 403, `not_found` 404, `conflict` 409, `validation` 422, `demo_starting` 503, `internal` 500 (never a stack trace). HTML routes render a plain error page instead.
+- **Error envelope** at every API boundary: `{"error": {"code": "<snake_case>", "message": "<plain English>", "detail": {}}}`. Codes: `unauthenticated` 401, `forbidden` 403, `csrf` 403, `not_found` 404, `method_not_allowed` 405, `conflict` 409, `validation` 422, `demo_starting` 503, `internal` 500 (never a stack trace). HTML routes render a plain error page instead.
 - **Logging:** one JSON object per line to stdout: `ts`, `level`, `event`, plus fields. Required events: `request` (method, path, status, latency_ms), `claude_call` (spec/agent.md §10), `highlight`, `limit`, `dispatch` (build_id, action), `demo` (build_id, action, port, ms), `auth` (sub, tenant, decision). Never log tokens, cookies, prompts, or raw stream lines.
 - **Settings/singletons** expose reset seams: `reset_settings()`, `db.engine.reset_engine()`, `storage.reset_storage()`.
 - **Time:** `datetime.now(UTC)` only via `code0.db.models.utcnow()` (monkeypatchable).
@@ -286,7 +286,7 @@ spec capability files listed in `spec/capabilities/index.md`.
   - Real Postgres only: `CODE0_TEST_DATABASE_URL` must point at a database whose name ends in `_test` (conftest refuses otherwise). Session start: drop + recreate schema `public`, `alembic upgrade head`. Each test: `TRUNCATE … RESTART IDENTITY CASCADE` on all tables (cross-process safe).
   - Fake CLI: `CODE0_CLAUDE_BIN="<sys.executable> tests/fixtures/fake_claude.py"`, scenario via `FAKE_CLAUDE_SCENARIO` (a `.json` reply file, a directory of `round_<n>.json`, or a `.jsonl` stream with directives `{"_sleep": s}`, `{"_exit": n}`, `{"_ask_user": {…tool input…}}` — the last spawns the bridge from `--mcp-config` and calls the real tool over MCP stdio, printing matching `tool_use`/`tool_result` lines), `FAKE_CLAUDE_SCENARIO_RESUME` used when `--resume` is passed, and `FAKE_CLAUDE_RECORD=<file>` appending `{"argv": [...], "stdin": "..."}` per call.
   - Real-CLI tests are skipped unless `CODE0_REAL_CLAUDE=1` (and `CODE0_REAL_E2E=1` for the long build); a gate that lists the flag is BLOCKED if they skip.
-  - `pytest.ini_options`: `asyncio_mode = "auto"`, `testpaths = ["tests"]`, timeout per test 120 s except e2e.
+  - `pytest.ini_options`: `addopts = "--import-mode=importlib"` (same-named test files in different `tests/<tier>/<area>/` dirs, no `__init__.py`), `asyncio_mode = "auto"`, `testpaths = ["tests"]`, timeout per test 120 s except e2e.
 
 ## Security notes
 

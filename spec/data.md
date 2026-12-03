@@ -6,8 +6,9 @@ Two places hold data:
 - **Storage** ("bucket": a local directory in Phase 1, a cloud bucket in Phase 2): full detail — the raw
   agent stream log and the MVP repo snapshot.
 
-All timestamps are UTC, timezone-aware. All ids are opaque strings. The whole Phase-1 schema is created
-by migration `0001_initial` in the scaffold.
+All timestamps are UTC, timezone-aware. All ids are opaque strings to clients: build ids are `b_` + 10
+lowercase base32 characters (`[a-z2-7]`), stored as `text`; user and question-card ids are UUIDs. The
+whole Phase-1 schema is created by migration `0001_initial` in the scaffold.
 
 ## Entities
 

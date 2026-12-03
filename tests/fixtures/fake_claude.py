@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Fake ``claude`` CLI for tests (spec/architecture.md → Conventions → Tests).
+
+Use: ``CODE0_CLAUDE_BIN="<sys.executable> tests/fixtures/fake_claude.py"``.
+
+Env:
+- ``FAKE_CLAUDE_SCENARIO`` — what to answer:
+  * a ``.json`` file. With ``--output-format json`` it is wrapped in a result envelope whose
+    ``result`` is the JSON text of the file. Special keys: ``{"_envelope": {...}}`` prints that
+    envelope verbatim; ``{"_result_text": "..."}`` uses the string as ``result`` (e.g. invalid JSON);
+    ``{"_exit": n, "_stderr": "..."}`` exits with ``n`` after writing ``_stderr``.
+  * a directory: picks the first existing of ``call_<k>.json`` (k = 1-based call number, counted
+    from ``FAKE_CLAUDE_RECORD`` lines), ``round_<n>.json`` (n from "This is round N" in the prompt),
+    ``brief.json``.
+  * a ``.jsonl`` stream: each line is printed verbatim (``{{session_id}}`` replaced), with
+    directives ``{"_sleep": s}``, ``{"_exit": n}``, ``{"_stderr": "text"}`` and
+    ``{"_ask_user": {...tool input...}}`` — the last starts server ``code0`` from ``--mcp-config``,
+    calls the real ``ask_user`` tool over MCP stdio and prints matching ``tool_use``/``tool_result``.
+- ``FAKE_CLAUDE_SCENARIO_RESUME`` — used instead when ``--resume <id>`` is passed.
+- ``FAKE_CLAUDE_RECORD=<file>`` — appends ``{"argv": [...], "stdin": "..."}`` per call.
+- No scenario: replies ``OK`` (json) or init + success result (stream-json).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+SESSION_ID = "fake-session-0001"
+
+
+def _opt(argv: list[str], name: str) -> str | None:
+    if name in argv:
+        i = argv.index(name)
+        if i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+
+def _emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def _envelope(result: str, is_error: bool = False) -> dict:
+    return {"type": "result", "subtype": "success" if not is_error else "error_during_execution",
+            "is_error": is_error, "duration_ms": 5, "num_turns": 1, "result": result,
+            "session_id": SESSION_ID, "total_cost_usd": 0.0}
+
+
+def _record(argv: list[str], prompt: str) -> int:
+    """Append the call; return its 1-based index."""
+    path = os.environ.get("FAKE_CLAUDE_RECORD")
+    if not path:
+        return 1
+    p = Path(path)
+    count = len(p.read_text().splitlines()) if p.exists() else 0
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"argv": argv, "stdin": prompt}) + "\n")
+    return count + 1
+
+
+def _pick_from_dir(d: Path, call_no: int, prompt: str) -> Path | None:
+    candidates = [d / f"call_{call_no}.json"]
+    m = re.search(r"This is round (\d+)", prompt)
+    if m:
+        candidates.append(d / f"round_{m.group(1)}.json")
+    candidates.append(d / "brief.json")
+    return next((c for c in candidates if c.is_file()), None)
+
+
+def _json_mode(path: Path | None) -> int:
+    if path is None:
+        _emit(_envelope("OK"))
+        return 0
+    data = json.loads(path.read_text())
+    if isinstance(data, dict) and "_exit" in data:
+        if data.get("_stderr"):
+            sys.stderr.write(data["_stderr"] + "\n")
+        return int(data["_exit"])
+    if isinstance(data, dict) and "_envelope" in data:
+        _emit(data["_envelope"])
+        return 0
+    if isinstance(data, dict) and "_result_text" in data:
+        _emit(_envelope(data["_result_text"]))
+        return 0
+    _emit(_envelope(json.dumps(data)))
+    return 0
+
+
+def _load_mcp_config(value: str | None) -> dict:
+    if not value:
+        raise SystemExit("fake_claude: _ask_user needs --mcp-config")
+    text = value if value.lstrip().startswith("{") else Path(value).read_text()
+    return json.loads(text)
+
+
+async def _call_ask_user(server: dict, tool_input: dict) -> tuple[str, bool]:
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    env = dict(os.environ)
+    env.update(server.get("env") or {})
+    params = StdioServerParameters(command=server["command"], args=server.get("args") or [], env=env)
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.call_tool("ask_user", tool_input)
+    text = "".join(getattr(c, "text", "") for c in (result.content or []))
+    return text, bool(result.is_error)
+
+
+def _stream_mode(path: Path | None, argv: list[str]) -> int:
+    if path is None:
+        _emit({"type": "system", "subtype": "init", "session_id": SESSION_ID, "model": "fake",
+               "tools": [], "mcp_servers": [], "slash_commands": [], "plugins": []})
+        _emit(_envelope("OK"))
+        return 0
+    tool_n = 0
+    for raw in path.read_text().splitlines():
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            obj = None
+        if not isinstance(obj, dict):  # non-JSON / non-object lines pass through verbatim
+            sys.stdout.write(raw + "\n")
+            sys.stdout.flush()
+        elif "_sleep" in obj:
+            time.sleep(float(obj["_sleep"]))
+        elif "_exit" in obj:
+            return int(obj["_exit"])
+        elif "_stderr" in obj:
+            sys.stderr.write(str(obj["_stderr"]) + "\n")
+            sys.stderr.flush()
+        elif "_ask_user" in obj:
+            tool_n += 1
+            tid = f"toolu_fake_{tool_n:04d}"
+            tool_input = obj["_ask_user"]
+            _emit({"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION_ID,
+                   "message": {"role": "assistant", "content": [
+                       {"type": "tool_use", "id": tid, "name": "mcp__code0__ask_user",
+                        "input": tool_input}]}})
+            config = _load_mcp_config(_opt(argv, "--mcp-config"))
+            text, is_error = asyncio.run(_call_ask_user(config["mcpServers"]["code0"], tool_input))
+            _emit({"type": "user", "parent_tool_use_id": None, "session_id": SESSION_ID,
+                   "message": {"role": "user", "content": [
+                       {"type": "tool_result", "tool_use_id": tid, "is_error": is_error,
+                        "content": [{"type": "text", "text": text}]}]}})
+        else:
+            sys.stdout.write(raw.replace("{{session_id}}", SESSION_ID) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    prompt = "" if sys.stdin.isatty() else sys.stdin.read()
+    call_no = _record(argv, prompt)
+    scenario = os.environ.get("FAKE_CLAUDE_SCENARIO")
+    if "--resume" in argv and os.environ.get("FAKE_CLAUDE_SCENARIO_RESUME"):
+        scenario = os.environ["FAKE_CLAUDE_SCENARIO_RESUME"]
+    path: Path | None = None
+    if scenario:
+        p = Path(scenario)
+        if p.is_dir():
+            path = _pick_from_dir(p, call_no, prompt)
+            if path is None:
+                sys.stderr.write(f"fake_claude: no reply file in {p} for call {call_no}\n")
+                return 3
+        elif p.is_file():
+            path = p
+        else:
+            sys.stderr.write(f"fake_claude: scenario not found: {p}\n")
+            return 3
+    fmt = _opt(argv, "--output-format") or "text"
+    if fmt == "stream-json" or (path is not None and path.suffix == ".jsonl"):
+        return _stream_mode(path, argv)
+    return _json_mode(path)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

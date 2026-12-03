@@ -1,65 +1,58 @@
-# On The Road
+# code0
 
-A mobile-first PWA to steer coding agents running on a remote sandbox VM from your
-phone: attach to sessions, chat live, and never lose a transcript.
+smallTech's build agent (Zer0 product line). A teammate signs in, types an idea, answers a short
+Q&A, and walks away; code0 drives the `claude` CLI headless (the tenant owner's Claude Pro login,
+guided by the zero-shot-harness doctrine) to build a working MVP, then serves it at
+`/apps/<build_id>/`. Spec: [`spec/`](spec/roadmap.md).
+
+**Status:** scaffold (slice S0) — the service boots, the whole Phase-1 schema is migrated, the core
+modules exist and the CLI spike passes. Feature slices (sign-in, intake, builds, demos, UI) land in
+Phase 1.
+
+## Prerequisites
+
+- Python 3.12+ and [uv](https://docs.astral.sh/uv/)
+- PostgreSQL (local socket in `/tmp`, user `sai` by default — see `CODE0_DATABASE_URL`)
+- The `claude` CLI, logged in with the owner's Claude Pro account (`claude` then `/login`).
+  code0 never uses an API key: `ANTHROPIC_API_KEY` is stripped from every CLI call, and so is every
+  `CODE0_*` variable (code0's own settings and secrets never reach the build session).
 
 ## Setup
 
 ```sh
 uv sync
-cp .env.example .env   # then set ONTHEROAD_TOKEN (>= 32 chars)
+createdb code0; createdb code0_test        # once
+uv run alembic upgrade head
+uv run alembic current                       # → 0001_initial (head)
+cp .env.example .env                         # optional; every variable has a local default
 ```
 
-## Run (no Docker)
+## Run
 
 ```sh
-uv run uvicorn ontheroad.main:app --host 0.0.0.0 --port 8100
+uv run python -m code0
 ```
 
-Open `http://localhost:8100/healthz` — you should see `{"status":"ok"}`.
+Open http://127.0.0.1:8001/healthz → `{"ok": true, "db": "ok", "claude_bin": true}`.
 
-## Run (Docker)
+## Test
 
 ```sh
-docker compose up --build
+uv run pytest -q                              # unit + integration: fake CLI, real Postgres (code0_test)
+CODE0_REAL_CLAUDE=1 uv run pytest -q          # + small real-CLI tests (uses Pro quota)
+uv run python scripts/spike_cli.py            # scaffold CLI spike: four "SPIKE … PASS" lines (~90 s)
 ```
 
-One service on port 8100; volumes `./data:/data` (SQLite) and `~/.hermes:/root/.hermes`
-(Hermes config/keys/session DB).
+Tests never read `.env`; they need the `code0_test` database (its name must end in `_test` — the
+suite drops and recreates its `public` schema).
 
-## Database migrations
+## Layout
 
-Migrations run automatically at server startup. To apply and verify manually:
+`src/code0/` — `main.py` (app factory), `config.py`, `logging.py`, `errors.py`, `events.py`
+(highlight log), `questions.py` (question cards), `db/` (models + Alembic), `storage/`, `claude/`
+(the only code that spawns the CLI), `askbridge/` (MCP `ask_user` server, spike mode only so far),
+`auth/sessions.py`, `intake/schema.py`, `prompts/intake.md`.
 
-```sh
-uv run python -m ontheroad.db.migrate --verify
-```
-
-Prints the current schema version.
-
-## Testing
-
-Phase 1 gate (unit + integration + Playwright E2E smoke):
-
-```sh
-uv run pytest tests/unit tests/integration -q && uv run python tests/e2e/smoke.py
-```
-
-- `tests/unit` — fast, no server.
-- `tests/integration` — boots the real server (uvicorn subprocess) on a temp
-  SQLite file and drives the real EchoAdapter subprocess end-to-end: full
-  journey, `since_seq` reconnect backfill (>= 200-event fixture, exact seq
-  range asserted), transcript survival across a server-process kill/restart,
-  structured JSON log assertions.
-- `tests/e2e/smoke.py` — headless Playwright (first time: `uv run playwright
-  install chromium`): starts its own server, enters the token, creates an
-  "Echo (dev)" session, sends "hello on the road", asserts the echoed content
-  renders in the transcript DOM, reloads, asserts the transcript persists.
-  Exits nonzero on failure and always kills the server it started.
-- `tests/live` — opt-in real Hermes over ACP (skipped by default; burns real
-  LLM tokens): `ONTHEROAD_TEST_HERMES=1 uv run pytest tests/live -q`.
-
-## Configuration
-
-See `.env.example` for all variables: `ONTHEROAD_TOKEN`, `ONTHEROAD_DB_PATH`,
-`ONTHEROAD_PORT`, `ONTHEROAD_HERMES_PYTHON`, `ONTHEROAD_TEST_HERMES`.
+Added in Phase 1 (in the scaffold they are stub routers or not present yet): the sign-in routes in
+`auth/`, the rest of `intake/`, `builds/`, `worker/`, `demos/`, `web/` and the other `prompts/`.
+See `spec/architecture.md` → Layout.
