@@ -83,13 +83,19 @@ Demo launch commands (env scrubbed to `PATH`, `HOME`, `LANG`, `UV_CACHE_DIR` plu
 `BASE_PATH`, `DATA_DIR=<dir>/data`, `PORT`; no `CODE0_*`, no tokens):
 - asgi: `uv run --frozen --with "uvicorn>=0.30" uvicorn <app> --host 127.0.0.1 --port <P> --root-path /apps/<id>`
 - wsgi: `uv run --frozen --with "gunicorn>=22" gunicorn <app> --bind 127.0.0.1:<P>` with `SCRIPT_NAME=/apps/<id>`
-The proxy forwards the **full** path (`/apps/<id>/…`), strips hop-by-hop headers and the `code0_session`
-cookie, sets `X-Forwarded-Prefix`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and streams the response.
+Path forwarding depends on the kind (`demos.launcher.upstream_path`): **asgi** → the proxy strips
+`/apps/<id>` and forwards the rest, because uvicorn `--root-path` itself prepends the root path to
+`scope["path"]` (forwarding the full path double-prefixes → 404); **wsgi** → the **full** path, because
+gunicorn requires `PATH_INFO` to start with `SCRIPT_NAME` and strips it itself. Either way the MVP sees
+`root_path`/`SCRIPT_NAME` = `/apps/<id>` and full request paths under it, so `url_for` and relative URLs
+resolve under the base path. The proxy strips hop-by-hop headers, `Authorization`, `X-CSRF-Token` and
+every `code0_*` cookie, keeps the original `Host`, sets `X-Forwarded-For`, `X-Forwarded-Prefix`,
+`X-Forwarded-Proto`, `X-Forwarded-Host`, and streams both bodies. Responses: `Set-Cookie` is re-scoped
+to `Path=/apps/<id>/…` (no `Domain`; `code0_*` names dropped), `Location` pointing at the upstream or
+outside the base path is rewritten under it, `Clear-Site-Data` and `Service-Worker-Allowed` are dropped.
 
-> **Assumed:** forwarding the full path is correct for both uvicorn `--root-path` (ASGI spec: `path`
-> includes `root_path`) and gunicorn `SCRIPT_NAME`. Slice 1E's fixture tests (page + nested asset + POST
-> for both kinds) are the arbiter; if uvicorn double-prefixes, the ASGI proxy strips the prefix instead
-> and this section is updated.
+> Resolved (slice 1E fixture tests, uvicorn 0.3x / gunicorn 2x): the earlier assumption "forward the full
+> path for both" held for gunicorn only; uvicorn double-prefixed, so ASGI demos get the stripped path.
 
 ## Data Flow — primary journey
 

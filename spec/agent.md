@@ -227,9 +227,9 @@ BINDING STACK (record as the user's stack preference)
 - The harness's "production DB engine" rule is satisfied by SQLite: SQLite IS this MVP's production engine.
 
 SERVED UNDER A BASE PATH (mandatory)
-- code0 serves the app at /apps/{{build_id}}/ behind a reverse proxy that forwards the full path.
-  ASGI apps are started with `uvicorn <app> --root-path /apps/{{build_id}}`; WSGI apps with
-  SCRIPT_NAME=/apps/{{build_id}}. Env ROOT_PATH and BASE_PATH also carry that value.
+- code0 serves the app at /apps/{{build_id}}/ behind a reverse proxy. ASGI apps are started with
+  `uvicorn <app> --root-path /apps/{{build_id}}`; WSGI apps with SCRIPT_NAME=/apps/{{build_id}}. Env
+  ROOT_PATH and BASE_PATH also carry that value. Routes are declared WITHOUT the prefix ("/", "/api/…").
 - Never hard-code absolute URLs starting with "/". Use relative URLs in HTML/JS (e.g. "api/todos",
   "static/app.css") or build them from request.scope["root_path"] / url_for. Do not set root_path in code.
 - Include a test that runs the app with root_path "/apps/test" (e.g. Starlette TestClient(app,

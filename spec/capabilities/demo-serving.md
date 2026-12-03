@@ -28,7 +28,10 @@ Serves each finished MVP publicly at `/apps/<build_id>/`, starting it on demand 
 ## Business Rules
 - Public: no sign-in, no code0 cookies forwarded to the MVP (the `code0_session` cookie is stripped from proxied requests).
 - Only builds with `demo_status = ready` are served; others get the 404 page.
-- The full path including `/apps/<build_id>` is forwarded; the MVP is started with `ROOT_PATH`/`BASE_PATH` = `/apps/<build_id>` and must generate links under it (enforced by the build prompt, verified before `succeeded`).
+- The MVP is started with `ROOT_PATH`/`BASE_PATH` = `/apps/<build_id>` (uvicorn `--root-path`, gunicorn `SCRIPT_NAME`) and must generate links under it (enforced by the build prompt, verified before `succeeded`: health path and `/` answer 200, and the home page has no absolute `href`/`src`/`action` outside the base path). ASGI upstreams receive the path without the prefix (uvicorn re-adds it), WSGI upstreams the full path (spec/architecture.md).
+- A failed install or start marks the demo `broken` for 5 minutes (no restart storm), then the next hit retries. A demo whose process dies while running gets the 502 page once ("The demo stopped unexpectedly" + log tail); the next hit starts it again.
+- Demo responses cannot touch code0's cookies or scope: `Set-Cookie` is re-scoped under `/apps/<build_id>/`, `code0_*` cookie names are dropped, `Clear-Site-Data` and `Service-Worker-Allowed` are dropped.
+- The snapshot is checked out with git hooks and the user's git config disabled and object fsck on; any symlink resolving outside the demo directory rejects the snapshot.
 - Each demo runs in its own extracted directory with its own environment; SQLite data lives in that directory and is lost on stop (ephemeral demo data).
 - At most `CODE0_DEMO_MAX_RUNNING` (default 3) demos run at once; starting another stops the least-recently-used. A demo idle for `CODE0_DEMO_IDLE_MIN` (default 15) minutes is stopped.
 - Concurrent first hits start the demo once.

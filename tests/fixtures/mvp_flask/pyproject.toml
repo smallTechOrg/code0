@@ -1,0 +1,6 @@
+[project]
+name = "mvp-flask"
+version = "0.1.0"
+description = "code0 test fixture: a tiny Flask (WSGI) + SQLite MVP served under a base path"
+requires-python = ">=3.12"
+dependencies = ["flask>=3.0"]

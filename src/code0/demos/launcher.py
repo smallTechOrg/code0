@@ -1,22 +1,68 @@
 """Demo install/start/verify (spec/architecture.md → Interfaces, demos/launcher.py).
 
-S0 STUB: the signatures are fixed so slice 1B can call ``verify_snapshot`` (its tests monkeypatch
-it); slice 1E replaces every body. ``Manifest`` comes from ``code0.demos.manifest`` (1E).
+Snapshot = ``builds/<id>/repo.bundle`` (``git bundle create <file> --all`` of the build workspace,
+HEAD → the branch to serve, normally ``main``). ``prepare`` clones it into ``dest`` with hooks and
+the user's git config disabled and object fsck on, rejects symlinks that escape ``dest``, validates
+``code0.json`` and runs ``uv sync --frozen`` into ``dest/.venv`` (the shared uv cache keeps repeat
+installs fast). ``start`` launches the MVP in its own process group with a scrubbed env.
+
+Path handling (verified by the fixture tests, see spec/architecture.md): uvicorn ``--root-path``
+prefixes the root path onto every request path itself, so ASGI upstreams receive the path WITHOUT
+``/apps/<id>``; gunicorn with ``SCRIPT_NAME`` requires the FULL path. ``upstream_path`` is the one
+place that decides.
+
+The same functions serve both the demo manager (``/apps/<id>/``) and the build worker
+(``verify_snapshot``), so "verified" means "will be served".
 """
 
 from __future__ import annotations
 
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
 import subprocess
-from dataclasses import dataclass
+import time
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
 
-from code0.storage.base import Storage
+import httpx
 
-if TYPE_CHECKING:  # pragma: no cover
-    Manifest = Any  # replaced by code0.demos.manifest.Manifest in slice 1E
-else:
-    Manifest = Any
+from code0.config import get_settings
+from code0.demos.manifest import Manifest, ManifestError
+from code0.demos.manifest import load as load_manifest
+from code0.logging import get_logger
+from code0.storage.base import Storage, bundle_key
+
+log = get_logger("code0.demos")
+
+BUILD_ID_RE = re.compile(r"^b_[a-z2-7]{10}$")
+INSTALL_TIMEOUT_S = 600
+GIT_TIMEOUT_S = 120
+_ABS_URL_RE = re.compile(r"""(?:href|src|action)\s*=\s*["'](/[^"'/][^"']*|/)["']""", re.I)
+
+
+class PrepareError(Exception):
+    """A snapshot could not be made runnable. ``status`` is the HTTP status for the demo page."""
+
+    def __init__(self, reason: str, log_tail: str = "", status: int = 502):
+        super().__init__(reason)
+        self.reason = reason
+        self.log_tail = log_tail
+        self.status = status
+
+
+class SnapshotMissing(PrepareError):
+    def __init__(self, build_id: str):
+        super().__init__("No demo for this build", "", 404)
+
+
+class InstallError(PrepareError):
+    def __init__(self, reason: str, log_tail: str):
+        super().__init__(reason, log_tail, 503)
 
 
 @dataclass
@@ -32,28 +78,297 @@ class DemoProcess:
     port: int
     popen: subprocess.Popen
     dir: Path
+    kind: str = field(default="asgi")
 
 
-_MSG = "demos.launcher is implemented by slice 1E"
+# ---- small pure helpers -------------------------------------------------------------------------
+
+
+def valid_build_id(build_id: str) -> bool:
+    return bool(BUILD_ID_RE.fullmatch(build_id or ""))
+
+
+def base_path(build_id: str) -> str:
+    return f"/apps/{build_id}"
+
+
+def upstream_path(kind: str, build_id: str, rel: str) -> str:
+    """Path to request on the MVP for ``rel`` (a path relative to the base path, starting "/")."""
+    if not rel.startswith("/"):
+        rel = "/" + rel
+    return rel if kind == "asgi" else base_path(build_id) + rel
+
+
+def log_path(dir: Path) -> Path:
+    dir = Path(dir)
+    return dir.parent / f"{dir.name}.log"
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def uv_argv() -> list[str]:
+    return shlex.split(get_settings().uv_bin)
+
+
+def base_env() -> dict[str, str]:
+    """The only parent variables a demo (or its install) ever sees. No CODE0_*, no tokens."""
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "UV_CACHE_DIR") if os.environ.get(k)}
+    env.setdefault("PATH", "/usr/bin:/bin")
+    env.setdefault("LANG", "C.UTF-8")
+    return env
+
+
+def demo_env(build_id: str, dir: Path, port: int, kind: str) -> dict[str, str]:
+    root = base_path(build_id)
+    env = base_env()
+    env.update({"ROOT_PATH": root, "BASE_PATH": root, "DATA_DIR": str(Path(dir) / "data"),
+                "PORT": str(port), "PYTHONUNBUFFERED": "1"})
+    if kind == "wsgi":
+        env["SCRIPT_NAME"] = root
+    return env
+
+
+def launch_argv(build_id: str, manifest: Manifest, port: int) -> list[str]:
+    uv = uv_argv()
+    if manifest.kind == "asgi":
+        return uv + ["run", "--frozen", "--with", "uvicorn>=0.30", "uvicorn", manifest.app,
+                     "--host", "127.0.0.1", "--port", str(port), "--root-path", base_path(build_id)]
+    return uv + ["run", "--frozen", "--with", "gunicorn>=22", "gunicorn", manifest.app,
+                 "--bind", f"127.0.0.1:{port}", "--access-logfile", "-"]
+
+
+def _tail_text(text: str, lines: int = 20) -> str:
+    return "\n".join(text.rstrip("\n").splitlines()[-lines:])
+
+
+def _file_tail(path: Path, lines: int = 20) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 64 * 1024))
+            data = f.read()
+    except OSError:
+        return ""
+    return _tail_text(data.decode("utf-8", "replace"), lines)
+
+
+# ---- snapshot → runnable directory --------------------------------------------------------------
+
+
+def _git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+    env = base_env()
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0"})
+    argv = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "transfer.fsckObjects=true",
+            "-c", "core.symlinks=true", "-c", "advice.detachedHead=false", *args]
+    return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True,
+                          timeout=GIT_TIMEOUT_S, check=False)
+
+
+def check_tree(dest: Path) -> str | None:
+    """Reject symlinks that resolve outside ``dest`` and non-regular files. ``None`` if clean."""
+    root = Path(os.path.realpath(dest))
+    for dirpath, dirnames, filenames in os.walk(dest, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not (Path(dirpath) == Path(dest) and d == ".git")]
+        for name in list(dirnames) + filenames:
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                target = Path(os.path.realpath(p))
+                if target != root and root not in target.parents:
+                    return f"the snapshot contains a symlink pointing outside the app: {p.relative_to(dest)}"
+    return None
+
+
+def extract(build_id: str, storage: Storage, dest: Path) -> None:
+    """Fetch ``repo.bundle`` and check it out into ``dest`` (replaced if present)."""
+    if not valid_build_id(build_id):
+        raise PrepareError("invalid build id", "", 404)
+    dest = Path(dest)
+    if dest.exists() or dest.is_symlink():
+        shutil.rmtree(dest, ignore_errors=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    bundle = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.bundle"
+    try:
+        if not storage.get_file(bundle_key(build_id), bundle):
+            raise SnapshotMissing(build_id)
+        out = _git(["clone", "--quiet", "--no-hardlinks", str(bundle), str(dest)])
+        if out.returncode != 0:
+            raise PrepareError("the repo snapshot could not be unpacked",
+                               _tail_text(out.stdout + out.stderr))
+        if _git(["rev-parse", "--verify", "--quiet", "HEAD"], cwd=dest).returncode != 0:
+            # bundle without a usable HEAD: fall back to main, then master
+            for branch in ("main", "master"):
+                co = _git(["checkout", "--quiet", branch], cwd=dest)
+                if co.returncode == 0:
+                    break
+            else:
+                raise PrepareError("the repo snapshot has no HEAD and no main branch", "")
+    finally:
+        bundle.unlink(missing_ok=True)
+    problem = check_tree(dest)
+    if problem:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise PrepareError(problem, "")
+
+
+def install(dest: Path) -> None:
+    """``uv sync --frozen`` into ``dest/.venv``; output to the demo log. Raises InstallError."""
+    lp = log_path(dest)
+    argv = uv_argv() + ["sync", "--frozen", "--no-progress"]
+    try:
+        with open(lp, "ab") as logf:
+            logf.write(f"$ {shlex.join(argv)}\n".encode())
+            logf.flush()
+            proc = subprocess.run(argv, cwd=dest, env=base_env(), stdout=logf,
+                                  stderr=subprocess.STDOUT, timeout=INSTALL_TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise InstallError("installing the demo's dependencies timed out", _file_tail(lp)) from exc
+    except OSError as exc:
+        raise InstallError(f"could not run uv ({exc.strerror})", _file_tail(lp)) from exc
+    if proc.returncode != 0:
+        raise InstallError("installing the demo's dependencies failed", _file_tail(lp))
+
+
+def prepare(build_id: str, storage: Storage, dest: Path) -> Manifest:
+    """Clone the bundle into ``dest`` and run ``uv sync --frozen``. Raises PrepareError."""
+    started = time.monotonic()
+    extract(build_id, storage, dest)
+    log_path(dest).unlink(missing_ok=True)
+    try:
+        manifest = load_manifest(dest)
+    except ManifestError as exc:
+        raise PrepareError(str(exc), "", 502) from exc
+    install(dest)
+    log.info("demo", extra={"build_id": build_id, "action": "prepared", "port": None,
+                            "ms": int((time.monotonic() - started) * 1000)})
+    return manifest
+
+
+# ---- process lifecycle --------------------------------------------------------------------------
+
+
+def start(build_id: str, dir: Path, manifest: Manifest, port: int) -> DemoProcess:
+    dir = Path(dir)
+    (dir / "data").mkdir(parents=True, exist_ok=True)
+    argv = launch_argv(build_id, manifest, port)
+    with open(log_path(dir), "ab") as logf:
+        logf.write(f"$ {shlex.join(argv)}\n".encode())
+        logf.flush()
+        popen = subprocess.Popen(argv, cwd=dir, env=demo_env(build_id, dir, port, manifest.kind),
+                                 stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
+    log.info("demo", extra={"build_id": build_id, "action": "spawned", "port": port, "ms": 0})
+    return DemoProcess(build_id=build_id, port=port, popen=popen, dir=dir, kind=manifest.kind)
+
+
+def health_url(proc: DemoProcess, manifest: Manifest) -> str:
+    return f"http://127.0.0.1:{proc.port}{upstream_path(manifest.kind, proc.build_id, manifest.health_path)}"
+
+
+def wait_healthy(proc: DemoProcess, manifest: Manifest, timeout_s: float = 60) -> bool:
+    """Poll ``health_path`` until HTTP 200; False on timeout or if the process exits."""
+    url = health_url(proc, manifest)
+    deadline = time.monotonic() + timeout_s
+    with httpx.Client(timeout=2.0, follow_redirects=False, trust_env=False) as client:
+        while time.monotonic() < deadline:
+            if proc.popen.poll() is not None:
+                return False
+            try:
+                if client.get(url).status_code == 200:
+                    return True
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.2)
+    return False
+
+
+def log_tail(proc: DemoProcess, lines: int = 20) -> str:
+    return _file_tail(log_path(proc.dir), lines)
+
+
+def stop(proc: DemoProcess, grace_s: float = 5.0) -> None:
+    """SIGTERM the process group, SIGKILL after ``grace_s``. Safe to call twice."""
+    popen = proc.popen
+    try:
+        pgid = os.getpgid(popen.pid)
+    except ProcessLookupError:
+        pgid = None
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    try:
+        popen.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        pass
+    if pgid is not None:
+        try:  # the group may still hold the server even after uv itself exited
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        popen.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:  # pragma: no cover
+        log.error("demo_stop_failed", extra={"build_id": proc.build_id, "pid": popen.pid})
+
+
+def absolute_link_problem(build_id: str, html_text: str) -> str | None:
+    """An ``href/src/action="/…"`` outside the base path breaks under the proxy."""
+    prefix = base_path(build_id) + "/"
+    for m in _ABS_URL_RE.finditer(html_text):
+        url = m.group(1)
+        if not (url + "/").startswith(prefix):
+            return (f'the home page links to "{url}", an absolute URL outside {prefix} — use relative '
+                    "URLs or url_for so links work under the base path")
+    return None
 
 
 def verify_snapshot(build_id: str, storage: Storage) -> VerifyResult:
     """From repo.bundle: clone to temp, install, start on a free port, GET health_path and "/", stop."""
-    raise NotImplementedError(_MSG)
-
-
-def prepare(build_id: str, storage: Storage, dest: Path) -> Manifest:
-    """Clone the bundle into ``dest`` and run ``uv sync --frozen``."""
-    raise NotImplementedError(_MSG)
-
-
-def start(build_id: str, dir: Path, manifest: Manifest, port: int) -> DemoProcess:
-    raise NotImplementedError(_MSG)
-
-
-def wait_healthy(proc: DemoProcess, manifest: Manifest, timeout_s: float = 60) -> bool:
-    raise NotImplementedError(_MSG)
-
-
-def log_tail(proc: DemoProcess, lines: int = 20) -> str:
-    raise NotImplementedError(_MSG)
+    started = time.monotonic()
+    work = get_settings().data_path / "tmp" / f"verify-{build_id}-{uuid.uuid4().hex[:8]}"
+    dest = work / "repo"
+    proc: DemoProcess | None = None
+    try:
+        try:
+            manifest = prepare(build_id, storage, dest)
+        except PrepareError as exc:
+            return VerifyResult(False, exc.reason, exc.log_tail or _file_tail(log_path(dest)))
+        proc = start(build_id, dest, manifest, free_port())
+        if not wait_healthy(proc, manifest, timeout_s=60):
+            exited = proc.popen.poll() is not None
+            reason = (f"the app exited (code {proc.popen.returncode}) before answering"
+                      if exited else "the app did not answer HTTP 200")
+            return VerifyResult(False, f"{reason} at {base_path(build_id)}{manifest.health_path}",
+                                log_tail(proc))
+        url = f"http://127.0.0.1:{proc.port}{upstream_path(manifest.kind, build_id, '/')}"
+        try:
+            with httpx.Client(timeout=10.0, follow_redirects=False, trust_env=False) as c:
+                home = c.get(url, headers={"Accept": "text/html"})
+        except httpx.HTTPError as exc:
+            return VerifyResult(False, f"GET {base_path(build_id)}/ failed ({exc.__class__.__name__})",
+                                log_tail(proc))
+        if home.status_code != 200:
+            return VerifyResult(False, f"GET {base_path(build_id)}/ returned HTTP {home.status_code}"
+                                       " (the home page must answer 200 without login)", log_tail(proc))
+        if "html" in home.headers.get("content-type", ""):
+            problem = absolute_link_problem(build_id, home.text)
+            if problem:
+                return VerifyResult(False, problem, log_tail(proc))
+        log.info("demo", extra={"build_id": build_id, "action": "verified", "port": proc.port,
+                                "ms": int((time.monotonic() - started) * 1000)})
+        return VerifyResult(True, None, log_tail(proc))
+    except Exception as exc:  # noqa: BLE001 — verification must always return a result
+        log.error("demo_verify_error", extra={"build_id": build_id}, exc_info=True)
+        return VerifyResult(False, f"code0 could not run the demo check ({exc.__class__.__name__})",
+                            log_tail(proc) if proc else "")
+    finally:
+        if proc is not None:
+            stop(proc)
+        shutil.rmtree(work, ignore_errors=True)
