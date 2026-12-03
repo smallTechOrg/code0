@@ -1,151 +1,311 @@
-# Architecture — On The Road
+# Architecture — code0
 
 ## System Overview
 
-One self-contained async Python server ("control server") runs on the sandbox VM. It serves the static PWA, exposes a small REST + WebSocket API, persists every agent event to SQLite **before** fan-out, and spawns/supervises agent subprocesses through an `AgentAdapter` abstraction. The phone is a thin client: it renders persisted events and never holds authoritative state — reconnect is always "give me everything after seq N".
+code0 is one Python web service plus one worker entrypoint, sharing one package (`src/code0/`) and one
+Postgres database.
 
-```
-Phone PWA (static, zero-build)
-   │  HTTPS/WSS + Bearer token
-   ▼
-FastAPI control server (uvicorn, port 8100)
-   ├── /            static PWA (single origin)
-   ├── /api/*       REST (sessions, usage, approvals, files)
-   ├── /api/sessions/{id}/stream   WebSocket (live events + since_seq backfill)
-   ├── /preview/{id}/{port}/*      reverse proxy to session dev servers
-   ├── SessionManager ── AgentAdapter ── subprocess per session
-   │                       ├── EchoAdapter   (dev stub, line protocol)
-   │                       └── HermesACPAdapter (ACP JSON-RPC over stdio)
-   └── SQLite (WAL) — sessions, events (monotonic seq), usage, push subs
-```
+- **Service** (`uv run python -m code0`): serves the UI (static pages), the JSON + SSE API, the internal
+  ask-bridge API, Zer0 sign-in, and the public demos at `/apps/<build_id>/`. It runs the intake rounds
+  (short `claude -p` calls) and three background loops: the **dispatcher** (one build at a time per tenant,
+  worker watchdog), the **intake loop** (advances intake when a card is answered or times out), and the
+  **demo reaper** (stops idle demos).
+- **Worker** (`python -m code0.worker run <build_id>`): drives one build — the long headless Claude Code
+  session with the harness — turns its stream into highlights, checkpoints the repo, handles usage-limit
+  pauses, verifies the demo, and records the outcome. Phase 1: a local subprocess started by
+  `LocalRunner`. Phase 2: a Cloud Run Job execution started by `CloudRunJobRunner` (same entrypoint).
+- **Ask bridge** (`python -m code0.askbridge`): a stdio MCP server launched by the Claude CLI inside the
+  worker's session; exposes `ask_user` and relays it to the service's internal API (spec/agent.md §5).
+- **Storage**: `LocalBucket` (`data/bucket/`) in Phase 1, `GcsBucket` in Phase 2 — raw stream logs and
+  repo bundles.
 
-### Key data flow (a user turn)
+The service and worker never share memory: they meet only in Postgres (records, events with monotonic
+`seq`) and storage. The UI reads events through SSE backed by a 1-second DB poll, so it works the same
+whether the worker is a local process or a cloud job.
 
-1. Phone POSTs message → server persists a `user_message` event (assigning `seq = last+1` under the per-session write lock) → forwards to the adapter.
-2. Adapter subprocess streams protocol output; the adapter normalizes each chunk into an `AgentEvent` (`agent_text`, `agent_thought`, `tool_start`, `tool_update`, `tool_end`, `usage`, `git_status`, `permission_request`, `status`, `turn_end`, `error`).
-3. SessionManager persists each event (durability first), then broadcasts to all connected WebSockets for that session.
-4. A client connecting with `?since_seq=N` first receives persisted events N+1..latest, then joins live fan-out — a single ordered stream, so no gaps/dupes by construction.
-5. Disconnected phones change nothing: the adapter keeps running; events keep persisting.
+## Components
 
-### Restart/durability model
+| Component | Module | Responsibility |
+|---|---|---|
+| App factory | `main.py` | `create_app()`: logging, error handlers, request-log middleware, routers, lifespan starting each slice's `start(app)`/`stop(app)` |
+| Config | `config.py` | `Settings` (env prefix `CODE0_`, `.env`), validation (dev login only in local), `get_settings()` / `reset_settings()` |
+| DB | `db/engine.py`, `db/models.py`, `db/migrations/` | engine + `session_scope()` (reset seam for tests), ORM models for all tables in spec/data.md, Alembic |
+| Event log | `events.py` | `append(session, build_id, kind, title, detail) -> Event` (row-locks the build, `last_seq+1`), `since(session, build_id, seq, limit)`; logs `event=highlight` |
+| Question cards | `questions.py` | create card, validate answers against options, `answer()`, `assume_defaults()`, `cancel_pending()`; pure validation helpers |
+| Storage | `storage/base.py`, `storage/local.py` | `Storage` protocol + `LocalBucket`; `get_storage()` |
+| Claude CLI layer | `claude/cli.py`, `claude/limits.py`, `claude/credentials.py` | the only place that spawns `claude`: argv builders per call kind, env hygiene, `run_json()` (intake), `run_stream()` (build, line callback, cancel hook, process group), `event=claude_call` logging; limit detection + reset parsing; per-tenant credential seam |
+| Auth | `auth/sessions.py` (scaffold), `auth/oidc.py`, `auth/dev_login.py`, `auth/routes.py` (1A) | sessions + `require_role()` dependency + CSRF check; Zer0 OIDC client; dev login |
+| Intake | `intake/service.py`, `intake/schema.py`, `intake/loop.py`, `intake/routes.py` | create build, render prompt, run round, validate/repair, create cards, write brief, queue |
+| Builds API + queue | `builds/routes.py`, `builds/internal_routes.py`, `builds/queue.py`, `builds/runner.py`, `builds/timers.py` | list/detail/SSE/answer/cancel/Claude status; bridge endpoints; dispatcher + watchdog; `BuildRunner` + `LocalRunner`; timers |
+| Worker | `worker/__main__.py`, `worker/session.py`, `worker/highlights.py`, `worker/checkpoint.py`, `worker/failures.py`, `worker/workspace.py` | spec/agent.md §4–8 |
+| Ask bridge | `askbridge/__main__.py` | MCP stdio server, HTTP mode (real) and spike mode |
+| Demos | `demos/manifest.py`, `demos/launcher.py`, `demos/manager.py`, `demos/proxy.py`, `demos/routes.py` | manifest validation; install/start/verify; on-demand registry with LRU + idle reaper; streaming reverse proxy |
+| Web | `web/routes.py`, `web/static/` | pages `/login`, `/`, `/b/{id}`; static assets |
+| Prompts | `prompts/*.md` | intake, intake_repair, build, resume_after_limit, repair_demo (spec/agent.md) |
 
-- SQLite WAL mode, one process, one serialized writer per session. Events are the source of truth; transcript views (jam/debug) are pure client-side projections of the same event stream.
-- On server restart, sessions are marked `idle` (subprocess died with the server unless externalized); transcripts fully intact; attaching resumes Hermes via ACP `session/load` with the stored Hermes-side session id. > **Assumed:** V1 accepts that an agent turn in flight during a *server* crash is aborted (transcript preserved, session resumable) — HA/process-separation is out of scope.
-
-### Multi-user/multi-VM readiness (architecture only)
-
-`sessions.owner` and `sessions.vm_id` columns exist from Phase 0 with constant values (`"owner"`, `"local"`); auth is a middleware boundary; adapters are registered by name. Adding users/VMs later touches auth + a VM-dispatch layer, not the data model.
-
-## AgentAdapter — the core interface
+## Interfaces (fixed — slices code against these)
 
 ```python
-class AgentAdapter(ABC):
-    name: str                      # "hermes", "echo"; registry key
-    async def start(self, workdir: Path, resume_ref: str | None) -> str: ...
-        # spawn subprocess, handshake; returns adapter-side session ref (persisted for resume)
-    async def send_user_message(self, text: str) -> None: ...
-    def events(self) -> AsyncIterator[AgentEvent]: ...   # normalized stream
-    async def respond_permission(self, request_id: str, option_id: str) -> None: ...
-    async def cancel(self) -> None: ...                  # interrupt current turn
-    async def stop(self) -> None: ...                    # terminate subprocess
+# storage/base.py
+class Storage(Protocol):
+    def append_log(self, build_id: str, line: str) -> None: ...        # raw stream line, newline added
+    def put_file(self, key: str, src: Path) -> None: ...
+    def get_file(self, key: str, dest: Path) -> bool: ...                # False if missing
+    def put_bytes(self, key: str, data: bytes) -> None: ...
+    def get_bytes(self, key: str) -> bytes | None: ...
+    def exists(self, key: str) -> bool: ...
+
+# builds/runner.py
+class BuildRunner(Protocol):
+    def start(self, build_id: str, env: dict[str, str]) -> str: ...      # returns runner_ref, e.g. "local:12345"
+    def is_alive(self, runner_ref: str) -> bool: ...
+    def stop(self, runner_ref: str) -> None: ...                        # SIGTERM group, SIGKILL after 5 s
+# LocalRunner: Popen(shlex.split(CODE0_WORKER_CMD) + ["run", build_id], start_new_session=True,
+#   stdout/stderr → {CODE0_DATA_DIR}/logs/worker-<id>.log). Default CODE0_WORKER_CMD = "<sys.executable> -m code0.worker".
+
+# claude/credentials.py
+class ClaudeCredentialProvider(Protocol):
+    def env_for(self, tenant: str) -> dict[str, str]: ...                # OwnerLoginProvider in Phase 1
+
+# demos/launcher.py   (S0 writes the stub; 1E implements; 1B calls verify_snapshot)
+@dataclass
+class VerifyResult: ok: bool; reason: str | None; log_tail: str
+def verify_snapshot(build_id: str, storage: Storage) -> VerifyResult: ...   # from repo.bundle: clone to temp, install, start on a free port, GET health_path and "/", stop
+@dataclass
+class DemoProcess: build_id: str; port: int; popen: subprocess.Popen; dir: Path
+def prepare(build_id: str, storage: Storage, dest: Path) -> Manifest: ...    # clone bundle + `uv sync --frozen`
+def start(build_id: str, dir: Path, manifest: Manifest, port: int) -> DemoProcess: ...
+def wait_healthy(proc: DemoProcess, manifest: Manifest, timeout_s: float = 60) -> bool: ...
+def log_tail(proc: DemoProcess, lines: int = 20) -> str: ...
 ```
 
-`AgentEvent` is a frozen dataclass: `type`, `payload: dict`, `ts`. The server assigns `seq` at persist time (adapters never number events). New agents (Codex, Claude Code, aider) = one new module implementing this ABC + a registry entry; nothing else changes.
+Demo launch commands (env scrubbed to `PATH`, `HOME`, `LANG`, `UV_CACHE_DIR` plus `ROOT_PATH`,
+`BASE_PATH`, `DATA_DIR=<dir>/data`, `PORT`; no `CODE0_*`, no tokens):
+- asgi: `uv run --frozen --with "uvicorn>=0.30" uvicorn <app> --host 127.0.0.1 --port <P> --root-path /apps/<id>`
+- wsgi: `uv run --frozen --with "gunicorn>=22" gunicorn <app> --bind 127.0.0.1:<P>` with `SCRIPT_NAME=/apps/<id>`
+The proxy forwards the **full** path (`/apps/<id>/…`), strips hop-by-hop headers and the `code0_session`
+cookie, sets `X-Forwarded-Prefix`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and streams the response.
 
-### HermesACPAdapter — concrete headless protocol (investigated 2026-08-16 against `~/.hermes/hermes-agent`)
+> **Assumed:** forwarding the full path is correct for both uvicorn `--root-path` (ASGI spec: `path`
+> includes `root_path`) and gunicorn `SCRIPT_NAME`. Slice 1E's fixture tests (page + nested asset + POST
+> for both kinds) are the arbiter; if uvicorn double-prefixes, the ASGI proxy strips the prefix instead
+> and this section is updated.
 
-- **Spawn:** `<hermes_venv_python> -m acp_adapter.entry` with `cwd=<session workdir>` (`ONTHEROAD_HERMES_PYTHON` defaults to `~/.hermes/hermes-agent/venv/bin/python`, falling back to `.venv/bin/python`; equivalent to the `hermes acp` console script). stdout is reserved for ACP JSON-RPC; logs go to stderr (captured into our structured log). Hermes loads its own model credentials from `~/.hermes/.env` — the product itself needs no LLM key.
-- **Transport:** Agent Client Protocol — JSON-RPC 2.0, newline-delimited over stdio (Hermes runs `acp.run_agent(agent, use_unstable_protocol=True)`; the Python `agent-client-protocol` package's stdio framing).
-- **Handshake:** we send `initialize` (`{protocolVersion, clientCapabilities}`); response advertises `agentCapabilities` incl. session list/resume/fork. If `authMethods` demands `terminal-setup`, we surface a clear error event ("run `hermes acp --setup` on the VM") rather than proxying interactive setup.
-- **Session start:** `session/new` → `{"sessionId": ...}` (persisted as `adapter_session_ref`). **Attach after restart:** `session/load` (falling back to `session/resume`) with the stored id — Hermes replays state from its own SessionDB.
-- **User message:** `session/prompt` with `{"sessionId", "prompt": [{"type": "text", "text": ...}]}`. The call stays open for the whole turn; its response `{"stopReason": "end_turn" | "cancelled" | ...}` maps to our `turn_end`.
-- **Streamed events:** `session/update` notifications; `update.sessionUpdate` discriminates: `agent_message_chunk` → `agent_text`; `agent_thought_chunk` → `agent_thought`; `tool_call` / `tool_call_update` (with status, kind, content) → `tool_start`/`tool_update`/`tool_end`; `plan` → `status`; `usage_update` (token `Usage`) → `usage`; `current_mode_update`/`session_info_update` → `status`.
-- **Permissions:** Hermes calls the client method `session/request_permission`; we persist a `permission_request` event (options included), render approve/deny buttons, and reply via `respond_permission` (Phase 1 auto-selects the reject-safe default with a labelled notice; Phase 2 wires real buttons).
-- **Cancel:** `session/cancel` notification.
-- **Risk note:** the ACP surface is stable enough for Phase 1 implementation, but live-key testing is gated behind `ONTHEROAD_TEST_HERMES=1` (see roadmap assumption); the EchoAdapter (same ABC, trivial line protocol subprocess: replies by streaming the user text back in chunks with fake tool events) is the deterministic test double and a real selectable "Echo (dev)" agent in the UI.
+## Data Flow — primary journey
 
-### Hermes placement
-
-> **Assumed:** Hermes runs **in the same container** as the server (Docker image installs hermes-agent into `/opt/hermes`, mounts `~/.hermes` as a volume for config/keys/session DB). One container keeps compose trivial and matches "server must be self-contained"; local no-Docker dev uses the already-installed `~/.hermes/hermes-agent`.
+1. Browser → `/auth/dev` (local) or Zer0 OIDC → `code0_session` cookie.
+2. `POST /api/builds {idea}` → `builds` row (`intake`) → background task `intake.service.run_round(build, 1)` → `claude/cli.run_json` → `IntakeReply` → `question_cards` row + `intake_round` event.
+3. Browser on `/b/<id>` opens `GET /api/builds/<id>/events` (SSE) → renders card → `POST …/questions/<card>/answer`.
+4. Intake loop (1 s tick) sees the answered (or deadline-passed → assumed) card, marks it consumed, runs the next round → … → `BriefReply` → `builds.brief`, status `queued`, `brief_ready` event.
+5. Dispatcher (2 s tick) finds no build holding the tenant slot → claims the oldest `queued` (`FOR UPDATE SKIP LOCKED`) → `running`, bridge token → `LocalRunner.start`.
+6. Worker: workspace + `.code0/mcp.json` → `claude -p` stream → each line → storage log, limit detector, highlight extractor → `events` (+ bundle on commit).
+7. `ask_user` → bridge → `POST /internal/builds/<id>/questions` → card + `needs_you` → person answers (step 3) → bridge poll returns answers → tool result.
+8. `result` success → manifest check → bundle → `demos.launcher.verify_snapshot` → `demo_status=ready`, `succeeded`, `demo_ready` event.
+9. Anyone → `/apps/<id>/` → `demos.manager` prepares + starts the MVP on demand → proxied.
 
 ## Stack
 
-> **Assumed** throughout — intake stated no stack preference; each choice traces to a requirement.
-
-| Choice | What | Rationale |
-|---|---|---|
-| Language/runtime | Python 3.12 + `uv` | Hermes is Python; subprocess + ACP client integration is native; one-language repo. |
-| Web framework | FastAPI + uvicorn | Async WebSockets + REST + static files in one process; the brief's "plain uvicorn command" requirement. |
-| Realtime transport | WebSocket (single per attached session) | Bidirectional (user messages + approvals inbound, events outbound); `since_seq` backfill makes reconnect trivial vs SSE+POST split. |
-| Persistence | SQLite (WAL) via `aiosqlite`, in-repo migration runner (`ontheroad/db/migrate.py`, numbered SQL files) | Brief names SQLite; single-user single-process; production engine == test engine; zero ops cost. |
-| Agent protocol client | Hand-rolled ACP JSON-RPC client (asyncio streams, ~200 lines) | Only a client-side subset is needed; avoids depending on the fast-moving `agent-client-protocol` package server API; keeps the adapter agent-agnostic. |
-| Frontend | Zero-build static PWA: vanilla ES modules, vendored `marked.min.js` (markdown) + `dompurify` (sanitize), CSS custom props | Served single-origin by FastAPI; no build toolchain per brief; phone-first CSS. |
-| E2E | Playwright (headless Chromium) script | The primary journey is JS-driven; per phases.md the smoke must execute the real browser path and assert content. |
-| Reverse proxy | In-app `httpx.AsyncClient` streaming proxy at `/preview/{id}/{port}/` | Stable URL per session/port with no extra infra (no nginx/traefik). |
-| Auth | Single bearer token (`ONTHEROAD_TOKEN`, ≥32 chars) — `Authorization` header on REST, `?token=` on WS upgrade; constant-time compare | Brief mandates token auth even on Tailscale. |
-| Observability | `structlog`-style JSON lines to stdout via stdlib `logging` + custom formatter: `ts, level, event, session_id, seq, method, path, status, latency_ms, input_summary, output_summary, error` | Phase-1 requirement; grep-able on the VM; no vendor. |
-| Push (Phase 3) | `pywebpush` + VAPID keys | Standard PWA Web Push, no APNs/FCM accounts needed for browser push. |
-| Deploy | One Docker image (server + PWA + SQLite volume + Hermes), docker-compose locally, same image on a GCP VM | Brief requirement; low cost = one small VM. |
-| LLM provider | None in-product; Hermes brings its own via `~/.hermes/.env` | Brief: no AI in product V1 (`spec/agent.md`). |
+| Choice | Rationale |
+|---|---|
+| Python ≥3.12, uv | **Binding** (intake). One interpreter for service, worker, bridge, and the MVPs it builds. |
+| FastAPI + uvicorn | **Binding**. Async where it matters (SSE, reverse proxy, background loops). |
+| Postgres 17 (local: `code0` / `code0_test` on `/tmp:5432`; cloud: Cloud SQL `ai-agent-db`, database `code0`) | **Binding**. Never SQLite for code0's own data. |
+| SQLAlchemy 2.0 ORM (sync) + psycopg 3 (`psycopg[binary]`) + Alembic | **Binding** (SQLAlchemy + Alembic). Sync sessions keep the worker a plain process and models shared; async endpoints call DB through `run_in_threadpool`. > **Assumed:** sync over async SQLAlchemy — fewer moving parts, DB load is tiny. |
+| pydantic v2 + pydantic-settings | typed config and the intake/ask_user/manifest schemas with clear validation errors fed back to Claude. |
+| `claude` CLI (Node, installed globally; `CODE0_CLAUDE_BIN`) | **Binding**: Pro subscription, no API key; the harness plugin runs inside it. |
+| `mcp` Python SDK (stdio server) | ask_user bridge (spec/agent.md §5). |
+| httpx | Zer0 discovery/JWKS/token calls; streaming reverse proxy for demos; bridge → service. |
+| PyJWT[crypto] | RS256 ID-token verification against Zer0 JWKS (identity contract). |
+| itsdangerous | signed, short-lived `code0_login` cookie holding state/nonce/PKCE verifier — no login-state table. |
+| Frontend: zero-build vanilla JS (ES modules) + one CSS file, served by FastAPI `StaticFiles` | > **Assumed:** three simple screens, no client routing or component reuse at scale → no build pipeline. EventSource gives auto-reconnect with `Last-Event-ID`. |
+| SSE (not WebSocket) for the timeline | one-way, auto-resume by seq built into the browser, passes through Cloud Run. |
+| DB polling (1 s) for SSE fan-out (not LISTEN/NOTIFY, not in-memory) | writers live in another process/container; polling by `seq` is trivially gap-free; cost negligible at team scale. |
+| Demo = subprocess + reverse proxy (not in-process ASGI mount) | MVP deps isolated in their own venv; a crashing or hanging MVP can't take code0 down; killable; same model in Cloud Run. |
+| Playwright (Python, dev dependency) | headless-browser e2e — the primary journey is JS-driven. |
+| Dev port 8001 (`CODE0_PORT`) | avoids 8000; internal URL for the bridge defaults to `http://127.0.0.1:<port>`. |
+| Phase 2: Cloud Run service + Cloud Run Job (same image), GCS bucket `code0-builds-ai-agent-boilerplate0`, Secret Manager, project `ai-agent-boilerplate0`, `us-central1` | from the brief; the `BuildRunner`/`Storage` interfaces make it a swap. |
 
 ## Layout
 
 ```
-on-the-road/
-├── pyproject.toml            # uv-managed; fastapi, uvicorn, aiosqlite, httpx, websockets
-├── uv.lock
-├── .env.example              # ONTHEROAD_TOKEN, ONTHEROAD_DB_PATH, ONTHEROAD_PORT,
-│                             # ONTHEROAD_HERMES_PYTHON, ONTHEROAD_TEST_HERMES, (P3) VAPID keys
-├── Dockerfile                # server + PWA + hermes-agent in /opt/hermes
-├── docker-compose.yml        # one service; volumes: ./data:/data, ~/.hermes:/root/.hermes
-├── README.md
-├── spec/
-├── src/ontheroad/
-│   ├── main.py               # app factory, router mounting, static mount, lifespan
-│   ├── config.py             # env-driven Settings (single source of config truth)
-│   ├── auth.py               # bearer-token middleware + WS token check
-│   ├── logging.py            # structured JSON logging setup + request middleware
-│   ├── db/
-│   │   ├── __init__.py       # connection management (WAL, per-session write lock)
-│   │   ├── migrate.py        # runner: apply + --verify
-│   │   └── migrations/       # 0001_init.sql, 0002_usage.sql, ...
-│   ├── adapters/
-│   │   ├── base.py           # AgentAdapter ABC, AgentEvent, registry
-│   │   ├── echo.py           # EchoAdapter + echo_child.py subprocess script
-│   │   └── hermes_acp.py     # HermesACPAdapter + minimal ACP JSON-RPC client
-│   ├── sessions/
-│   │   ├── manager.py        # SessionManager: lifecycle, persist-then-broadcast
-│   │   └── store.py          # event/session queries (append, range since_seq, list)
-│   ├── api/
-│   │   ├── sessions.py       # REST: list/create/attach/message/cancel
-│   │   ├── stream.py         # WebSocket endpoint (backfill + live)
-│   │   ├── approvals.py      # (P2) permission responses
-│   │   └── usage.py          # (P2) daily totals + event/audit queries
-│   ├── usage/                # (P2) rollup logic
-│   ├── preview/              # (P2) reverse proxy; (P3) screenshot.py
-│   ├── push/                 # (P3) web push
-│   ├── term/                 # (P3) PTY websocket
-│   ├── files/                # (P3) diff/file endpoints
-│   └── static/               # the PWA (zero-build)
-│       ├── index.html  app.js  api.js  chat.js  styles.css
-│       ├── jam.js usage.js preview.js git.js   # (P2)
-│       ├── term.js diff.js                     # (P3)
-│       ├── manifest.webmanifest  sw.js  icons/
-│       └── vendor/           # marked.min.js, purify.min.js, (P3) xterm
-└── tests/
-    ├── unit/                 # adapters, store, auth, seq logic
-    ├── integration/          # real server + real SQLite + EchoAdapter; restart & backfill tests
-    ├── live/                 # ONTHEROAD_TEST_HERMES=1 — real Hermes over ACP
-    └── e2e/smoke.py          # Playwright: token → session → send → stream → reload → intact
+pyproject.toml            # name "code0"; main deps incl. psycopg[binary], alembic, sqlalchemy, mcp; dev group: pytest, pytest-asyncio, playwright
+uv.lock
+alembic.ini               # script_location = src/code0/db/migrations; URL from CODE0_DATABASE_URL
+.env.example
+README.md
+spec/                     # this spec
+scripts/
+  spike_cli.py            # scaffold-gate CLI spike (spec/roadmap.md)
+src/code0/
+  __init__.py
+  __main__.py             # uvicorn.run("code0.main:app", host=CODE0_HOST, port=CODE0_PORT)
+  main.py                 # create_app(), app
+  config.py
+  logging.py              # REUSED from ontheroad/logging.py (JsonFormatter, RequestLoggingMiddleware minus the request_errors audit)
+  errors.py               # AppError(code, message, status, detail) + handlers → error envelope
+  events.py               # REUSED design of ontheroad/sessions/store.py append/events_since (seq under lock), ported to Postgres row lock
+  questions.py
+  db/
+    __init__.py
+    engine.py
+    models.py
+    migrations/
+      env.py
+      script.py.mako
+      versions/0001_initial.py
+  storage/
+    __init__.py           # get_storage()
+    base.py
+    local.py
+  claude/
+    __init__.py
+    cli.py
+    limits.py
+    credentials.py
+  auth/
+    __init__.py
+    sessions.py           # S0
+    oidc.py               # 1A
+    dev_login.py          # 1A
+    routes.py             # 1A (S0 stub)
+  intake/                 # 1C
+    __init__.py
+    schema.py
+    service.py
+    loop.py
+    routes.py             # (S0 stub)
+  builds/                 # 1D
+    __init__.py
+    routes.py             # (S0 stub)
+    internal_routes.py
+    queue.py
+    runner.py
+    timers.py
+  worker/                 # 1B
+    __init__.py
+    __main__.py           # `python -m code0.worker run <build_id>`
+    session.py
+    highlights.py
+    checkpoint.py
+    failures.py
+    workspace.py
+  askbridge/
+    __init__.py
+    __main__.py           # S0 spike mode; 1B adds HTTP mode
+  demos/                  # 1E
+    __init__.py
+    manifest.py
+    launcher.py           # (S0 stub with the signatures above)
+    manager.py
+    proxy.py              # REUSED core of ontheroad/preview/proxy.py (hop-by-hop stripping, streaming) without token auth
+    routes.py             # (S0 stub)
+  web/                    # 1F
+    __init__.py
+    routes.py             # (S0 stub)
+    static/
+      login.html  index.html  build.html
+      app.css
+      app.js              # shared: api() with CSRF + 401 redirect, formatting, timers
+      home.js  build.js
+  prompts/
+    intake.md  intake_repair.md  build.md  resume_after_limit.md  repair_demo.md
+tests/
+  conftest.py             # S0: test DB, truncation, app client, session fixtures, fake CLI fixture
+  fixtures/
+    fake_claude.py        # S0
+    fake_issuer.py        # 1A
+    stub_worker.py        # 1D
+    streams/              # *.jsonl stream fixtures (spike_* from S0; build_* from 1B)
+    intake/               # *.json intake replies (spike_round.json from S0; others 1C)
+    mvp_fastapi/  mvp_flask/   # 1E: tiny MVP repos with code0.json + uv.lock
+  unit/<area>/            # core (S0), auth, intake, builds, worker, demos
+  integration/<area>/
+  e2e/
+    test_ui_fake.py       # 1F
+    test_real_build.py    # 1F (real CLI; CODE0_REAL_E2E=1)
+data/                     # gitignored: bucket/, workspaces/, demos/, logs/, tmp/
 ```
+
+**Reused from the old `ontheroad` package** (ported into `code0`, then the old file deleted):
+`logging.py` (JSON formatter + request middleware), the event-log design (monotonic per-parent `seq`
+assigned in one locked append; backfill `since_seq` then live — now SSE with `Last-Event-ID`), the
+streaming reverse-proxy core from `preview/proxy.py`, the env-driven settings pattern from `config.py`
+(now pydantic-settings).
+
+**Deleted** (old On The Road product, removed by the scaffold slice): `src/ontheroad/**` (Hermes ACP
+and echo adapters, approvals, usage metering + rollup, PTY terminal websocket, files/diff router, preview
+screenshot, session manager, token auth, SQL-file migrations, aiosqlite store, old PWA `static/`),
+`frontend/**` (React + xterm.js app), root `package.json` / `package-lock.json`, `docker-compose.yml`,
+`Dockerfile` (rewritten in Phase 2 under `deploy/`), `deploy/gcp-vm.md`, the old `tests/**`, and the old
+spec capability files listed in `spec/capabilities/index.md`.
+
+## Configuration (`.env.example` documents every variable)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CODE0_ENV` | `local` | `local` \| `production` |
+| `CODE0_HOST` / `CODE0_PORT` | `127.0.0.1` / `8001` | bind |
+| `CODE0_PUBLIC_URL` | `http://localhost:8001` | redirect URI base, demo links |
+| `CODE0_INTERNAL_URL` | `http://127.0.0.1:${CODE0_PORT}` | what the ask bridge calls |
+| `CODE0_DATABASE_URL` | `postgresql+psycopg://sai@/code0?host=/tmp` | |
+| `CODE0_TEST_DATABASE_URL` | `postgresql+psycopg://sai@/code0_test?host=/tmp` | tests only |
+| `CODE0_SESSION_SECRET` | — (required, ≥ 32 chars) | signs `code0_login` cookie |
+| `CODE0_ZER0_ISSUER` | unset (Zer0 sign-in off) | e.g. `http://localhost:8090` |
+| `CODE0_ZER0_CLIENT_ID` | `code0` | |
+| `CODE0_ZER0_CLIENT_SECRET` | — | secret |
+| `CODE0_ZER0_TENANT` | `smalltech` | |
+| `CODE0_DEV_LOGIN` | `0` | `1` allowed only with `CODE0_ENV=local` |
+| `CODE0_CLAUDE_BIN` | `claude` | command string (shlex-split), e.g. a fake CLI in tests |
+| `CLAUDE_CODE_OAUTH_TOKEN` | unset locally | owner's `claude setup-token` value (cloud) |
+| `CODE0_INTAKE_MODEL` | `sonnet` | |
+| `CODE0_BUILD_MODEL` | empty (CLI default) | |
+| `CODE0_HARNESS_MODE` / `CODE0_HARNESS_DIR` | `slash` / unset | spec/agent.md §4.3 |
+| `CODE0_INTAKE_MIN_ROUNDS` / `CODE0_INTAKE_MAX_ROUNDS` | `3` / `6` | |
+| `CODE0_ANSWER_TIMEOUT_MIN` | `30` | needs-you timeout (float minutes) |
+| `CODE0_BUILD_MAX_HOURS` | `6` | active-time cap |
+| `CODE0_TZ` | machine zone | reset-time parsing fallback |
+| `CODE0_DATA_DIR` | `./data` | bucket, workspaces, demos, logs |
+| `CODE0_STORAGE` / `CODE0_GCS_BUCKET` | `local` / unset | Phase 2: `gcs` |
+| `CODE0_RUNNER` | `local` | Phase 2: `cloudrun` |
+| `CODE0_WORKER_CMD` | `<python> -m code0.worker` | tests point it at `tests/fixtures/stub_worker.py` |
+| `CODE0_UV_BIN` | `uv` | used to install/start demos |
+| `CODE0_DEMO_MAX_RUNNING` / `CODE0_DEMO_IDLE_MIN` | `3` / `15` | |
+| `CODE0_LOG_LEVEL` | `INFO` | |
+| `CODE0_REAL_CLAUDE` / `CODE0_REAL_E2E` | `0` / `0` | enable real-CLI tests |
 
 ## Conventions
 
-- **Naming:** modules/functions `snake_case`; classes `PascalCase`; constants `UPPER_SNAKE`; event types are lowercase snake strings matching the `AgentEvent.type` literals listed above; API JSON keys `snake_case`.
-- **Error shape (all REST errors):** `{"error": {"code": "<machine_code>", "message": "<human>", "detail": {...}}}` with proper HTTP status; codes: `unauthorized`, `not_found`, `session_conflict`, `adapter_unavailable`, `bad_request`, `internal`. WebSocket fatal errors send a final `{"type":"error", ...}` event then close with code 1011 (or 4401 for auth).
-- **IDs:** session ids are `uuid4` hex strings generated server-side; `seq` is a per-session `INTEGER` starting at 1, assigned only inside the store's append (single writer lock per session).
-- **Logging fields:** every request/WS/adapter log line is one JSON object with at minimum `ts`, `level`, `event`; requests add `method, path, status, latency_ms`; session events add `session_id, seq, event_type, input_summary/output_summary` (summaries truncated to 200 chars). No print(), no secrets/token values in logs.
-- **Async discipline:** all I/O async; adapter subprocess reads via `asyncio` streams; blocking work (screenshots) in `asyncio.to_thread`.
-- **Tests:** pytest + pytest-asyncio; files `tests/<tier>/test_<unit>.py`; integration tests get a fresh temp SQLite file (same engine as prod) and run migrations via the real runner; no mocking of the DB or the adapter subprocess in integration; asserts check concrete values (exact seq ranges, exact proxied bytes, summed token counts), never just status codes.
-- **Frontend:** ES modules, no framework, no globals except `window.OTR` namespace; all agent-origin HTML sanitized with DOMPurify before insertion; every stubbed control carries the `.stub` class and a visible "coming soon" label.
-- **Migrations:** additive numbered SQL; never edit an applied migration; `migrate.py --verify` prints the applied version and is part of every gate.
+- **Naming:** modules `snake_case`; ORM classes singular `CamelCase` (`Build`, `QuestionCard`), tables plural `snake_case`; build ids `b_xxxxxxxxxx`; event kinds and statuses lower `snake_case` strings (spec/data.md), defined once as `StrEnum`s in `db/models.py`.
+- **Error envelope** at every API boundary: `{"error": {"code": "<snake_case>", "message": "<plain English>", "detail": {}}}`. Codes: `unauthenticated` 401, `forbidden` 403, `csrf` 403, `not_found` 404, `conflict` 409, `validation` 422, `demo_starting` 503, `internal` 500 (never a stack trace). HTML routes render a plain error page instead.
+- **Logging:** one JSON object per line to stdout: `ts`, `level`, `event`, plus fields. Required events: `request` (method, path, status, latency_ms), `claude_call` (spec/agent.md §10), `highlight`, `limit`, `dispatch` (build_id, action), `demo` (build_id, action, port, ms), `auth` (sub, tenant, decision). Never log tokens, cookies, prompts, or raw stream lines.
+- **Settings/singletons** expose reset seams: `reset_settings()`, `db.engine.reset_engine()`, `storage.reset_storage()`.
+- **Time:** `datetime.now(UTC)` only via `code0.db.models.utcnow()` (monkeypatchable).
+- **Subprocesses:** always argv lists, never `shell=True`; every long-lived child in its own process group.
+- **Tests:**
+  - `tests/unit` — pure functions (highlight rules, limit parser, timers, schema validation, argv/env builders) and DB-backed services; `tests/integration` — HTTP via `httpx.AsyncClient(ASGITransport)` and real subprocesses (worker, bridge, fake CLI, fixture MVPs); `tests/e2e` — live server + Playwright.
+  - Real Postgres only: `CODE0_TEST_DATABASE_URL` must point at a database whose name ends in `_test` (conftest refuses otherwise). Session start: drop + recreate schema `public`, `alembic upgrade head`. Each test: `TRUNCATE … RESTART IDENTITY CASCADE` on all tables (cross-process safe).
+  - Fake CLI: `CODE0_CLAUDE_BIN="<sys.executable> tests/fixtures/fake_claude.py"`, scenario via `FAKE_CLAUDE_SCENARIO` (a `.json` reply file, a directory of `round_<n>.json`, or a `.jsonl` stream with directives `{"_sleep": s}`, `{"_exit": n}`, `{"_ask_user": {…tool input…}}` — the last spawns the bridge from `--mcp-config` and calls the real tool over MCP stdio, printing matching `tool_use`/`tool_result` lines), `FAKE_CLAUDE_SCENARIO_RESUME` used when `--resume` is passed, and `FAKE_CLAUDE_RECORD=<file>` appending `{"argv": [...], "stdin": "..."}` per call.
+  - Real-CLI tests are skipped unless `CODE0_REAL_CLAUDE=1` (and `CODE0_REAL_E2E=1` for the long build); a gate that lists the flag is BLOCKED if they skip.
+  - `pytest.ini_options`: `asyncio_mode = "auto"`, `testpaths = ["tests"]`, timeout per test 120 s except e2e.
+
+## Security notes
+
+- The build session runs with `--permission-mode bypassPermissions` in its workspace. Locally that means
+  the owner's user permissions on this Mac. > **Assumed:** acceptable for Phase 1 (owner-operated,
+  team-internal); Phase 2 runs builds inside a Cloud Run Job container.
+- Demos run generated code. They get a scrubbed env (no secrets, no `CODE0_*`) and bind to 127.0.0.1.
+  > **Assumed:** in Phase 2 they run inside the code0 service container with the same scrubbing; moving
+  them to a separate sandboxed service is a later hardening item.
+- The bridge token is per build, random 32 bytes, stored hashed, valid only while the build is non-terminal.
+- Demo responses are served on the same origin as code0: the proxy never forwards `code0_session`, and
+  code0's cookies are `Path=/` but `HttpOnly`; state-changing code0 APIs require the CSRF header, so a demo
+  page's scripts cannot act as the user. > **Assumed:** same-origin demos are acceptable for an internal tool.
+
+## Phase 2 deployment notes (design seams only)
+
+- One image (Python + uv, Node + `@anthropic-ai/claude-code`, git, harness plugin baked in) serves both
+  the service (`python -m code0`) and the job (`python -m code0.worker run <id>`).
+- Scale-to-zero: the dispatcher only runs while an instance is up, so the worker calls
+  `POST /internal/dispatch` on finish and the service dispatches on every API hit; intake/answer deadlines
+  are also checked on each request to `/api/builds*`.
+- The job reaches the service at `CODE0_INTERNAL_URL` (the service URL) for the ask bridge.

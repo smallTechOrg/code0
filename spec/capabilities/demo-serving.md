@@ -1,0 +1,44 @@
+# Capability: Demo serving
+
+## What It Does
+Serves each finished MVP publicly at `/apps/<build_id>/`, starting it on demand from its stored repo snapshot and stopping it when idle.
+
+## Inputs
+| Input | Type | Source | Required |
+|---|---|---|---|
+| Request to `/apps/<build_id>/…` | HTTP (any method) | anyone's browser | yes |
+| Repo snapshot | git bundle | storage `builds/<id>/repo.bundle` | yes |
+| Run manifest `code0.json` | JSON in the repo root | the MVP repo | yes |
+
+## Outputs
+| Output | Type | Destination |
+|---|---|---|
+| Proxied MVP response | HTTP | browser |
+| "Starting demo…" page (auto-refresh every 2 s) while booting | HTML | browser |
+| Plain error page ("This demo isn't available: …") | HTML 404/502/503 | browser |
+| Demo run state (starting / running / stopped / broken, port, last hit) | in-memory | demo manager |
+
+## External Calls
+| System | Operation | On Failure |
+|---|---|---|
+| Storage | fetch bundle | 404 page "No demo for this build" |
+| Dependency install for the MVP (isolated per demo) | install from the MVP's lockfile | 503 page with the last 20 lines of install output; state `broken` for 5 min, then retried on next hit |
+| MVP process | start on a free local port with its base path set; health probe | 502 page "The demo failed to start" + last 20 log lines |
+
+## Business Rules
+- Public: no sign-in, no code0 cookies forwarded to the MVP (the `code0_session` cookie is stripped from proxied requests).
+- Only builds with `demo_status = ready` are served; others get the 404 page.
+- The full path including `/apps/<build_id>` is forwarded; the MVP is started with `ROOT_PATH`/`BASE_PATH` = `/apps/<build_id>` and must generate links under it (enforced by the build prompt, verified before `succeeded`).
+- Each demo runs in its own extracted directory with its own environment; SQLite data lives in that directory and is lost on stop (ephemeral demo data).
+- At most `CODE0_DEMO_MAX_RUNNING` (default 3) demos run at once; starting another stops the least-recently-used. A demo idle for `CODE0_DEMO_IDLE_MIN` (default 15) minutes is stopped.
+- Concurrent first hits start the demo once.
+- The same launcher used for serving is used by the build worker to verify a demo before a build is marked `succeeded`.
+
+## Success Criteria
+- [ ] For the fixture FastAPI MVP: first `GET /apps/<id>/` (Accept text/html) returns the starting page; within 30 s `GET /apps/<id>/` returns the MVP's page containing its fixture text, and `GET /apps/<id>/static/app.css` returns the fixture CSS.
+- [ ] A `POST /apps/<id>/api/items` with JSON body is proxied and the following `GET /apps/<id>/api/items` returns the posted value.
+- [ ] The same assertions pass for the fixture Flask (WSGI) MVP.
+- [ ] Ten concurrent first requests start exactly one MVP process.
+- [ ] With idle timeout set to 0.02 min the demo process is gone after the reaper tick and the next hit restarts it.
+- [ ] A build without `demo_status = ready` returns 404 with the plain page; a manifest pointing at a missing module returns 502 with the log tail.
+- [ ] The proxied request never contains the `code0_session` cookie.

@@ -1,39 +1,74 @@
-# API Contract — On The Road
+# API Contract — code0
 
-Single origin, port 8100. All `/api/*` and `/preview/*` require `Authorization: Bearer <ONTHEROAD_TOKEN>`; WebSockets pass `?token=<...>` on upgrade (browsers can't set headers on WS). Errors use the shape in `spec/architecture.md` → Conventions. `/healthz` and static files are unauthenticated (the PWA shell contains no data).
+Single origin, `http://127.0.0.1:8001` locally. JSON bodies; errors use the envelope in
+`spec/architecture.md` → Conventions. Auth columns: `public` (no session), `viewer`/`editor` (code0
+session cookie with at least that role; missing session → 401 `unauthenticated`, low role → 403
+`forbidden`), `bridge` (`Authorization: Bearer <per-build token>`). Every state-changing browser request
+(POST) needs header `X-CSRF-Token` = the session's CSRF token (403 `csrf` otherwise).
 
-## Phase 1
+## Health
 
-| Method & Path | Purpose | Request | Response |
+| Method | Path | Auth | Response |
 |---|---|---|---|
-| GET `/healthz` | liveness | — | `{"status":"ok","version":"..."}` |
-| GET `/api/me` | token check for the login screen | — | `{"ok":true}` (401 otherwise) |
-| GET `/api/sessions` | home-screen list | — | `{"sessions":[{id,title,adapter,status,workdir,last_seq,updated_at}]}` sorted by updated_at desc |
-| POST `/api/sessions` | create session | `{"adapter":"hermes"\|"echo","title"?,"workdir"?}` (workdir default `ONTHEROAD_DEFAULT_WORKDIR`, else server cwd) | 201 `{session}` — spawns adapter; `adapter_unavailable` if spawn/handshake fails |
-| GET `/api/sessions/{id}` | session detail | — | `{session}` |
-| POST `/api/sessions/{id}/attach` | (re)start adapter for an idle/error session (uses `adapter_session_ref` → ACP `session/load`) | — | `{session}` |
-| POST `/api/sessions/{id}/message` | send user turn | `{"text":"..."}` | 202 `{"seq":N}` (the persisted user_message seq) |
-| POST `/api/sessions/{id}/cancel` | interrupt current turn | — | 202 `{}` |
-| GET `/api/sessions/{id}/events?since_seq=N&limit=M&type=...` | transcript/audit range query (paged, ordered by seq) | — | `{"events":[{seq,type,payload,ts}],"last_seq":L}` |
-| WS `/api/sessions/{id}/stream?token=...&since_seq=N` | live stream | client→server frames: `{"type":"user_message","text"}` \| `{"type":"ping"}` | server→client: backfill events N+1.. then live, each `{"seq","type","payload","ts"}`; `{"type":"pong"}`; fatal `{"type":"error",...}` then close |
+| GET | `/healthz` | public | `{"ok": true, "db": "ok"\|"error", "claude_bin": bool}` (503 if db error) |
 
-Stream contract (the durability core): the server snapshots `last_seq`, sends persisted N+1..last_seq, then atomically joins the broadcast set before releasing new appends to it — the client sees one strictly-increasing seq stream. Clients render idempotently by seq (dedupe on the off chance of overlap) and reconnect with `since_seq = highest rendered`.
+## Auth (slice 1A)
 
-## Phase 2
+| Method | Path | Auth | Behaviour |
+|---|---|---|---|
+| GET | `/login` | public | login page (served by 1F): "Sign in with Google" (Zer0) and, when enabled, "Dev sign-in" |
+| GET | `/auth/zer0/start?next=/path` | public | builds state, nonce, PKCE verifier; stores them in a signed, HttpOnly, 10-min cookie `code0_login`; 302 to Zer0 `authorization_endpoint` with `tenant=CODE0_ZER0_TENANT` |
+| GET | `/auth/zer0/callback?code&state` | public | verifies state cookie, exchanges code (client_secret_basic), verifies ID token (spec/capabilities/sign-in.md), upserts user, creates session, sets `code0_session` (HttpOnly, SameSite=Lax, Secure unless local), 302 to `next` (path-only) or `/`. Error → 403 HTML page with plain reason |
+| GET | `/auth/dev` | public, only if dev login enabled (else 404) | dev form: email, name, role |
+| POST | `/auth/dev` | same | form fields `email, name, role` → user `dev:<email>`, session, 302 `/` |
+| POST | `/auth/logout` | viewer | deletes session, clears cookie, 302 `/login` |
+| GET | `/api/me` | viewer | `{"user": {"id","email","name","picture"}, "tenant", "role", "csrf_token", "dev": bool}` |
 
-| Method & Path | Purpose | Response |
+## Builds (slices 1C and 1D)
+
+Build summary object (`BuildSummary`):
+```
+{id, title|null, idea_excerpt (≤120), status, stage|null, scope, created_by:{name,email},
+ created_at, queued_at, started_at, finished_at, paused_seconds, paused_until|null,
+ queue_position|null, needs_you: bool, demo_url|null ("/apps/<id>/" when demo_status=ready)}
+```
+Build detail (`BuildDetail`) = summary + `{idea, brief, phase1_path, assumptions, failure_kind,
+failure_reason, output_tail (failed only), result_summary, last_seq, cards: [Card], timers: Timers}`.
+`Card = {id, source, round, ack, context, questions, status, answers, answered_by:{name}|null,
+deadline_at, created_at, answered_at, error}`. `Timers = {total_s, active_s, paused_s, stages:
+[{stage, started_at, ended_at|null, seconds}]}` computed by `builds/timers.py` from stage/paused events.
+
+| Method | Path | Auth | Slice | Behaviour |
+|---|---|---|---|---|
+| POST | `/api/builds` | editor | 1C | body `{idea: str, scope?: "phase1"\|"full", skip_intake?: bool}` → 201 `BuildDetail` (status `intake`); first round requested in the background. 422 `validation` on bad idea length |
+| POST | `/api/builds/{id}/intake/retry` | editor | 1C | re-runs the round whose card is in `error` → 202 |
+| GET | `/api/builds?status=&limit=50` | viewer | 1D | `{"builds": [BuildSummary]}` newest first, tenant-scoped |
+| GET | `/api/builds/{id}` | viewer | 1D | `BuildDetail`; 404 `not_found` (other tenant also 404) |
+| GET | `/api/builds/{id}/events?since=N` | viewer | 1D | `text/event-stream`. Replays events with `seq > max(N, Last-Event-ID)` then streams new ones (DB poll every 1 s). Each: `id: <seq>`, `event: highlight`, `data: {seq, kind, title, detail, created_at}`. `: ping` comment every 15 s. Closes 5 s after a terminal status event |
+| POST | `/api/builds/{id}/questions/{card_id}/answer` | editor | 1D | body `{answers: [{question_id, selected: [label], other?: str}]}` or `{let_code0_decide: true}` → 200 `Card`. Labels must exist; ≥1 selection or `other` per question (422 otherwise); card not pending → 409 `conflict`. Works for intake and build cards (marks `answered`/`assumed`, writes highlight, build `waiting`→`running` for build cards) |
+| POST | `/api/builds/{id}/cancel` | editor | 1D | intake/queued → `cancelled` at once; running/waiting/paused → `cancel_requested=true`, 202 |
+| GET | `/api/claude/status` | viewer | 1D | `{state, resets_at, message}` for the session's tenant |
+
+## Internal — ask bridge (slice 1D; called by `code0.askbridge`, slice 1B)
+
+| Method | Path | Auth | Behaviour |
+|---|---|---|---|
+| POST | `/internal/builds/{id}/questions` | bridge | body = the `ask_user` tool input (spec/agent.md §5) → 201 `{card_id, deadline_at}`; card source `build`, build → `waiting`, highlight `needs_you`. 409 if build not running |
+| GET | `/internal/builds/{id}/questions/{card_id}` | bridge | `{status, answers, answered_by_name}` |
+| POST | `/internal/builds/{id}/questions/{card_id}/assume` | bridge | if still pending: defaults → `assumed`, highlight `assumed`, build → `running`; returns the card status/answers (idempotent) |
+
+## Demos (slice 1E)
+
+| Method | Path | Auth | Behaviour |
+|---|---|---|---|
+| ANY | `/apps/{id}` | public | 307 → `/apps/{id}/` |
+| ANY | `/apps/{id}/{path:path}` | public | on-demand start + streaming reverse proxy (spec/capabilities/demo-serving.md). While starting: HTML requests get the "Starting demo…" page (200, `Refresh: 2`), others get 503 `demo_starting` with `Retry-After: 2` |
+
+## Pages (slice 1F)
+
+| Path | Auth | Page |
 |---|---|---|
-| GET `/api/usage/daily?days=30` | daily token totals across sessions | `{"days":[{day,input_tokens,output_tokens,total_tokens,cost_usd}] ,"today_total":T}` |
-| POST `/api/sessions/{id}/approvals/{request_id}` | answer a permission_request | body `{"option_id":"..."}` → 202 `{}`; persists `permission_response`, forwards via adapter |
-| GET/… `/preview/{id}/{port}/{path...}` | streaming reverse proxy to `127.0.0.1:{port}` (all methods, headers/body streamed; `X-Forwarded-Prefix` set) | proxied response; 502 `adapter_unavailable` if the port refuses |
-
-## Phase 3
-
-| Method & Path | Purpose |
-|---|---|
-| POST `/api/push/subscribe` / DELETE same | store/remove Web Push subscription; body = PushSubscription JSON |
-| GET `/api/push/vapid` | public VAPID key for the client |
-| WS `/api/sessions/{id}/term?token=...` | PTY in session workdir; raw bytes both ways; resize frame `{"type":"resize","cols","rows"}` |
-| GET `/api/sessions/{id}/diff` | `{"branch","files":[{path,status}],"patch":"<unified diff>"}` from the session workdir git repo |
-| GET `/api/sessions/{id}/file?path=...` | `{"path","content","truncated"}` (read-only, workdir-jailed, 512 KB cap) |
-| POST `/api/sessions/{id}/screenshot` | body `{"port":P,"path":"/"}` → `image/png` of the proxied page (server-side headless Chromium) |
+| `/login` | public | sign-in |
+| `/` | viewer (else 302 `/login`) | home: idea form, Claude status pill, builds list |
+| `/b/{id}` | viewer | build page |
+| `/static/*` | public | CSS/JS |

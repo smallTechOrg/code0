@@ -2,14 +2,11 @@
 
 | Capability | File | Phase |
 |---|---|---|
-| Token Auth | token-auth.md | 1 |
-| Session Management | session-management.md | 1 |
-| Agent Adapter (Hermes ACP + Echo) | agent-adapter.md | 1 |
-| Chat Streaming | chat-streaming.md | 1 |
-| Transcript Durability & Reconnect Backfill | transcript-durability.md | 1 |
-| Render Modes (Jam/Debug) | render-modes.md | 2 |
-| Usage Metering | usage-metering.md | 2 |
-| Preview Proxy | preview.md | 2 |
-| Git Flow Surfacing & Approvals | git-flow.md | 2 |
-| Notifications | notifications.md | 3 |
-| Terminal, Diff & Screenshot | terminal-view.md | 3 |
+| Sign-in & roles (Zer0 identity) | sign-in.md | 1 (dev login + OIDC code path), 2 (production) |
+| Intake Q&A | intake.md | 1 |
+| Autonomous build (queue, highlights, needs-you, limits, failures) | autonomous-build.md | 1 (local), 2 (cloud + resume), 3 (notify, hint & retry) |
+| Demo serving | demo-serving.md | 1 (local bucket), 2 (GCS) |
+
+Removed with the old product (On The Road): agent-adapter, chat-streaming, git-flow, notifications,
+preview, render-modes, session-management, terminal-view, token-auth, transcript-durability,
+usage-metering.

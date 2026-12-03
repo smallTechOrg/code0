@@ -1,25 +1,438 @@
-# AI-Native Design — On The Road
+# AI-Native Design — code0
 
-**Conclusion: no AI capability needed in V1.** The product is a *control plane for* AI agents, not an AI product: all intelligence lives in the driven agent (Hermes, later Codex/Claude Code/aider), which brings its own model credentials. The product itself requires no LLM key, and Phase 1–3 contain no in-product model calls. This is a deliberate brief-level decision, re-examined below opportunity by opportunity.
+**Conclusion: AI capabilities are core.** code0 *is* an AI product: its two AI capabilities are
+(1) **intake** — a Claude-driven Q&A that turns an idea into a brief — and (2) the **build loop** — a
+headless, harness-guided Claude Code session that writes, tests and commits the MVP. Everything around them
+(queueing, highlights, timers, rate-limit handling, demo serving, auth) is deliberately **deterministic
+code**: no extra LLM calls for summaries, classification or highlights.
 
-## Opportunities considered (agentic-ai.md lens)
+The only LLM provider is **Claude through the `claude` CLI on the tenant owner's Claude Pro subscription**.
+There is no API key in the product; the CLI is the "LLM abstraction layer" (`src/code0/claude/cli.py` is
+the single place that spawns it). Model names are env-configurable (`CODE0_INTAKE_MODEL`,
+`CODE0_BUILD_MODEL`) and use CLI aliases (`sonnet`, `opus`) or full slugs.
 
-| Opportunity | Pattern it would use | Decision | Rationale (one line) |
+## 1. Patterns chosen (from `support/patterns/agentic-ai.md`)
+
+| # | Pattern | Where | Why |
 |---|---|---|---|
-| Jam-mode transcript summarizer (milestone/condensed view) | Summarization / map-reduce over event stream | **No — deterministic instead** | ACP already emits structured chunks (message vs thought vs tool_call with kind/status); rule-based condensation (collapse tool runs, show message text, plan updates as milestones) is deterministic, free, offline, and cache-friendly — an LLM summarizer is deferred, not needed, for readability. |
-| Concierge / "ask about my sessions" chat | RAG over event log | **No — deferred** | Single user with ~5 sessions can scan a list; the queryable audit endpoint (`/api/sessions/{id}/events`, filterable) covers V1 needs without a model. |
-| Notification triage ("is the agent truly blocked?") | Classifier step | **No** | ACP gives explicit signals (`session/request_permission`, `stopReason`, status updates); state-machine rules are exact where a classifier would guess. |
-| Auto-reply / auto-approve permissions | Autonomous policy agent | **No** | Approvals are precisely the human-in-the-loop moments the product exists to surface to the phone; automating them defeats the purpose and adds risk. |
-| Screenshot/preview description for small screens | Vision call | **No — deferred** | The screenshot itself is the deliverable; description adds a key requirement and cost for marginal value. |
+| 17 + 5 | ReAct + Tool use | build loop (the Claude Code session reasons, edits files, runs Bash, observes) | the floor for an agent that must act on a repo; provided by the CLI, not re-implemented |
+| 7 | Multi-agent collaboration | inside the build session — harness roles spec-writer / code-generator / qa-auditor via Task | harness doctrine; code0 only *observes* it (highlights) |
+| 6 + 11 | Planning + goal monitoring | harness phases/gates; code0 surfaces gate pass/fail and a final demo-boot check as the goal test | builds run unattended for hours; progress must be measurable |
+| 1 | Prompt chaining | intake: round 1 → round 2 → … → brief, each step a stateless call over the full transcript | ordered steps, no tools needed |
+| 13 | Human-in-the-loop | "needs you" cards (intake rounds and in-build `ask_user`), with timeout → lowest-risk default | person is often away; must never block forever |
+| 10 | MCP | `ask_user` tool served to the build session by a stdio MCP bridge | the only reliable way to get a blocking question out of `claude -p` |
+| 12 | Exception handling & recovery | usage-limit pause/auto-resume, transient retry, demo repair resumes, failure taxonomy | Pro quota is finite; long runs fail in known ways |
+| 18 | Guardrails | intake JSON schema validation + one repair; run-manifest validation; `--disallowedTools AskUserQuestion`; strict MCP config; `ANTHROPIC_API_KEY` stripped from the child env | untrusted model output drives UI and process launch |
+| 19 | Evaluation & monitoring | rule-based highlights, `claude_call` / `highlight` structured logs, raw stream log kept in storage | the user sees progress without transcripts; operators can audit |
 
-## The agentic surface that DOES exist (and its design)
+Considered and rejected:
+- **LLM-written highlights / summaries** — rejected: costs Pro quota and adds nondeterminism; the stream's tool events already carry the facts (§6).
+- **Routing (#2)** — one kind of input (an idea); nothing to route.
+- **Parallelization (#3)** — one Pro quota; builds are serialized on purpose.
+- **Reflection (#4) in code0** — the harness already has an independent qa-auditor; a second critic burns quota.
+- **Memory (#8) beyond the conversation** — intake memory is the stored transcript (question_cards); no cross-build personalization needed now. Iterating on a build (Phase 4) will reuse the build's repo + brief as its memory.
+- **Learning (#9), RAG (#14), A2A (#15), Resource-aware model tiering (#16), Prioritization (#20), Exploration (#21), LLM code execution over data (#22)** — no requirement calls for them. (#16 is partly honoured by using `sonnet` for the cheap intake calls.)
 
-Although the product runs no model, it *hosts* agent loops, so the agent-integration architecture is designed with the agentic catalogue in mind:
+## 2. Composition overview
 
-- **Pattern:** external-agent orchestration via a normalized event protocol (adapter pattern over ACP), analogous to a tool-use loop where the "tool" is a whole agent. See `spec/architecture.md` → *AgentAdapter* for state (`AgentEvent` stream + persisted seq), nodes (send → stream → persist → fan-out), error handling (adapter `error` events, subprocess supervision, permission escalation to human), finalize (`turn_end` from ACP `stopReason`), and concurrency (one subprocess per session, ~5 parallel, per-session writer lock).
-- **Human-in-the-loop:** ACP `session/request_permission` → persisted event → phone approve/deny (Phase 2) is the product's core HITL edge.
-- **Durable state:** the append-only event log is the single state store; every projection (jam, debug, usage, git panel) derives from it — no divergent agent state.
+```
+ idea ──► INTAKE (prompt chain, stateless rounds)                     [server process]
+            round k: claude -p --output-format json  ──► IntakeReply
+              questions → question card → person / timeout default ──┐
+              brief     → builds.brief, status=queued                │
+                                                                      ▼
+ DISPATCHER (one per tenant at a time) ──► BuildRunner.start(build)   [server process]
+                                                │ LocalRunner: subprocess `python -m code0.worker run <id>`
+                                                ▼
+ WORKER (session driver)                                              [worker process]
+   claude -p <build prompt> --output-format stream-json --verbose
+          --mcp-config {code0: stdio askbridge} --disallowedTools AskUserQuestion
+     each stream line ─► storage raw log ─► limits.observe ─► highlights.feed ─► events (+checkpoint on commit)
+     ask_user tool call ─► askbridge ─► code0 internal API ─► card ─► person/timeout ─► tool result
+   outcome: success ─► manifest check ─► snapshot ─► demos.launcher.verify_snapshot ─► succeeded | repair (≤2)
+            usage limit ─► paused until reset ─► --resume
+            error ─► failure taxonomy ─► failed
+```
 
-## Revisit trigger
+**State.** All durable state is in Postgres (spec/data.md) + storage. The worker holds only transient
+state (`ExtractorState`, current CLI process). A build can be re-driven from `builds.claude_session_id`
++ the workspace (Phase 1) or the repo bundle (Phase 2).
 
-If a future phase adds any in-product model call (summarizer or concierge), this file must be rewritten first with the full composition (pattern citation, state, steps, error handler, assembly pseudocode) and the stack gains an LLM abstraction layer + prompts-as-files under `src/ontheroad/ai/` — none of which is scaffolded in V1 (no speculative surface).
+## 3. Intake (Claude-driven Q&A)
+
+**Mechanism (decided): code0 owns intake with its own stateless `claude -p` calls** (option (c) of the
+brief). Each round is one call whose prompt contains the full conversation so far; no `--resume`, so
+intake works identically on a scale-to-zero cloud instance whose `~/.claude` is ephemeral.
+
+**Call** (built by `claude/cli.py`, kind `intake`):
+
+```
+claude -p                                  # prompt on stdin
+  --output-format json
+  --model $CODE0_INTAKE_MODEL              # default: sonnet
+  --tools ""                               # if the spike shows it is unsupported: --disallowedTools "Bash Edit Write Read Glob Grep NotebookEdit WebFetch WebSearch Task TodoWrite AskUserQuestion"
+  --max-turns 2
+  --strict-mcp-config --mcp-config '{"mcpServers":{}}'
+cwd: an empty temp dir (data/tmp/intake-<build_id>), env: credential env (§4.2) without ANTHROPIC_API_KEY
+timeout: 180 s
+```
+
+The JSON envelope's `result` string must contain exactly one JSON object (code fences are stripped).
+It is validated against `IntakeReply` (`src/code0/intake/schema.py`):
+
+```
+IntakeReply = QuestionsReply | BriefReply           # discriminated on "kind"
+
+QuestionsReply:
+  kind: "questions"
+  round: int                         # 1-based, must equal the requested round
+  ack: str  (≤ 200 chars)            # one friendly sentence acknowledging the last answers
+  questions: list[Question]  (2–4)
+Question:
+  id: str  ("q1".."q4")
+  text: str (≤ 200)
+  multi: bool  (default true)
+  options: list[Option] (2–5)
+Option:
+  label: str (≤ 60)
+  description: str (≤ 140)
+  default: bool                      # ≥1 option per question is default (the lowest-risk choice)
+
+BriefReply:
+  kind: "brief"
+  title: str (≤ 60)                  # short product name for the build list
+  brief: str (markdown, ≤ 6000)      # what / who / core Phase-1 path / features / constraints
+  phase1_path: str (≤ 400)           # the one core user journey Phase 1 must deliver
+  assumptions: list[str]             # every "Assumed:" decision, incl. timed-out answers
+```
+
+Invalid reply → one repair call (`prompts/intake_repair.md`: the validation error + "reply with only the
+JSON object") → still invalid → card status `error` with Retry.
+
+**Prompt template `src/code0/prompts/intake.md`** (rendered with `{{idea}}`, `{{transcript}}`,
+`{{round}}`, `{{min_rounds}}`, `{{max_rounds}}`, `{{must_brief}}`):
+
+```
+You are code0's intake interviewer. A smallTech teammate wants an MVP built. Your job: ask short,
+friendly, multi-select question rounds — like a product designer who has built tools exactly like
+this — until every product decision that would force a guess in the MVP's first phase is resolved;
+then write the build brief.
+
+THE IDEA
+{{idea}}
+
+CONVERSATION SO FAR
+{{transcript}}            # "Round k — Q: <text> → A: <labels>; Other: <text> [assumed default]" lines, or "(none yet)"
+
+RULES
+- This is round {{round}}. Ask at least {{min_rounds}} rounds in total and at most {{max_rounds}}.
+- Every question and every option must be specific to THIS idea. Generic options are a failure.
+- 2–4 questions per round, 2–5 options each, each option = short label + one-line description.
+- Mark the lowest-risk, most typical choice(s) of each question with "default": true.
+- Each round covers a NEW dimension: what it works on & produces → who uses it and how → feature depth →
+  edge cases & errors → data & privacy → anything left that would change Phase 1. Never repeat covered ground.
+- NEVER ask about programming language, framework, database, hosting or LLM provider: the MVP is always a
+  small Python web app with SQLite, served by code0. If the idea needs AI or a paid external API, ask how a
+  clearly-labelled stub should behave instead.
+- Keep it light: plain words, no jargon.
+- {{must_brief}}          # either "Decide whether another round is needed." or
+                          # "This is the last allowed round: reply with the brief now."
+- An answer marked [assumed default] was not chosen by the person; list it under assumptions.
+
+OUTPUT — reply with ONLY one JSON object, no prose, matching one of:
+{"kind":"questions","round":{{round}},"ack":"…","questions":[{"id":"q1","text":"…","multi":true,"options":[{"label":"…","description":"…","default":true}, …]}, …]}
+{"kind":"brief","title":"…","brief":"markdown …","phase1_path":"…","assumptions":["…"]}
+```
+
+"Just build it" renders the same template with `transcript = "(skipped — decide everything yourself)"`
+and `must_brief` = last-round wording, so the first call returns a brief.
+
+## 4. Build loop (the agentic core)
+
+### 4.1 Workspace
+`worker/workspace.py` prepares `{CODE0_DATA_DIR}/workspaces/<build_id>/`: `git init -b main`,
+`.code0/brief.md` (title, brief, assumptions, phase1_path, scope), `.code0/mcp.json` (§5), `.gitignore`
+containing `.code0/` and `.env`. The Claude session's cwd is this directory. No git remote exists.
+
+### 4.2 Credentials and env hygiene (`claude/credentials.py`, `claude/cli.py`)
+- `ClaudeCredentialProvider.env_for(tenant) -> dict[str, str]` — Phase 1 implementation
+  `OwnerLoginProvider`: returns `{"CLAUDE_CODE_OAUTH_TOKEN": <value>}` if set in code0's env (cloud),
+  else `{}` (local: the logged-in CLI's own credentials). Per-tenant providers come in Phase 4.
+- The child env is code0's env **minus `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_API_KEY`**
+  (so the subscription is always used), plus the provider env, plus
+  `MCP_TOOL_TIMEOUT=(CODE0_ANSWER_TIMEOUT_MIN + 10) * 60000`, `DISABLE_AUTOUPDATER=1`,
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+
+### 4.3 Build call (kind `build`, `resume`, `repair`)
+
+```
+claude -p                                   # prompt on stdin
+  --output-format stream-json --verbose
+  --permission-mode bypassPermissions
+  --disallowedTools AskUserQuestion
+  --mcp-config .code0/mcp.json --strict-mcp-config
+  [--model $CODE0_BUILD_MODEL]              # empty = CLI default for the Pro plan
+  [--resume <claude_session_id>]            # resume / repair / after-limit
+cwd: workspace; process group of its own (start_new_session) so cancel kills the whole tree,
+including any dev server the harness launched.
+```
+
+Harness invocation (`CODE0_HARNESS_MODE`):
+- `slash` (default): the prompt's first line is `/zero-shot-harness:build` followed by the rendered
+  `build.md` body as its arguments. The plugin is the user-installed one locally; baked into the image in Phase 2.
+- `skillfile` (fallback if the spike shows the slash command is unavailable in `-p`): the first line is
+  `Read {{CODE0_HARNESS_DIR}}/skills/zero-shot-build/SKILL.md and act as its ROOT SESSION for the build below.`
+
+### 4.4 Build prompt `src/code0/prompts/build.md`
+
+```
+code0 BUILD — build_id {{build_id}}, scope {{scope}}
+
+You are running headless inside code0, smallTech's build service. No human is watching this session.
+
+INTAKE IS COMPLETE. The brief below is final. Do NOT run intake rounds, do NOT ask the idea question,
+do NOT use AskUserQuestion (it is disabled). The brief is also in .code0/brief.md.
+
+=== BRIEF ===
+Title: {{title}}
+{{brief}}
+Phase-1 core path: {{phase1_path}}
+Assumptions already made: {{assumptions}}
+=== END BRIEF ===
+
+BINDING STACK (record as the user's stack preference)
+- Python ≥3.12 managed with uv (pyproject.toml + committed uv.lock at the repo root).
+- Web framework: FastAPI (preferred) or Flask. Storage: SQLite only, file under the directory in env
+  DATA_DIR (default ./data), tables created at startup. Server-rendered HTML or zero-build static
+  JS/CSS served by the same app. No Node build step, no other database, no Docker.
+- No external paid APIs or API keys. If the idea needs an LLM or a third-party API, build a clearly
+  labelled stub ("demo data — real integration later") behind a small interface. The harness's
+  real-key rules are satisfied vacuously: there are no keys.
+- The harness's "production DB engine" rule is satisfied by SQLite: SQLite IS this MVP's production engine.
+
+SERVED UNDER A BASE PATH (mandatory)
+- code0 serves the app at /apps/{{build_id}}/ behind a reverse proxy that forwards the full path.
+  ASGI apps are started with `uvicorn <app> --root-path /apps/{{build_id}}`; WSGI apps with
+  SCRIPT_NAME=/apps/{{build_id}}. Env ROOT_PATH and BASE_PATH also carry that value.
+- Never hard-code absolute URLs starting with "/". Use relative URLs in HTML/JS (e.g. "api/todos",
+  "static/app.css") or build them from request.scope["root_path"] / url_for. Do not set root_path in code.
+- Include a test that runs the app with root_path "/apps/test" (e.g. Starlette TestClient(app,
+  root_path="/apps/test") or Flask test client with SCRIPT_NAME) and asserts the home page renders and its
+  links/asset URLs resolve under /apps/test/.
+
+RUN MANIFEST (mandatory) — commit `code0.json` at the repo root:
+  {"version": 1, "kind": "asgi" | "wsgi", "app": "<module>:<attribute>", "health_path": "/"}
+  code0 runs `uv sync --frozen` then starts the app itself; do not rely on any other start script.
+  health_path is relative to the base path and must return HTTP 200 without login.
+
+HOW TO WORK
+- Follow the zero-shot-harness build doctrine for everything else (spec → scaffold → phases → gates).
+- Git: commit locally on `main` after the scaffold and after every phase (`git commit -m "phase-N: …"`).
+  There is NO remote: skip push, branches-for-PR and `gh pr create` — they are not failures.
+- Questions: the person may be away. Only when a decision truly blocks you and no safe default exists,
+  call the tool mcp__code0__ask_user (1–4 multi-select questions, each with a default). It may take
+  minutes to return; wait for it. It returns the answers, or the defaults when nobody answered — treat
+  "assumed" answers as `Assumed:` in the spec. Never ask anything already settled in the brief.
+- Human testing gate: code0 is the human. Do NOT ask for approval. Write the phase test-handoff to
+  HANDOFF.md and commit it. {{scope_rule}}
+  # phase1: "Then STOP: end the session after Phase 1 is committed and its gate is green."
+  # full:   "Treat each phase as approved and continue until every roadmap phase is done."
+- Stop any server you started before you finish.
+- Finish with one short line: "CODE0_DONE phase=<last phase completed>" or "CODE0_BLOCKED <reason>".
+```
+
+`prompts/resume_after_limit.md`: "You were paused by a Claude usage limit. Continue the build exactly
+where you stopped: check `git status` and the todo list, do not redo finished work. All rules from the
+first message still apply." `prompts/repair_demo.md`: "code0 tried to start your app as a demo and it
+failed: {{reason}}\n--- last log lines ---\n{{log_tail}}\nFix the app and/or code0.json so it boots under
+/apps/{{build_id}}/ per the rules, re-run your tests, commit, then end with CODE0_DONE."
+
+### 4.5 Worker assembly (`src/code0/worker/session.py`, mirrored by the code)
+
+```python
+def run_build(build_id):
+    b = builds.load(build_id); ws = workspace.prepare(b)
+    prompt, resume_id = render_initial(b)                 # build.md, or resume_after_limit.md if b.claude_session_id
+    repairs = transient = 0
+    while True:
+        out = cli.run_stream(argv(prompt, resume_id), cwd=ws, on_line=handle_line)   # blocks; honours cancel flag
+        resume_id = out.session_id or resume_id; builds.set_session(build_id, resume_id)
+        match out.kind:
+            case "usage_limit":
+                pause_until(out.resets_at)                # status paused → resumed highlight, see §7
+                prompt = render("resume_after_limit.md"); continue
+            case "transient" if transient < 3:
+                transient += 1; sleep(60 * 2**transient); prompt = render("resume_after_limit.md"); continue
+            case "success":
+                problem = manifest.check(ws)              # code0.json present + valid
+                if not problem:
+                    checkpoint.snapshot(ws, build_id)     # git bundle → storage
+                    v = demos.launcher.verify_snapshot(build_id, ws)
+                    if v.ok: return succeed(build_id)     # demo_status=ready, highlights demo_ready + done
+                    problem = v.reason, v.log_tail
+                if repairs < 2:
+                    repairs += 1; prompt = render("repair_demo.md", problem); continue
+                return fail(build_id, "no_manifest" if is_manifest(problem) else "demo_boot_failed", out)
+            case _:
+                return fail(build_id, failures.classify(out), out)
+
+def handle_line(raw):
+    storage.append_log(build_id, raw)                     # every line, verbatim
+    ev = parse_json(raw)                                  # non-JSON lines → tail buffer only
+    tail.feed(ev)                                         # readable output tail (§8)
+    limits.observe(ev, tenant)                            # claude_status updates (§7)
+    for h in extractor.feed(ev):                          # pure rule table (§6)
+        events.append(build_id, h)
+        if h.kind == "commit": checkpoint.snapshot(ws, build_id)
+```
+
+A heartbeat thread updates `builds.heartbeat_at` every 30 s and polls `builds.cancel_requested` every
+2 s; on cancel it sends SIGTERM to the CLI's process group (SIGKILL after 5 s) and the worker marks
+`cancelled`.
+
+## 5. Question round-trip (headless session → UI → answer)
+
+**Decided: mechanism (a) for in-build questions** — an MCP tool `ask_user` served by a **stdio MCP bridge**
+(`python -m code0.askbridge`, `mcp` SDK) that the CLI launches from `.code0/mcp.json`; the bridge talks to
+code0's internal HTTP API by short polling. Combined with **(c) for intake** (§3) and
+`--disallowedTools AskUserQuestion`.
+
+Rationale: (c) keeps intake fully under code0's control (schema-validated cards, stateless, cheap model).
+(a) is the only option that needs no CLI internals: a blocking tool call is a normal MCP feature and the
+spike proves a 75 s block survives. Stdio + polling (instead of an HTTP MCP endpoint on code0) means no
+long-held HTTP connection through Cloud Run, survives a code0 restart mid-question, and is identical
+locally and in a Cloud Run Job. (b) `--permission-prompt-tool` rewriting `AskUserQuestion` input depends on
+undocumented `updatedInput` semantics for that tool — kept only as the spike fallback.
+
+`.code0/mcp.json`:
+```json
+{"mcpServers": {"code0": {"command": "<sys.executable>", "args": ["-m", "code0.askbridge"],
+  "env": {"CODE0_API_URL": "http://127.0.0.1:8001", "CODE0_BUILD_ID": "<id>",
+          "CODE0_BUILD_TOKEN": "<per-build random token>", "CODE0_ANSWER_TIMEOUT_MIN": "30"}}}}
+```
+
+Tool `ask_user` (name seen by the model: `mcp__code0__ask_user`):
+```
+description: "Ask the person who requested this build a blocking question. Use ONLY when a decision
+  truly blocks you and no safe default exists. May take many minutes. Returns the answers, or your
+  defaults (marked assumed) if nobody answered in time."
+input: { context: str (≤ 300, why you are asking),
+         questions: [ { question: str (≤ 200), options: [ {label: str ≤ 60, description: str ≤ 140} ] (2–5),
+                        multi_select: bool = true, default: [label] (≥ 1) } ] (1–4) }
+result (text, JSON): {"answers": [{"question": "...", "selected": ["..."], "other": null | "...",
+                       "assumed": false}], "note": "Answered by <name>" | "Nobody answered in 30 min; defaults used"}
+```
+
+Flow:
+1. Bridge validates input (bad input → tool error text explaining the schema, so the model retries).
+2. `POST /internal/builds/{id}/questions` (Bearer build token) → server creates `question_cards`
+   (source `build`, `deadline_at = now + timeout`), sets build `waiting`, writes `needs_you` highlight.
+3. Bridge polls `GET /internal/builds/{id}/questions/{card_id}` every 2 s until `answered` | `assumed`.
+4. Person answers in the UI (`POST /api/builds/{id}/questions/{card_id}/answer`) → card `answered`,
+   build back to `running`, highlight `answered`. "Let code0 decide" → defaults, `assumed`.
+5. Deadline passed and still pending → bridge calls `POST /internal/builds/{id}/questions/{card_id}/assume`
+   → defaults, `assumed` highlight `Assumed: <q> → <default>`.
+6. code0 unreachable → bridge retries with backoff until `deadline + 5 min`, then returns the defaults
+   itself (`assumed: true`, note "code0 was unreachable").
+7. Cancel while waiting → card `cancelled`; the CLI is killed anyway.
+
+## 6. Highlight extraction (deterministic rule table)
+
+`worker/highlights.py` exposes a pure `Extractor.feed(event: dict) -> list[Highlight]` with
+`ExtractorState` (pending tool_use ids, slice counter, todo counts, current stage, seen milestones).
+Rules apply to every `assistant`/`user` message, **including sub-agent messages** (those carrying
+`parent_tool_use_id`). `Highlight = {kind, title (≤ 120 chars), detail: dict}`. Agent-type names match
+by suffix (`zero-shot-harness:spec-writer` and `spec-writer` both match).
+
+| # | Stream shape | Highlight |
+|---|---|---|
+| 1 | `type=system, subtype=init` (first in build) | `stage` `build_started` "Build started" (detail: model); stores `session_id` |
+| 1b | `type=system, subtype=init` on a resume | `resumed` "Resumed" |
+| 2 | `assistant` `tool_use` `name ∈ {Task, Agent}`, `input.subagent_type` ~ `spec-writer` | `stage` `spec` "Writing the spec" |
+| 3 | … ~ `project-builder` | `stage` `phase` "Building phase N" (N from `[Pp]hase\s*(\d+)` in description/prompt, else 1) |
+| 4 | … ~ `code-generator` and description/prompt matches `(?i)scaffold` | `stage` `scaffold` "Building the skeleton" |
+| 5 | … ~ `code-generator` otherwise | `subagent` "Slice k: <description>" (k = count so far) |
+| 6 | … ~ `qa-auditor` | `stage` `gate` "Checking quality" (once per phase) + `subagent` "Review: <description>" |
+| 7 | any other Task/Agent | `subagent` "<subagent_type>: <description>" |
+| 8 | `tool_use` `Bash` whose `command` matches `(?i)\b(pytest|alembic (upgrade|current)|playwright|ruff check|mypy)\b` | none; remember `id` as pending gate |
+| 9 | `user` `tool_result` for a pending gate id | `gate_pass` if `is_error` is false and the text has no `\b\d+ (failed|errors?)\b`; else `gate_fail`. Title from the summary line: `Tests: 23 passed`, `Tests failed: 2 failed, 21 passed`, `Migrations applied`, else `Check passed/failed: <cmd ≤ 60>` |
+| 10 | `tool_use` `Bash` matching `\bgit commit\b` | pending commit |
+| 11 | `tool_result` for a pending commit, not error | `commit` "Committed: <message ≤ 100>" (message from `-m "…"` or the `[main abc1234] msg` output line) → triggers checkpoint |
+| 12 | `tool_use` `TodoWrite` | `progress` "k of n steps done" — only when k changes; detail: the `in_progress` item text (≤ 80) |
+| 13 | `tool_use` `Write`/`Edit` with `file_path` ending `spec/roadmap.md` (first time) | `stage` `spec` milestone "Spec written" |
+| 14 | `tool_use` `Write` with `file_path` ending `code0.json` (first time) | `note` "Run manifest written" |
+| 15 | `tool_use` `mcp__code0__ask_user` | none (server writes `needs_you` when the bridge posts) |
+| 16 | rate-limit shapes (§7) | `paused` "Paused: Claude usage limit, resumes ~HH:MM" |
+| 17 | `type=result`, `subtype=success`, not `is_error` | `stage` `verify` "Agent finished (N turns, 1h 12m) — checking the demo" |
+| 18 | `type=result` error | `failed` with the taxonomy sentence (§8) |
+| — | everything else (text, thinking, Read/Glob/Grep, other Bash) | nothing — raw log only |
+
+Server- and worker-written highlights (not from the stream): `status` (every status change),
+`intake_round`, `brief_ready`, `needs_you`, `answered`, `assumed`, `demo_ready` (with `/apps/<id>/`),
+`done`, `cancelled`. Stage values: `intake`, `queued`, `build_started`, `spec`, `scaffold`, `phase`,
+`gate`, `verify`, `done`; `paused` segments are tracked separately for timers (`builds/timers.py`).
+
+## 7. Usage-limit detection and reset parsing (`claude/limits.py`)
+
+`limits.detect(event) -> LimitSignal | None` and `limits.parse_reset(text, now, tz) -> datetime | None`,
+pure functions. Recognised shapes, checked in order:
+
+1. **Stream event** `{"type": "rate_limit_event", "rate_limit_info": {"status": "...", "resetsAt": <epoch s>, "rateLimitType": "five_hour" | "seven_day" | ...}}`:
+   `status == "rejected"` → limit hit, `resets_at = resetsAt`; `allowed_warning` → `claude_status = near_limit` (no pause).
+2. **Legacy text** anywhere in a `result.result` or assistant text: `Claude AI usage limit reached|(\d{9,11})` → epoch seconds.
+3. **Human text** in `result.result` (with `is_error` true) or an assistant text block that ends the session:
+   `(?i)(usage limit|hit your limit|limit reached|limit will reset).*?\bresets?\s*(?:at\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([A-Za-z_]+/[A-Za-z_]+)\))?`
+   → the next occurrence of that wall-clock time in the given IANA zone, else `CODE0_TZ`, else the machine's zone.
+4. **Limit without a parsable time** (`(?i)usage limit|hit your limit` but no time) → resume attempt in 30 min, doubling up to 5 h.
+5. **API overload / 429 / 5xx** text (`(?i)(overloaded|rate_limit_error|529|503|API Error: 5\d\d)`) → `transient` (not a usage limit), §4.5 retry.
+
+On a limit: build `paused` with `paused_until = resets_at + 60 s`; `claude_status(tenant)` = `limited`,
+`resets_at`, message; the worker sleeps (checking cancel every 2 s) then resumes with `--resume`. Paused
+longer than 24 h in total → `failed` (`usage_limit_stuck`). The intake service uses the same detector:
+the round's card shows the resume time and the round is retried after it.
+
+> **Assumed:** shapes 1–3 reflect the CLI's known reporting of Pro limits; a real limit hit cannot be forced in
+> the spike. The first real occurrence is saved to `tests/fixtures/streams/limit_real.jsonl` and recorded in §9.
+
+## 8. Failure taxonomy (`worker/failures.py`)
+
+`classify(outcome) -> FailureKind`; each kind has one plain-English sentence shown on the build page
+followed by the output tail (the last 40 readable lines: assistant text blocks, error tool results, CLI
+stderr — never thinking blocks).
+
+| Kind | Detection | Sentence shown |
+|---|---|---|
+| `cli_missing` | spawning `CODE0_CLAUDE_BIN` raises FileNotFoundError | "code0 couldn't find the Claude CLI on the build machine." |
+| `auth` | `is_error` result or stderr matching `(?i)(invalid api key|please run /login|not logged in|oauth token.*(expired|revoked)|authentication_error|401)` | "Claude isn't signed in (the owner's Pro login expired or was revoked). Ask a code0 admin to refresh it." |
+| `usage_limit_stuck` | paused > 24 h in total | "Claude's usage limit kept this build paused for more than a day." |
+| `transient_exhausted` | 3 transient retries used | "Claude's service kept failing (overloaded or unavailable). Try again later." |
+| `max_turns` | `subtype == error_max_turns` | "The build ran out of steps before finishing." |
+| `execution_error` | `subtype == error_during_execution` | "The Claude session hit an internal error and stopped." |
+| `agent_blocked` | success result whose text contains `CODE0_BLOCKED` | "The build agent got stuck: <reason after CODE0_BLOCKED>." |
+| `no_manifest` | success, `code0.json` missing/invalid after 2 repairs | "The app was built but code0 doesn't know how to start it (no valid code0.json)." |
+| `demo_boot_failed` | verify failed after 2 repairs | "The app was built but wouldn't start as a demo." |
+| `timeout` | active time > `CODE0_BUILD_MAX_HOURS` | "The build took longer than the N-hour limit." |
+| `crashed` | CLI exited without a `result` event | "The Claude session stopped unexpectedly (exit code N)." |
+| `interrupted` | heartbeat older than 3 min while non-terminal (detected by the dispatcher) | "The build machine stopped while working." (Phase 2: auto-resume instead) |
+| `storage_error` | bundle upload failed 3× | "code0 couldn't save the work." |
+| `internal` | any other exception in the worker | "code0 hit an internal error." |
+
+Hint & retry (Phase 3) uses `failure_kind` to decide between `--resume <session_id>` (session-level kinds)
+and a fresh session on the checkpointed repo (`interrupted`, `crashed`).
+
+## 9. Spike results (recorded by the scaffold gate)
+
+The scaffold builder replaces this paragraph with the observed facts from `scripts/spike_cli.py`:
+CLI version; whether `--tools ""` is accepted; the exact `system/init` keys (`slash_commands`,
+`plugins`, `mcp_servers`, `model`); the effective `ask_user` block that survived (≥ 75 s) and the
+`MCP_TOOL_TIMEOUT` used; whether sub-agent messages carry `parent_tool_use_id` in `--verbose` streams;
+the chosen `CODE0_HARNESS_MODE`. Until then the defaults above apply.
+
+## 10. Observability
+
+- `event=claude_call` per CLI invocation: `kind` (intake|intake_repair|build|resume|repair|spike),
+  `build_id`, `model` (from init/result), `duration_ms`, `num_turns`, `is_error`, `failure_kind`,
+  `total_cost_usd` (as reported; informational on Pro). Never the prompt or result text.
+- `event=highlight`: `build_id`, `seq`, `kind`, `title`.
+- `event=limit`: `tenant`, `status`, `resets_at`, `shape` (1–5).
+- Raw stream lines go only to storage (`builds/<id>/stream/…`), never to logs or the API.

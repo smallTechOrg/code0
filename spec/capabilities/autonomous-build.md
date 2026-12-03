@@ -1,0 +1,51 @@
+# Capability: Autonomous build
+
+## What It Does
+Runs one queued build at a time as a headless, harness-guided Claude session that turns the brief into a committed MVP repo, reporting progress as rule-based highlights with timers, pausing for questions and usage limits, and ending in a verified demo or a plain-English failure.
+
+## Inputs
+| Input | Type | Source | Required |
+|---|---|---|---|
+| Queued build (brief, scope, tenant) | record | `builds` | yes |
+| Claude credential for the tenant | owner's Pro login / OAuth token | credential provider (spec/architecture.md) | yes |
+| Answers to build questions | card answers | build page | no (timeout default) |
+| Cancel | action | build page (`editor`+) | no |
+
+## Outputs
+| Output | Type | Destination |
+|---|---|---|
+| Highlights (stage, subagent, progress, gate_pass, gate_fail, commit, needs_you, answered, assumed, paused, resumed, demo_ready, failed, done, status) | events | `events` |
+| Status and timestamps (queued/started/finished, paused seconds, current stage) | record | `builds` |
+| Build question cards | record | `question_cards` (source `build`) |
+| Claude usage status (ok / near limit / limited until HH:MM) | record | `claude_status` |
+| Raw stream-json log | file | storage `builds/<id>/stream/…` |
+| Repo snapshot (git bundle) at every commit and at the end | file | storage `builds/<id>/repo.bundle` |
+| Failure kind, plain reason, output tail | record | `builds` |
+
+## External Calls
+| System | Operation | On Failure |
+|---|---|---|
+| Claude CLI | `claude -p … --output-format stream-json --verbose` with harness + code0 ask_user MCP tool (spec/agent.md §4–5) | classified per failure taxonomy (spec/agent.md §8) |
+| Storage (local bucket / GCS later) | append log, put bundle | log append failure: logged, build continues; bundle failure: retried 3×, then build `failed` (`storage_error`) |
+| Demo launcher | verify the snapshot boots under `/apps/<id>/` | up to 2 repair resumes of the Claude session; then `failed` (`demo_boot_failed`) |
+
+## Business Rules
+- One build runs per tenant at a time (statuses `running`, `waiting`, `paused` hold the slot); others stay `queued` FIFO and show their position.
+- Default scope `phase1`: the build stops after the MVP's Phase 1 is committed and gated. `full`: continues through every phase in the MVP's roadmap.
+- The UI never shows raw agent text or thinking; only highlights derived by fixed rules from the stream (spec/agent.md §6).
+- When the agent asks a question: build status `waiting`, a "needs you" card appears; any `editor`+ may answer; "let code0 decide" or the `CODE0_ANSWER_TIMEOUT_MIN` timeout applies the default and records an `Assumed:` highlight; the build continues.
+- On a Claude usage-limit hit: status `paused`, highlight "Paused: Claude usage limit, resumes ~HH:MM", tenant Claude status set to limited; at reset + 60 s the same session resumes automatically. Paused time is excluded from active time but shown.
+- A build exceeding `CODE0_BUILD_MAX_HOURS` of active time fails with `timeout`.
+- Cancel stops the session and marks `cancelled` within 10 s; the repo snapshot so far is kept.
+- On success the repo must contain a valid run manifest (spec/agent.md §4.4); code0 verifies the demo boots before marking `succeeded`.
+- Failure shows: the failure kind's plain-English sentence, the last 40 readable output lines, and the stage it failed in.
+- Total duration = finished (or now) − started; per-stage durations come from stage highlight timestamps; both update live.
+
+## Success Criteria
+- [ ] Replaying `build_happy.jsonl` through the fake CLI yields, in order, highlights: `stage:build_started`, `stage:spec`, `stage:scaffold`, `subagent` (slice), `gate_pass` with "N passed", `commit`, `stage:verify`, `demo_ready`, `done`; status ends `succeeded` (with `verify_snapshot` monkeypatched to ok in unit tests; real in the phase e2e).
+- [ ] Two builds queued back-to-back: the second stays `queued` (position 1) until the first is terminal, then starts within 5 s.
+- [ ] A fake `ask_user` call creates a card and sets `waiting`; answering it via the API returns the chosen labels to the tool and status returns to `running`; with timeout 0.05 min the defaults are returned and an `assumed` highlight is written.
+- [ ] Each rate-limit shape in spec/agent.md §7 sets `paused` with the parsed `resumes_at`; after the (test-shortened) wait the worker re-invokes the CLI with `--resume <session_id>` and status returns to `running`.
+- [ ] A `result` with `subtype: error_max_turns` ends `failed` with kind `max_turns` and the taxonomy sentence; `output_tail` holds the last readable lines.
+- [ ] Cancel during a run: worker and CLI processes are gone within 10 s, status `cancelled`.
+- [ ] The raw log in storage contains every stream line; for a non-failed build, `GET /api/builds/{id}` and the events stream contain no `thinking` block content and no assistant `text` from the fixture (only highlight titles); a failed build exposes only `output_tail` (≤ 40 lines, no thinking).
