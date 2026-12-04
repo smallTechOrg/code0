@@ -50,13 +50,14 @@ always `null` on intake cards (their stored context is the internal `usage_limit
 | POST | `/api/builds/{id}/cancel` | editor | 1D | intake/queued → `cancelled` at once; running/waiting/paused → `cancel_requested=true`, 202 |
 | GET | `/api/claude/status` | viewer | 1D | `{state, resets_at, message}` for the session's tenant |
 
-## Internal — ask bridge (slice 1D; called by `code0.askbridge`, slice 1B)
+## Internal — ask bridge + worker nudge (slice 1D/2B; called by `code0.askbridge` and the worker)
 
 | Method | Path | Auth | Behaviour |
 |---|---|---|---|
 | POST | `/internal/builds/{id}/questions` | bridge | body = the `ask_user` tool input (spec/agent.md §5) → 201 `{card_id, deadline_at}`; card source `build`, build → `waiting`, highlight `needs_you`. 409 if build not running |
 | GET | `/internal/builds/{id}/questions/{card_id}` | bridge | `{status, answers, answered_by_name}` |
 | POST | `/internal/builds/{id}/questions/{card_id}/assume` | bridge | if still pending: defaults → `assumed`, highlight `assumed`, build → `running`; returns the card status/answers (idempotent) |
+| POST | `/internal/builds/{id}/finished` | bridge (also a just-ended build) | slice 2B. Called by the worker on a terminal outcome (best effort, 3 tries) so the next queued build starts even when the service was scaled to zero. No body. Accepts the build's live token, or its retired token (stored `retired:<sha256>` at the terminal transition) for 1 h after `finished_at`; anything else → 401 `unauthenticated`. Runs the dispatcher (expired limits reset, then one queued build per free tenant) → 200 `{"started": [build_id]}` (empty when nothing could start). Never changes the calling build; repeat calls are harmless |
 
 ## Demos (slice 1E)
 

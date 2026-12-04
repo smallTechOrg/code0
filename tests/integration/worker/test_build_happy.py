@@ -40,7 +40,7 @@ def test_happy_build_succeeds_with_verified_demo(fake_claude, running_build, liv
     assert row.status == "succeeded" and row.demo_status == "ready" and row.stage == "done"
     assert row.result_summary == "CODE0_DONE phase=1"
     assert row.claude_session_id == "fake-session-0001"
-    assert row.finished_at is not None and row.bridge_token_hash is None
+    assert row.finished_at is not None and row.bridge_token_hash.startswith("retired:")
     assert row.failure_kind is None and row.output_tail is None
 
     evs = h.build_events(b.id)

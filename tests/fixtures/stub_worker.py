@@ -16,6 +16,10 @@ Env:
   * ``ask``: posts one ``ask_user`` call to ``/internal/builds/<id>/questions`` with the bearer
     token, polls until answered/assumed (calling ``/assume`` after the deadline), records the
     answers, then behaves like ``hold``.
+- ``CODE0_BUILD_TOKEN_SOURCE=mint`` (set by ``CloudRunJobRunner``) with no ``CODE0_BUILD_TOKEN``: mints
+  its own token like the real worker (``code0.worker.token.mint_build_token``).
+- ``STUB_WORKER_NOTIFY=1``: after finishing (succeeded/cancelled) calls the real
+  ``code0.worker.token.notify_finished`` → ``POST /internal/builds/<id>/finished``.
 """
 
 from __future__ import annotations
@@ -69,6 +73,7 @@ def _finish(build_id: str, status: str) -> None:
         if b.status in ("succeeded", "failed", "cancelled"):
             return
         b.finished_at = utcnow()
+        queue.retire_token(b)
         if status == "succeeded":
             b.demo_status = "ready"
             b.result_summary = "CODE0_DONE phase=1"
@@ -121,7 +126,12 @@ def main() -> int:
     release = out_dir / f"{build_id}.release"
     mode = os.environ.get("STUB_WORKER_MODE", "hold")
     token = os.environ.get("CODE0_BUILD_TOKEN", "")
-    _record(rec, argv=sys.argv, pid=os.getpid(), pgid=os.getpgid(0), cwd=os.getcwd(), mode=mode,
+    env_token = bool(token)
+    if not token and os.environ.get("CODE0_BUILD_TOKEN_SOURCE") == "mint":
+        from code0.worker.token import mint_build_token
+
+        token = mint_build_token(build_id)
+    _record(rec, argv=sys.argv, env_token=env_token, pid=os.getpid(), pgid=os.getpgid(0), cwd=os.getcwd(), mode=mode,
             token_sha256=hashlib.sha256(token.encode()).hexdigest() if token else None)
     if mode == "crash":
         return 3
@@ -138,11 +148,13 @@ def main() -> int:
         status, cancel = _heartbeat_and_check(build_id)
         if status in ("succeeded", "failed", "cancelled"):
             return 0
-        if cancel:
-            _finish(build_id, "cancelled")
-            return 0
-        if release.exists():
-            _finish(build_id, "succeeded")
+        if cancel or release.exists():
+            final = "cancelled" if cancel else "succeeded"
+            _finish(build_id, final)
+            if os.environ.get("STUB_WORKER_NOTIFY") == "1":
+                from code0.worker.token import notify_finished
+
+                _record(rec, notified=notify_finished(build_id, token, final))
             return 0
         time.sleep(0.3)
 

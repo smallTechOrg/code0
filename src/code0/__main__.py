@@ -1,5 +1,10 @@
 """``uv run python -m code0`` → http://127.0.0.1:8001/ (``CODE0_HOST`` / ``CODE0_PORT``).
 
+``python -m code0 worker run <build_id>`` runs the build worker instead (same as
+``python -m code0.worker run <build_id>``) — the one image's container entrypoint is
+``python -m code0``: the Cloud Run service passes no args (server), the Cloud Run Job execution gets
+``args=["worker", "run", <build_id>]`` from ``CloudRunJobRunner``.
+
 Invalid configuration → one line ``refusing to start: <errors>`` on stderr and exit code 2 (no
 traceback; values are never echoed — only variable names and rules).
 """
@@ -29,7 +34,15 @@ def describe_config_error(error: Exception) -> str:
     return str(error) or "invalid configuration"
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "worker":
+        from code0.worker.__main__ import main as worker_main
+
+        raise SystemExit(worker_main(argv[1:]))
+    if argv:
+        print("usage: python -m code0 [worker run <build_id>]", file=sys.stderr)
+        raise SystemExit(2)
     try:
         settings = get_settings()
     except (ValidationError, ConfigError) as e:

@@ -25,8 +25,12 @@ to the caller's ``session_scope()``):
   ``interrupted``, active-time cap → ``timeout``), then dispatch one ``queued`` build per tenant whose
   slot (``running``/``waiting``/``paused``) is free and whose Claude status is not ``limited``.
 
-The worker (slice 1B) gets the raw per-build bridge token in env ``CODE0_BUILD_TOKEN``; only its
-SHA-256 is stored (``builds.bridge_token_hash``).
+The worker (slice 1B) gets the raw per-build bridge token in env ``CODE0_BUILD_TOKEN`` (LocalRunner) or
+mints its own (CloudRunJobRunner, ``code0.worker.token``); only its SHA-256 is stored
+(``builds.bridge_token_hash``), prefixed ``retired:`` once the build is terminal (``retire_token``).
+
+``Dispatcher.dispatch_next()`` is what ``POST /internal/builds/<id>/finished`` calls (the worker's
+"I'm done" nudge, so the next build starts even when the service was scaled to zero).
 """
 
 from __future__ import annotations
@@ -112,6 +116,17 @@ def new_bridge_token() -> str:
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+RETIRED_PREFIX = "retired:"
+
+
+def retire_token(build: Build) -> None:
+    """At a terminal transition: the bridge token stops working for the ask bridge (the stored value
+    no longer equals any token's hash) but stays verifiable for the worker's one
+    ``POST /internal/builds/<id>/finished`` nudge (spec/api.md → Internal)."""
+    h = build.bridge_token_hash
+    build.bridge_token_hash = RETIRED_PREFIX + h if h and not h.startswith(RETIRED_PREFIX) else h
 
 
 # ---- lifecycle helpers -----------------------------------------------------------------------------
@@ -206,7 +221,7 @@ def finish(session: Session, build: Build, status: BuildStatus | str, *,
         build.paused_until = None
     stage = build.stage
     build.finished_at = now
-    build.bridge_token_hash = None
+    retire_token(build)
     if failure_kind is not None:
         build.failure_kind = FailureKind(failure_kind).value
         build.failure_reason = reason
@@ -431,6 +446,12 @@ class Dispatcher:
             return True
 
     # -- dispatch -------------------------------------------------------------------------------
+    def dispatch_next(self) -> list[str]:
+        """A worker finished: start the next queued build(s) now (safe alongside the tick loop —
+        ``dispatch_tenant`` serialises per tenant with an advisory lock)."""
+        self.reset_expired_limits()
+        return self.dispatch()
+
     def dispatch(self) -> list[str]:
         with session_scope() as s:
             tenants = s.execute(select(Build.tenant).where(

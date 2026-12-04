@@ -329,6 +329,11 @@ A heartbeat thread updates `builds.heartbeat_at` every 30 s and polls `builds.ca
 2 s; on cancel it sends SIGTERM to the CLI's process group (SIGKILL after 5 s) and the worker marks
 `cancelled`.
 
+Token + finish (slice 2B): the worker takes its bridge token from `CODE0_BUILD_TOKEN` (LocalRunner) or,
+under `CODE0_BUILD_TOKEN_SOURCE=mint` (CloudRunJobRunner), mints its own (`worker/token.py`). After any
+terminal outcome it calls `POST /internal/builds/<id>/finished` (best effort, 3 tries, never fails the
+build) so the service dispatches the next queued build even when it was scaled to zero.
+
 ## 5. Question round-trip (headless session → UI → answer)
 
 **Decided: mechanism (a) for in-build questions** — an MCP tool `ask_user` served by a **stdio MCP bridge**

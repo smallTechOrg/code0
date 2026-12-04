@@ -72,6 +72,11 @@ class Settings(BaseSettings):
     gcs_bucket: str | None = None
     runner: Literal["local", "cloudrun"] = "local"
     worker_cmd: str = Field(default_factory=_default_worker_cmd)
+    # CODE0_RUNNER=cloudrun → CloudRunJobRunner (builds/runner_cloudrun.py)
+    gcp_project: str | None = None
+    gcp_region: str = "us-central1"
+    job_name: str = "code0-worker"
+    job_timeout_s: int = Field(default=86400, ge=600, le=7 * 86400)
     uv_bin: str = "uv"
     demo_max_running: int = Field(default=3, ge=1)
     demo_idle_min: float = Field(default=15.0, gt=0)
@@ -80,7 +85,8 @@ class Settings(BaseSettings):
     real_claude: bool = False
     real_e2e: bool = False
 
-    @field_validator("harness_dir", "tz", "zer0_issuer", "gcs_bucket", "internal_url", mode="before")
+    @field_validator("harness_dir", "tz", "zer0_issuer", "gcs_bucket", "internal_url",
+                     "gcp_project", mode="before")
     @classmethod
     def _empty_is_none(cls, v):
         return None if isinstance(v, str) and v.strip() == "" else v
@@ -99,6 +105,9 @@ class Settings(BaseSettings):
     def _check(self) -> "Settings":
         if self.dev_login and self.env != "local":
             raise ConfigError("CODE0_DEV_LOGIN=1 is only allowed with CODE0_ENV=local")
+        if self.runner == "cloudrun" and not (self.gcp_project and self.gcp_region and self.job_name):
+            raise ConfigError("CODE0_RUNNER=cloudrun needs CODE0_GCP_PROJECT, CODE0_GCP_REGION and "
+                              "CODE0_JOB_NAME")
         if self.intake_min_rounds > self.intake_max_rounds:
             raise ConfigError("CODE0_INTAKE_MIN_ROUNDS must be <= CODE0_INTAKE_MAX_ROUNDS")
         if self.session_secret is not None and len(self.session_secret.get_secret_value()) < 32:

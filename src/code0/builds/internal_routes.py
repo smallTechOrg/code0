@@ -1,15 +1,19 @@
-"""Internal ask-bridge API (spec/api.md → Internal; spec/agent.md §5).
+"""Internal ask-bridge API + the worker's "finished" nudge (spec/api.md → Internal; spec/agent.md §5).
 
 Auth ``bridge``: ``Authorization: Bearer <per-build token>``; the token's SHA-256 is compared in
 constant time with ``builds.bridge_token_hash``. Valid only while the build is non-terminal; any
 failure (missing/wrong token, unknown or finished build) → 401 ``unauthenticated`` with no hint
 which part was wrong.
+
+``POST /internal/builds/{id}/finished`` also accepts the token of a build that has just ended (its
+hash is kept as ``retired:<sha256>``, see ``queue.retire_token``) for ``FINISHED_WINDOW_S`` after
+``finished_at``; it runs ``Dispatcher.dispatch_next()`` so the next queued build starts at once.
 """
 
 from __future__ import annotations
 
 import hmac
-from datetime import UTC
+from datetime import UTC, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -21,18 +25,24 @@ from starlette.concurrency import run_in_threadpool
 
 from code0 import questions
 from code0.db.engine import session_scope
-from code0.db.models import TERMINAL_STATUSES, Build, QuestionCard, User
+from code0.db.models import TERMINAL_STATUSES, Build, QuestionCard, User, utcnow
 from code0.errors import AppError
 
 from . import queue
 
 router = APIRouter(prefix="/internal")
 
+FINISHED_WINDOW_S = 3600.0
 
-def _authorize(s: Session, request: Request, build_id: str) -> Build:
+
+def _supplied_hash(request: Request) -> str:
     header = request.headers.get("authorization", "")
     scheme, _, token = header.partition(" ")
-    supplied = queue.hash_token(token.strip()) if scheme.lower() == "bearer" and token.strip() else ""
+    return queue.hash_token(token.strip()) if scheme.lower() == "bearer" and token.strip() else ""
+
+
+def _authorize(s: Session, request: Request, build_id: str) -> Build:
+    supplied = _supplied_hash(request)
     # Verify the token with a plain read first: an unauthenticated caller must never take (or wait
     # on) the build's FOR UPDATE row lock.
     expected = s.execute(select(Build.bridge_token_hash).where(Build.id == build_id)).scalar_one_or_none()
@@ -94,3 +104,30 @@ def assume(build_id: str, card_id: str, request: Request):
         if changed:
             queue.record_assumed(s, build, card, None)
         return _card_state(s, card)
+
+
+@router.post("/builds/{build_id}/finished")
+async def finished(build_id: str, request: Request):
+    return await run_in_threadpool(_finished, build_id, request)
+
+
+def _finished(build_id: str, request: Request):
+    supplied = _supplied_hash(request) or "-"
+    with session_scope() as s:
+        row = s.execute(select(Build.bridge_token_hash, Build.status, Build.finished_at)
+                        .where(Build.id == build_id)).one_or_none()
+    expected = (row.bridge_token_hash if row else None) or "--"
+    ok = hmac.compare_digest(supplied, expected)
+    if not ok and expected.startswith(queue.RETIRED_PREFIX):
+        recent = (row.finished_at is not None
+                  and utcnow() - row.finished_at <= timedelta(seconds=FINISHED_WINDOW_S))
+        ok = hmac.compare_digest(supplied, expected[len(queue.RETIRED_PREFIX):]) and recent
+    if not ok:
+        raise AppError("unauthenticated", "Invalid build token.")
+    dispatcher = getattr(request.app.state, "dispatcher", None)
+    if dispatcher is None:  # app without lifespan (e.g. a bare test client)
+        from .runner import get_runner
+
+        dispatcher = queue.Dispatcher(get_runner())
+    started = dispatcher.dispatch_next()
+    return {"started": started}

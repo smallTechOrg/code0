@@ -181,3 +181,97 @@ def h():
     from types import SimpleNamespace
 
     return SimpleNamespace(wait_for=wait_for, pid_alive=pid_alive, http=http, free_port=free_port)
+
+
+class FakeCloudRun:
+    """Stands in for the Cloud Run Jobs + Executions API clients: ``run_job`` starts the stub worker
+    as a local process (the "execution") with the request's args/env overrides; ``get_execution``
+    reports ``completion_time`` once it exited; ``cancel_execution`` terminates it."""
+
+    JOB = "projects/proj-x/locations/us-central1/jobs/code0-worker"
+
+    def __init__(self):
+        self.requests: list = []
+        self.procs: dict[str, "subprocess.Popen"] = {}
+        self.cancelled: list[str] = []
+
+    # JobsClient
+    def run_job(self, request=None, *, retry=None, timeout=None):
+        import subprocess
+        from datetime import UTC, datetime
+        from types import SimpleNamespace
+
+        assert request.name == self.JOB and timeout
+        self.requests.append(request)
+        [co] = request.overrides.container_overrides
+        args = list(co.args)
+        assert args[:2] == ["worker", "run"]
+        env = {k: v for k, v in os.environ.items() if k != "CODE0_BUILD_TOKEN"}
+        env.update({e.name: e.value for e in co.env})
+        name = f"{self.JOB}/executions/code0-worker-{len(self.requests):05d}"
+        self.procs[name] = subprocess.Popen([sys.executable, str(STUB_WORKER), *args[1:]], env=env,
+                                            stdin=subprocess.DEVNULL, start_new_session=True)
+        return SimpleNamespace(metadata=SimpleNamespace(name=name, create_time=datetime.now(UTC)))
+
+    # ExecutionsClient
+    def get_execution(self, *, name, retry=None, timeout=None):
+        from datetime import UTC, datetime
+        from types import SimpleNamespace
+
+        from google.api_core import exceptions
+
+        proc = self.procs.get(name)
+        if proc is None:
+            raise exceptions.NotFound("execution not found")
+        done = proc.poll() is not None
+        return SimpleNamespace(name=name, completion_time=datetime.now(UTC) if done else None)
+
+    def cancel_execution(self, *, name, retry=None, timeout=None):
+        from google.api_core import exceptions
+
+        proc = self.procs.get(name)
+        if proc is None:
+            raise exceptions.NotFound("execution not found")
+        self.cancelled.append(name)
+        if proc.poll() is not None:
+            raise exceptions.FailedPrecondition("execution already finished")
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=3)
+                break
+            except Exception:  # noqa: BLE001
+                continue
+
+    def kill_all(self) -> None:
+        for proc in self.procs.values():
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@pytest.fixture
+def fake_cloudrun(monkeypatch, stub_worker):
+    """CODE0_RUNNER=cloudrun with the Jobs API faked; the live server's dispatcher uses it."""
+    from code0.builds import routes
+    from code0.builds.runner_cloudrun import CloudRunJobRunner
+    from code0.config import reset_settings
+
+    monkeypatch.setenv("CODE0_RUNNER", "cloudrun")
+    monkeypatch.setenv("CODE0_GCP_PROJECT", "proj-x")
+    monkeypatch.setenv("CODE0_GCP_REGION", "us-central1")
+    monkeypatch.setenv("CODE0_JOB_NAME", "code0-worker")
+    reset_settings()
+    fake = FakeCloudRun()
+    fake.runner = CloudRunJobRunner(jobs_client=fake, executions_client=fake, alive_ttl_s=0)
+    monkeypatch.setattr(routes, "get_runner", lambda: fake.runner)
+    yield fake
+    fake.kill_all()

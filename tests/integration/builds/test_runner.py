@@ -73,11 +73,16 @@ def test_bad_refs_and_missing_command(monkeypatch, tmp_path):
         LocalRunner().start("b_dddddddddd", {})
 
 
-def test_cloudrun_runner_not_in_phase1(monkeypatch):
+def test_get_runner_selects_by_code0_runner(monkeypatch):
+    from code0.builds.runner_cloudrun import CloudRunJobRunner
+
     monkeypatch.setenv("CODE0_RUNNER", "cloudrun")
+    monkeypatch.setenv("CODE0_GCP_PROJECT", "proj-x")
     reset_settings()
-    with pytest.raises(NotImplementedError):
-        get_runner()
+    assert isinstance(get_runner(), CloudRunJobRunner)  # constructing it makes no API call
+    monkeypatch.setenv("CODE0_RUNNER", "local")
+    reset_settings()
+    assert isinstance(get_runner(), LocalRunner)
 
 
 def test_reused_pid_that_is_not_a_group_leader_is_never_killed(h):

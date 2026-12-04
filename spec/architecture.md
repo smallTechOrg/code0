@@ -10,7 +10,8 @@ Postgres database.
   (short `claude -p` calls) and three background loops: the **dispatcher** (one build at a time per tenant,
   worker watchdog), the **intake loop** (advances intake when a card is answered or times out), and the
   **demo reaper** (stops idle demos).
-- **Worker** (`python -m code0.worker run <build_id>`): drives one build — the long headless Claude Code
+- **Worker** (`python -m code0.worker run <build_id>`, or `python -m code0 worker run <build_id>` — the
+  container form): drives one build — the long headless Claude Code
   session with the harness — turns its stream into highlights, checkpoints the repo, handles usage-limit
   pauses, verifies the demo, and records the outcome. Phase 1: a local subprocess started by
   `LocalRunner`. Phase 2: a Cloud Run Job execution started by `CloudRunJobRunner` (same entrypoint).
@@ -36,7 +37,7 @@ whether the worker is a local process or a cloud job.
 | Claude CLI layer | `claude/cli.py`, `claude/limits.py`, `claude/credentials.py` | the only place that spawns `claude`: argv builders per call kind, env hygiene, `run_json()` (intake), `run_stream()` (build, line callback, cancel hook, process group), `event=claude_call` logging; limit detection + reset parsing; per-tenant credential seam |
 | Auth | `auth/sessions.py` (scaffold), `auth/oidc.py`, `auth/dev_login.py`, `auth/routes.py` (1A) | sessions + `require_role()` dependency + CSRF check; Zer0 OIDC client; dev login |
 | Intake | `intake/service.py`, `intake/schema.py`, `intake/loop.py`, `intake/routes.py` | create build, render prompt, run round, validate/repair, create cards, write brief, queue |
-| Builds API + queue | `builds/routes.py`, `builds/internal_routes.py`, `builds/queue.py`, `builds/runner.py`, `builds/timers.py` | list/detail/SSE/answer/cancel/Claude status; bridge endpoints; dispatcher + watchdog; `BuildRunner` + `LocalRunner`; timers |
+| Builds API + queue | `builds/routes.py`, `builds/internal_routes.py`, `builds/queue.py`, `builds/runner.py`, `builds/runner_cloudrun.py`, `builds/timers.py` | list/detail/SSE/answer/cancel/Claude status; bridge endpoints + worker finished nudge; dispatcher + watchdog; `BuildRunner` + `LocalRunner` + `CloudRunJobRunner`; timers |
 | Worker | `worker/__main__.py`, `worker/session.py`, `worker/highlights.py`, `worker/checkpoint.py`, `worker/failures.py`, `worker/workspace.py` | spec/agent.md §4–8 |
 | Ask bridge | `askbridge/__main__.py` | MCP stdio server, HTTP mode (real) and spike mode |
 | Demos | `demos/manifest.py`, `demos/launcher.py`, `demos/manager.py`, `demos/proxy.py`, `demos/routes.py` | manifest validation; install/start/verify; on-demand registry with LRU + idle reaper; streaming reverse proxy |
@@ -64,6 +65,8 @@ class BuildRunner(Protocol):
     def stop(self, runner_ref: str) -> None: ...                        # SIGTERM group, SIGKILL after 5 s
 # LocalRunner: Popen(shlex.split(CODE0_WORKER_CMD) + ["run", build_id], start_new_session=True,
 #   stdout/stderr → {CODE0_DATA_DIR}/logs/worker-<id>.log). Default CODE0_WORKER_CMD = "<sys.executable> -m code0.worker".
+# CloudRunJobRunner (builds/runner_cloudrun.py, CODE0_RUNNER=cloudrun): Jobs API v2 jobs.run, see "Runner on Cloud Run".
+#   runner_ref = "cloudrun:projects/<p>/locations/<r>/jobs/<job>/executions/<execution>".
 
 # claude/credentials.py
 class ClaudeCredentialProvider(Protocol):
@@ -189,6 +192,7 @@ src/code0/
     internal_routes.py
     queue.py
     runner.py
+    runner_cloudrun.py    # CloudRunJobRunner (Phase 2, slice 2B)
     timers.py
   worker/                 # 1B
     __init__.py
@@ -198,6 +202,7 @@ src/code0/
     checkpoint.py
     failures.py
     workspace.py
+    token.py              # 2B: mint_build_token (cloudrun), notify_finished (dispatch-next nudge)
   askbridge/
     __init__.py
     __main__.py           # S0 spike mode; 1B adds HTTP mode
@@ -255,7 +260,7 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_ENV` | `local` | `local` \| `production` |
 | `CODE0_HOST` / `CODE0_PORT` | `127.0.0.1` / `8001` | bind |
 | `CODE0_PUBLIC_URL` | `http://localhost:8001` | redirect URI base, demo links |
-| `CODE0_INTERNAL_URL` | `http://127.0.0.1:${CODE0_PORT}` | what the ask bridge calls |
+| `CODE0_INTERNAL_URL` | `http://127.0.0.1:${CODE0_PORT}` | what the ask bridge and the worker's finished nudge call (cloud job: the service URL) |
 | `CODE0_DATABASE_URL` | `postgresql+psycopg://sai@/code0?host=/tmp` | |
 | `CODE0_TEST_DATABASE_URL` | `postgresql+psycopg://sai@/code0_test?host=/tmp` | tests only |
 | `CODE0_SESSION_SECRET` | required in production (≥ 32 chars); local generates an ephemeral per-process secret with a warning | signs `code0_login` cookie |
@@ -275,7 +280,9 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_TZ` | machine zone | reset-time parsing fallback |
 | `CODE0_DATA_DIR` | `./data` | bucket, workspaces, demos, logs |
 | `CODE0_STORAGE` / `CODE0_GCS_BUCKET` | `local` / unset | `gcs` → `GcsBucket(CODE0_GCS_BUCKET)` (bucket required; ADC credentials) |
-| `CODE0_RUNNER` | `local` | Phase 2: `cloudrun` |
+| `CODE0_RUNNER` | `local` | `local` \| `cloudrun` → `CloudRunJobRunner` |
+| `CODE0_GCP_PROJECT` / `CODE0_GCP_REGION` / `CODE0_JOB_NAME` | unset / `us-central1` / `code0-worker` | the Cloud Run Job each build executes; project required with `cloudrun` (refuses to start otherwise) |
+| `CODE0_JOB_TIMEOUT_S` | `86400` | per-execution task timeout override (600–604800 s); covers the 6 h active cap plus usage-limit pauses |
 | `CODE0_WORKER_CMD` | `<python> -m code0.worker` | tests point it at `tests/fixtures/stub_worker.py` |
 | `CODE0_UV_BIN` | `uv` | used to install/start demos |
 | `CODE0_DEMO_MAX_RUNNING` / `CODE0_DEMO_IDLE_MIN` | `3` / `15` | |
@@ -309,6 +316,37 @@ spec capability files listed in `spec/capabilities/index.md`.
   of the JSON API (multipart + resumable upload, media download, list paging, delete, 412/404, fault
   injection).
 
+### Runner on Cloud Run (`builds/runner_cloudrun.py`, slice 2B)
+
+- **Entrypoint contract (2D Dockerfile):** one image, `ENTRYPOINT ["python", "-m", "code0"]` (the project
+  venv on `PATH`, e.g. `uv sync --frozen --no-dev` then `ENV PATH=/app/.venv/bin:$PATH`; no `CMD`). No args →
+  the web service (Cloud Run service). `worker run <build_id>` → the build worker (same as
+  `python -m code0.worker run <build_id>`); anything else → usage on stderr, exit 2. The job is created
+  with no args of its own; every execution gets them from the override.
+- **start:** `JobsClient.run_job(RunJobRequest(name=projects/<CODE0_GCP_PROJECT>/locations/<CODE0_GCP_REGION>/jobs/<CODE0_JOB_NAME>,
+  overrides={container_overrides: [{args: ["worker", "run", <id>], env: [CODE0_BUILD_TOKEN_SOURCE=mint, …]}],
+  task_count: 1, timeout: CODE0_JOB_TIMEOUT_S}))`; the operation is not awaited; its metadata's execution
+  name becomes `runner_ref`. Retried only on `ServiceUnavailable` (`run` is not idempotent); other errors →
+  `RunnerError` → build `failed internal`. The job should be deployed with `maxRetries=0` (a retried task
+  would be a second worker; resume is 2C's explicit new execution).
+- **Token passing:** the raw bridge token is **not** sent in the overrides — they are stored on the
+  Execution resource, readable by anyone with `run.executions.get` (project viewers) and shown in the
+  console. The worker mints its own token at start (`worker/token.py`: 32 random bytes; SHA-256 written to
+  `builds.bridge_token_hash` only while the build holds the slot). > **Assumed:** the worker already holds
+  the DB credentials, so self-minting widens nothing and needs no extra infra; rejected alternatives: env
+  override (exposed), a Secret Manager secret per build (extra infra + IAM per build).
+- **is_alive:** `ExecutionsClient.get_execution`: alive while `completion_time` is unset (pending/running);
+  completed/failed/cancelled or `NotFound` → dead; transient failure after retries → alive (unknown; the
+  heartbeat watchdog still fails a dead build after 3 min). Cached 10 s (finished: forever).
+  **stop:** `cancel_execution` (not awaited); not-found/already-finished ignored, other errors logged.
+  Recovery at service start and the watchdog use exactly these calls with cloudrun refs.
+- **Dispatch next without a live service:** on a terminal outcome the worker `POST`s
+  `{CODE0_INTERNAL_URL}/internal/builds/<id>/finished` with its bearer token (spec/api.md); the request
+  wakes a scaled-to-zero service, whose startup `recover()` plus the endpoint's `dispatch_next()` start the
+  next queued build. Failure is logged only; the 2 s tick (while any instance is up) is the fallback.
+- **Credentials/timeouts:** ADC only; clients created lazily (no network on import/construction); 30 s
+  per request; `get`/`cancel` retry 429/500/503/504 with exponential backoff up to 60 s.
+
 ## Conventions
 
 - **Naming:** modules `snake_case`; ORM classes singular `CamelCase` (`Build`, `QuestionCard`), tables plural `snake_case`; build ids `b_xxxxxxxxxx`; event kinds and statuses lower `snake_case` strings (spec/data.md), defined once as `StrEnum`s in `db/models.py`.
@@ -340,8 +378,9 @@ spec capability files listed in `spec/capabilities/index.md`.
 ## Phase 2 deployment notes (design seams only)
 
 - One image (Python + uv, Node + `@anthropic-ai/claude-code`, git, harness plugin baked in) serves both
-  the service (`python -m code0`) and the job (`python -m code0.worker run <id>`).
+  the service (`python -m code0`) and the job (`python -m code0 worker run <id>` via the execution's args
+  override; see "Runner on Cloud Run").
 - Scale-to-zero: the dispatcher only runs while an instance is up, so the worker calls
-  `POST /internal/dispatch` on finish and the service dispatches on every API hit; intake/answer deadlines
+  `POST /internal/builds/<id>/finished` on finish (slice 2B) and the service dispatches on every API hit; intake/answer deadlines
   are also checked on each request to `/api/builds*`.
 - The job reaches the service at `CODE0_INTERNAL_URL` (the service URL) for the ask bridge.

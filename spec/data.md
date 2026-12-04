@@ -49,7 +49,7 @@ Unique (`tenant`, `sub`). Never matched by email.
 | stage | text, nullable | latest stage highlight value (spec/agent.md §6) |
 | claude_session_id | text, nullable | the build session, for `--resume` |
 | runner_ref | text, nullable | `local:<pid>` (Phase 2: Cloud Run execution name) |
-| bridge_token_hash | text, nullable | SHA-256 of the per-build ask-bridge token |
+| bridge_token_hash | text, nullable | SHA-256 of the per-build ask-bridge token; at the terminal transition it becomes `retired:<sha256>` (dead for the ask bridge, still accepted by `POST /internal/builds/{id}/finished` for 1 h) |
 | cancel_requested | bool | set by Cancel; the worker polls it |
 | heartbeat_at | timestamptz, nullable | worker liveness, every 30 s |
 | paused_until | timestamptz, nullable | while `paused` |

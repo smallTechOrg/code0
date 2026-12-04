@@ -1,0 +1,224 @@
+"""CloudRunJobRunner against fake Jobs/Executions clients (no GCP call ever leaves the process)."""
+
+from __future__ import annotations
+
+import datetime as dt
+from types import SimpleNamespace
+
+import pytest
+from google.api_core import exceptions as gexc
+from google.auth.exceptions import DefaultCredentialsError
+
+from code0.builds.runner import RunnerError
+from code0.builds.runner_cloudrun import CloudRunJobRunner, execution_running, parse_ref
+from code0.config import ConfigError, Settings
+
+EXEC = "projects/proj-x/locations/us-central1/jobs/code0-worker/executions/code0-worker-abc12"
+TOKEN = "raw-token-" + "z" * 40
+
+
+def settings(**kw) -> Settings:
+    base = dict(_env_file=None, runner="cloudrun", gcp_project="proj-x", gcp_region="us-central1",
+                job_name="code0-worker", job_timeout_s=7200)
+    return Settings(**{**base, **kw})
+
+
+class FakeJobs:
+    def __init__(self, *results, apply_retry=False):
+        self.results = list(results)
+        self.calls: list[dict] = []
+        self.apply_retry = apply_retry
+
+    def run_job(self, request=None, *, retry=None, timeout=None):
+        self.calls.append({"request": request, "retry": retry, "timeout": timeout})
+
+        def once():
+            r = self.results.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        return retry(once)() if self.apply_retry else once()
+
+
+class FakeExecutions:
+    def __init__(self, get=None, cancel=None):
+        self.get_result = get
+        self.cancel_result = cancel
+        self.gets: list[dict] = []
+        self.cancels: list[dict] = []
+
+    def get_execution(self, *, name, retry=None, timeout=None):
+        self.gets.append({"name": name, "retry": retry, "timeout": timeout})
+        if isinstance(self.get_result, Exception):
+            raise self.get_result
+        return self.get_result
+
+    def cancel_execution(self, *, name, retry=None, timeout=None):
+        self.cancels.append({"name": name, "retry": retry, "timeout": timeout})
+        if isinstance(self.cancel_result, Exception):
+            raise self.cancel_result
+        return SimpleNamespace(operation=SimpleNamespace(name="op"))
+
+
+def op(name=EXEC):
+    return SimpleNamespace(metadata=SimpleNamespace(name=name))
+
+
+def running():
+    return SimpleNamespace(name=EXEC, completion_time=None, running_count=1)
+
+
+def finished():
+    return SimpleNamespace(name=EXEC, completion_time=dt.datetime.now(dt.UTC), running_count=0)
+
+
+# ---- start -------------------------------------------------------------------------------------
+
+
+def test_start_request_shape_and_ref():
+    jobs = FakeJobs(op())
+    r = CloudRunJobRunner(settings(), jobs_client=jobs, executions_client=FakeExecutions())
+    ref = r.start("b_abcdefghij", {"CODE0_BUILD_TOKEN": TOKEN, "EXTRA": "1"})
+    assert ref == f"cloudrun:{EXEC}"
+    [call] = jobs.calls
+    req = call["request"]
+    assert req.name == "projects/proj-x/locations/us-central1/jobs/code0-worker"
+    [co] = req.overrides.container_overrides
+    assert list(co.args) == ["worker", "run", "b_abcdefghij"]
+    env = {e.name: e.value for e in co.env}
+    assert env == {"EXTRA": "1", "CODE0_BUILD_TOKEN_SOURCE": "mint"}
+    assert TOKEN not in str(req)  # the raw token never lands in the execution spec
+    assert req.overrides.task_count == 1
+    assert req.overrides.timeout.total_seconds() == 7200
+    assert call["timeout"] == r.request_timeout_s
+    # run is not idempotent: only "request never processed" is retried
+    assert call["retry"]._predicate(gexc.ServiceUnavailable("x"))
+    assert not call["retry"]._predicate(gexc.DeadlineExceeded("x"))
+    assert not call["retry"]._predicate(gexc.PermissionDenied("x"))
+
+
+def test_start_retries_service_unavailable_then_succeeds():
+    jobs = FakeJobs(gexc.ServiceUnavailable("blip"), op(), apply_retry=True)
+    r = CloudRunJobRunner(settings(), jobs_client=jobs, executions_client=FakeExecutions(),
+                          retry_deadline_s=20)
+    assert r.start("b_abcdefghij", {}) == f"cloudrun:{EXEC}"
+    assert not jobs.results
+
+
+@pytest.mark.parametrize("error", [gexc.PermissionDenied("run.jobs.run denied"),
+                                   gexc.NotFound("job missing"),
+                                   gexc.RetryError("deadline", gexc.ServiceUnavailable("x")),
+                                   DefaultCredentialsError("no ADC")])
+def test_start_errors_become_runner_error(error):
+    r = CloudRunJobRunner(settings(), jobs_client=FakeJobs(error), executions_client=FakeExecutions())
+    with pytest.raises(RunnerError) as info:
+        r.start("b_abcdefghij", {"CODE0_BUILD_TOKEN": TOKEN})
+    assert error.__class__.__name__ in str(info.value)
+    assert TOKEN not in str(info.value)
+
+
+def test_start_without_execution_name_is_an_error():
+    r = CloudRunJobRunner(settings(), jobs_client=FakeJobs(op(name="")),
+                          executions_client=FakeExecutions())
+    with pytest.raises(RunnerError, match="no execution name"):
+        r.start("b_abcdefghij", {})
+
+
+def test_start_without_job_config_is_an_error():
+    s = Settings(_env_file=None, runner="local", gcp_project=None)
+    jobs = FakeJobs(op())
+    with pytest.raises(RunnerError, match="CODE0_GCP_PROJECT"):
+        CloudRunJobRunner(s, jobs_client=jobs).start("b_abcdefghij", {})
+    assert jobs.calls == []
+
+
+def test_config_refuses_cloudrun_without_project():
+    with pytest.raises((ConfigError, ValueError), match="CODE0_GCP_PROJECT"):
+        Settings(_env_file=None, runner="cloudrun", gcp_project="")
+
+
+def test_construction_makes_no_client():
+    r = CloudRunJobRunner(settings())
+    assert r._jobs is None and r._executions is None
+    assert r.is_alive("local:123") is False and r._executions is None  # foreign ref: no API call
+
+
+# ---- refs / liveness ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ref", ["local:123", "cloudrun:", "cloudrun:projects/p/jobs/j", None, ""])
+def test_parse_ref_rejects(ref):
+    with pytest.raises(ValueError):
+        parse_ref(ref)
+
+
+def test_is_alive_maps_execution_state():
+    ex = FakeExecutions(get=running())
+    r = CloudRunJobRunner(settings(), executions_client=ex, alive_ttl_s=0)
+    assert r.is_alive(f"cloudrun:{EXEC}") is True
+    assert ex.gets[0]["name"] == EXEC and ex.gets[0]["timeout"] == r.request_timeout_s
+    assert ex.gets[0]["retry"]._predicate(gexc.ServiceUnavailable("x"))
+    assert not ex.gets[0]["retry"]._predicate(gexc.PermissionDenied("x"))
+    ex.get_result = finished()
+    assert r.is_alive(f"cloudrun:{EXEC}") is False
+    assert execution_running(running()) and not execution_running(finished())
+
+
+def test_is_alive_real_proto_completion_time():
+    from google.cloud import run_v2
+
+    assert execution_running(run_v2.Execution(name=EXEC)) is True
+    done = run_v2.Execution(name=EXEC, completion_time=dt.datetime.now(dt.UTC), cancelled_count=1)
+    assert execution_running(done) is False
+
+
+def test_is_alive_not_found_is_dead_and_transient_is_unknown_alive():
+    r = CloudRunJobRunner(settings(), executions_client=FakeExecutions(get=gexc.NotFound("gone")),
+                          alive_ttl_s=0)
+    assert r.is_alive(f"cloudrun:{EXEC}") is False
+    r = CloudRunJobRunner(settings(), alive_ttl_s=0, executions_client=FakeExecutions(
+        get=gexc.RetryError("deadline", gexc.ServiceUnavailable("x"))))
+    assert r.is_alive(f"cloudrun:{EXEC}") is True  # unknown → leave it to the heartbeat watchdog
+
+
+def test_is_alive_caches_running_for_ttl_and_finished_forever():
+    ex = FakeExecutions(get=running())
+    r = CloudRunJobRunner(settings(), executions_client=ex, alive_ttl_s=60)
+    assert r.is_alive(f"cloudrun:{EXEC}") and r.is_alive(f"cloudrun:{EXEC}")
+    assert len(ex.gets) == 1
+    r.alive_ttl_s = 0
+    ex.get_result = finished()
+    assert r.is_alive(f"cloudrun:{EXEC}") is False
+    ex.get_result = running()
+    assert r.is_alive(f"cloudrun:{EXEC}") is False  # a finished execution never comes back
+    assert len(ex.gets) == 2
+
+
+# ---- stop --------------------------------------------------------------------------------------
+
+
+def test_stop_cancels_execution():
+    ex = FakeExecutions(get=running())
+    r = CloudRunJobRunner(settings(), executions_client=ex, alive_ttl_s=60)
+    r.is_alive(f"cloudrun:{EXEC}")
+    r.stop(f"cloudrun:{EXEC}")
+    assert [c["name"] for c in ex.cancels] == [EXEC]
+    assert ex.cancels[0]["timeout"] == r.request_timeout_s
+    ex.get_result = finished()
+    assert r.is_alive(f"cloudrun:{EXEC}") is False  # cache dropped on cancel
+
+
+@pytest.mark.parametrize("error", [gexc.NotFound("gone"), gexc.FailedPrecondition("already done"),
+                                   gexc.PermissionDenied("nope"),
+                                   gexc.RetryError("deadline", gexc.ServiceUnavailable("x"))])
+def test_stop_never_raises(error):
+    ex = FakeExecutions(cancel=error)
+    CloudRunJobRunner(settings(), executions_client=ex).stop(f"cloudrun:{EXEC}")
+    assert len(ex.cancels) == 1
+
+
+def test_stop_foreign_ref_is_noop():
+    ex = FakeExecutions()
+    CloudRunJobRunner(settings(), executions_client=ex).stop("local:4242")
+    assert ex.cancels == []

@@ -381,7 +381,7 @@ class BuildWorker:
             b.finished_at = utcnow()
             b.result_summary = summary
             b.stage = Stage.done.value
-            b.bridge_token_hash = None
+            queue.retire_token(b)
             url = f"/apps/{self.build_id}/"
             events.append(s, self.build_id, EventKind.demo_ready, "Demo ready", {"url": url})
             queue.set_status(s, b, BuildStatus.succeeded)

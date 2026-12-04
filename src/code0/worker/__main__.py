@@ -1,8 +1,11 @@
-"""``python -m code0.worker run <build_id>`` — drives one build (spec/agent.md §4.5).
+"""``python -m code0.worker run <build_id>`` (also ``python -m code0 worker run <build_id>``, the
+container entrypoint form) — drives one build (spec/agent.md §4.5).
 
-Started by the runner (``LocalRunner``: own process group, stdout/stderr → the worker log) with the
-raw per-build bridge token in ``CODE0_BUILD_TOKEN``. SIGTERM/SIGINT raise ``WorkerTerminated`` so the
-Claude CLI's process group is terminated before the worker exits.
+Started by the runner with the raw per-build bridge token in ``CODE0_BUILD_TOKEN`` (``LocalRunner``),
+or with ``CODE0_BUILD_TOKEN_SOURCE=mint`` and no token (``CloudRunJobRunner``: the worker mints its own,
+see ``code0.worker.token``). SIGTERM/SIGINT raise ``WorkerTerminated`` so the Claude CLI's process group
+is terminated before the worker exits. On a terminal outcome the worker asks the service to dispatch
+the next queued build (``POST /internal/builds/<id>/finished``; best effort).
 """
 
 from __future__ import annotations
@@ -31,14 +34,20 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(settings.log_level)
 
     from code0.worker.session import BuildWorker, WorkerTerminated
+    from code0.worker.token import TOKEN_SOURCE_ENV, mint_build_token, notify_finished
 
     def _terminate(signum, _frame):
         raise WorkerTerminated(signum)
 
     signal.signal(signal.SIGTERM, _terminate)
     signal.signal(signal.SIGINT, _terminate)
+    build_id = argv[1]
     token = os.environ.pop("CODE0_BUILD_TOKEN", "")
-    status = BuildWorker(argv[1], token).run()
+    if not token and os.environ.pop(TOKEN_SOURCE_ENV, "") == "mint":
+        token = mint_build_token(build_id)
+    status = BuildWorker(build_id, token).run()
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)  # the outcome is recorded; a late stop just exits
+    notify_finished(build_id, token, status)
     return 0 if status != "missing" else 1
 
 

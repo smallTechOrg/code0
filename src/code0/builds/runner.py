@@ -12,7 +12,7 @@ SIGKILL after 5 s.
 
 ``runner_ref`` is ``"local:<pid>"``. Workers outlive a server restart (own session); a restarted
 server can still probe and stop them by pid (``is_alive`` / ``stop`` work for foreign pids too).
-Phase 2 adds ``CloudRunJobRunner`` behind the same protocol (``CODE0_RUNNER=cloudrun``).
+``CloudRunJobRunner`` (``runner_cloudrun.py``, ``CODE0_RUNNER=cloudrun``) implements the same protocol.
 """
 
 from __future__ import annotations
@@ -192,6 +192,8 @@ def _kill_group(pid: int, proc: subprocess.Popen | None, grace_s: float = STOP_G
 
 def get_runner(settings: Settings | None = None) -> BuildRunner:
     settings = settings or get_settings()
-    if settings.runner == "local":
-        return LocalRunner()
-    raise NotImplementedError("CloudRunJobRunner arrives in Phase 2 (CODE0_RUNNER=cloudrun)")
+    if settings.runner == "cloudrun":
+        from .runner_cloudrun import CloudRunJobRunner
+
+        return CloudRunJobRunner()
+    return LocalRunner()

@@ -173,6 +173,8 @@ def pid_gone(pid: int) -> bool:
 def worker_subprocess(build_id: str, token: str) -> subprocess.Popen:
     """``python -m code0.worker run <id>`` exactly as LocalRunner starts it (own process group)."""
     env = {**os.environ, "CODE0_BUILD_TOKEN": token}
+    # The worker's finished nudge must never reach a dev server on the default port 8001.
+    env.setdefault("CODE0_INTERNAL_URL", "http://127.0.0.1:9")
     return subprocess.Popen([sys.executable, "-m", "code0.worker", "run", build_id], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 
