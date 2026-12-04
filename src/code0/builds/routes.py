@@ -3,7 +3,10 @@
 ``POST /api/builds`` is served by ``code0.intake.routes`` (spec/api.md lists it as slice "1C (3A, 4C)");
 it serialises its 201 body with ``detail_dict`` from here. Phase 3 (3A) adds the BuildSummary /
 BuildDetail fields ``notify``, ``retry_count``, ``partial_demo_url`` / ``answer_timeout_min``,
-``answer_timeout_custom``, ``max_retries``, ``can_retry``, ``hints``, ``partial_demo``.
+``answer_timeout_custom``, ``max_retries``, ``can_retry``, ``hints``, ``partial_demo``. Phase 4 (4A)
+adds BuildSummary ``revision``, ``root_build_id``, ``parent_build_id``, ``origin`` and BuildDetail
+``change_request``, ``lineage``, ``latest_revision_id``, ``can_iterate``, ``exports``,
+``github_available``, ``download_url`` (``phase4_detail``).
 
 The ``/internal/...`` ask-bridge endpoints live in ``internal_routes.py`` and are included here.
 Lifespan: ``start(app)`` creates the dispatcher (recovery of orphaned builds, then a tick every
@@ -42,6 +45,7 @@ from code0.db.models import (
     DemoStatus,
     Event,
     EventKind,
+    Export,
     QuestionCard,
     User,
     utcnow,
@@ -49,6 +53,7 @@ from code0.db.models import (
 from code0.demos import partial
 from code0.errors import AppError
 from code0.logging import get_logger
+from code0.storage import StorageError, bundle_key, get_storage
 
 from . import internal_routes, queue, timers
 from .runner import get_runner
@@ -62,6 +67,7 @@ SSE_POLL_S = 1.0
 SSE_PING_S = 15.0
 SSE_CLOSE_AFTER_TERMINAL_S = 5.0
 EXCERPT_MAX = 120
+EXPORTS_IN_DETAIL = 5  # BuildDetail.exports: this lineage's newest exports
 
 
 # ---- lifespan --------------------------------------------------------------------------------------
@@ -119,6 +125,9 @@ def summary_dict(build: Build, creator: User | None, position: int | None,
         # Phase 3
         "notify": bool(build.notify), "retry_count": build.retry_count or 0,
         "partial_demo_url": (partial_demo or {}).get("url"),
+        # Phase 4
+        "revision": build.revision or 1, "root_build_id": build.root_build_id or build.id,
+        "parent_build_id": build.parent_build_id, "origin": build.origin,
     }
 
 
@@ -144,6 +153,61 @@ def phase3_detail(build: Build, partial_demo: dict[str, Any] | None,
     }
 
 
+def export_dict(row: Export) -> dict[str, Any]:
+    """An ``exports`` row for BuildDetail (4E's ``GET …/exports/{id}`` adds ``finished_at``)."""
+    return {"id": str(row.id), "status": row.status, "repo_full_name": row.repo_full_name,
+            "repo_url": row.repo_url, "pushed_sha": row.pushed_sha, "error": row.error,
+            "created_at": _iso(row.created_at)}
+
+
+def has_bundle(build: Build) -> bool:
+    """The build has a ``repo.bundle`` (code to download / iterate on). A storage error reads as no
+    bundle (logged): the detail page must still render."""
+    if build.status == BuildStatus.intake:
+        return False  # no worker has run yet
+    try:
+        return get_storage().exists(bundle_key(build.id))
+    except (StorageError, OSError):
+        log.warning("bundle_check_failed", extra={"build_id": build.id}, exc_info=True)
+        return False
+
+
+def phase4_detail(s, build: Build, settings: Settings | None = None) -> dict[str, Any]:
+    """The BuildDetail fields Phase 4 adds (spec/api.md → Builds → "Phase 4 additions").
+
+    ``can_iterate`` covers the build-state rules of spec/agent.md §4.8 (terminal, a ``repo.bundle``,
+    the lineage's latest revision, no other revision of the lineage still running); the role and the
+    tenant's Claude login are checked by ``POST /api/builds/{id}/iterate`` itself (4C/4D)."""
+    settings = settings or get_settings()
+    root = build.root_build_id or build.id
+    rows = s.execute(select(Build, User).outerjoin(User, User.id == Build.created_by).where(
+        Build.root_build_id == root, Build.tenant == build.tenant)
+        .order_by(Build.revision, Build.created_at)).all()
+    lineage = [{"id": b.id, "revision": b.revision, "change_request": b.change_request,
+                "status": b.status, "created_at": _iso(b.created_at),
+                "created_by": {"name": u.name if u else ""}} for b, u in rows]
+    if not any(entry["id"] == build.id for entry in lineage):  # defensive: never an empty lineage
+        lineage.append({"id": build.id, "revision": build.revision, "change_request":
+                        build.change_request, "status": build.status,
+                        "created_at": _iso(build.created_at), "created_by": {"name": ""}})
+    latest_id = lineage[-1]["id"]
+    lineage_busy = any(b.status not in TERMINAL_STATUSES for b, _ in rows if b.id != build.id)
+    bundle = has_bundle(build)
+    exports = s.execute(select(Export).where(Export.root_build_id == root)
+                        .order_by(Export.created_at.desc(), Export.id.desc())
+                        .limit(EXPORTS_IN_DETAIL)).scalars()
+    return {
+        "change_request": build.change_request,
+        "lineage": lineage,
+        "latest_revision_id": latest_id,
+        "can_iterate": (build.status in TERMINAL_STATUSES and latest_id == build.id
+                        and not lineage_busy and bundle),
+        "exports": [export_dict(e) for e in exports],
+        "github_available": settings.github_available,
+        "download_url": f"/api/builds/{build.id}/download.zip" if bundle else None,
+    }
+
+
 def _user_names(s, ids) -> dict[Any, str]:
     ids = {i for i in ids if i is not None}
     if not ids:
@@ -164,6 +228,7 @@ def detail_dict(s, build: Build) -> dict[str, Any]:
     partial_demo = partial.describe(s, build)
     out = summary_dict(build, creator, queue.queue_position(s, build), needs_you, partial_demo)
     out.update(phase3_detail(build, partial_demo))
+    out.update(phase4_detail(s, build))
     out.update({
         "idea": build.idea, "brief": build.brief, "phase1_path": build.phase1_path,
         "assumptions": list(build.assumptions or []), "failure_kind": build.failure_kind,

@@ -64,6 +64,8 @@ def as_process_role(role: ProcessRole) -> Iterator[None]:
 ANSWER_TIMEOUT_CHOICES: tuple[int, ...] = (5, 15, 30, 60, 120, 240, 480)
 MAX_ANSWER_TIMEOUT_MIN = max(ANSWER_TIMEOUT_CHOICES)
 NotifierName = Literal["none", "log", "zer0"]
+# Phase 4: where tenant Claude logins live (spec/architecture.md → "Tenant Claude logins").
+CredentialsStoreName = Literal["env", "db", "secretmanager"]
 
 
 def _default_worker_cmd() -> str:
@@ -109,7 +111,8 @@ class Settings(BaseSettings):
     tz: str | None = None
 
     data_dir: Path = Path("./data")
-    storage: Literal["local", "gcs"] = "local"
+    # Phase 4 adds "service": the worker's ServiceBucket (service-issued grants; the runner sets it)
+    storage: Literal["local", "gcs", "service"] = "local"
     gcs_bucket: str | None = None
     runner: Literal["local", "cloudrun"] = "local"
     worker_cmd: str = Field(default_factory=_default_worker_cmd)
@@ -131,8 +134,21 @@ class Settings(BaseSettings):
     zer0_notify_url: str | None = None  # default {CODE0_ZER0_ISSUER}/api/agents/notify
     max_retries: int = Field(default=3, ge=0)
 
+    # Phase 4 (spec/architecture.md → Configuration; "Worker isolation", "Tenant Claude logins",
+    # "GitHub export", "Zer0 MCP surface"). CODE0_BUILD_CLAIM is runtime-only (popped from the
+    # worker's env at start), deliberately not a setting.
+    signed_url_ttl_s: int = Field(default=900, ge=60, le=7 * 86400)
+    service_account_email: str | None = None  # unset → from the metadata server on Cloud Run
+    credentials_store: CredentialsStoreName = "env"
+    credentials_key: SecretStr | None = None  # Fernet key; local default {data_dir}/credentials.key
+    github_token: SecretStr | None = None     # unset → GitHub export disabled
+    github_org: str = "smallTechOrg"
+    github_api_url: str = "https://api.github.com"
+    github_private: bool = True
+    mcp_token: SecretStr | None = None        # unset → /mcp answers 404
+
     @field_validator("harness_dir", "tz", "zer0_issuer", "gcs_bucket", "internal_url",
-                     "gcp_project", "zer0_notify_url", mode="before")
+                     "gcp_project", "zer0_notify_url", "service_account_email", mode="before")
     @classmethod
     def _empty_is_none(cls, v):
         return None if isinstance(v, str) and v.strip() == "" else v
@@ -142,7 +158,15 @@ class Settings(BaseSettings):
     def _empty_worker_cmd(cls, v):
         return _default_worker_cmd() if isinstance(v, str) and v.strip() == "" else v
 
-    @field_validator("session_secret", "zer0_client_secret", "claude_code_oauth_token", mode="before")
+    @field_validator("github_org", "github_api_url", mode="before")
+    @classmethod
+    def _empty_is_default(cls, v, info):
+        if isinstance(v, str) and v.strip() == "":
+            return cls.model_fields[info.field_name].default
+        return v
+
+    @field_validator("session_secret", "zer0_client_secret", "claude_code_oauth_token",
+                     "credentials_key", "github_token", "mcp_token", mode="before")
     @classmethod
     def _empty_secret_is_none(cls, v):
         return None if isinstance(v, str) and v.strip() == "" else v
@@ -161,6 +185,11 @@ class Settings(BaseSettings):
             if self.zer0_client_secret is None or not self.effective_zer0_notify_url:
                 raise ConfigError("CODE0_NOTIFIER=zer0 needs CODE0_ZER0_CLIENT_SECRET and a notify URL "
                                   "(CODE0_ZER0_NOTIFY_URL, or CODE0_ZER0_ISSUER to derive it)")
+        if (self.credentials_store == "db" and self.credentials_key is None and self.env != "local"
+                and _process_role == "service"):
+            # Locally a missing key is generated into {data_dir}/credentials.key (tenants/store.py).
+            raise ConfigError("CODE0_CREDENTIALS_STORE=db needs CODE0_CREDENTIALS_KEY outside "
+                              "CODE0_ENV=local")
         if self.session_secret is not None and len(self.session_secret.get_secret_value()) < 32:
             raise ConfigError("CODE0_SESSION_SECRET must be at least 32 characters")
         if self.session_secret is None:
@@ -206,6 +235,16 @@ class Settings(BaseSettings):
         if self.zer0_issuer:
             return self.zer0_issuer.rstrip("/") + "/api/agents/notify"
         return None
+
+    @property
+    def github_available(self) -> bool:
+        """GitHub export is set up (``CODE0_GITHUB_TOKEN`` present; never the value)."""
+        return self.github_token is not None
+
+    @property
+    def mcp_enabled(self) -> bool:
+        """The Zer0 MCP surface is mounted only with ``CODE0_MCP_TOKEN`` set."""
+        return self.mcp_token is not None
 
     @property
     def max_answer_timeout_min(self) -> float:

@@ -1,4 +1,5 @@
-"""ORM models for every table (spec/data.md; Phase 3 fields from ``0003_away_mode``) + shared enums.
+"""ORM models for every table (spec/data.md; Phase 3 fields from ``0003_away_mode``, Phase 4 fields and
+tables from ``0004_living_projects``) + shared enums.
 
 Enums are ``StrEnum``s stored as plain text columns. Time comes only from ``utcnow()``
 (monkeypatchable).
@@ -20,8 +21,10 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Text,
     UniqueConstraint,
+    event,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -140,6 +143,23 @@ class NotificationStatus(StrEnum):
     skipped = "skipped"
 
 
+class Origin(StrEnum):
+    """Phase 4: who started a build."""
+
+    web = "web"
+    mcp = "mcp"   # started by Zer0 for a Slack user (the MCP surface)
+
+
+class ExportStatus(StrEnum):
+    pending = "pending"
+    running = "running"
+    done = "done"
+    failed = "failed"
+
+
+ACTIVE_EXPORT_STATUSES = frozenset({ExportStatus.pending, ExportStatus.running})
+
+
 class FailureKind(StrEnum):
     cli_missing = "cli_missing"
     auth = "auth"
@@ -196,7 +216,12 @@ class WebSession(Base):
 
 class Build(Base):
     __tablename__ = "builds"
-    __table_args__ = (Index("ix_builds_tenant_status_queued_at", "tenant", "status", "queued_at"),)
+    __table_args__ = (
+        Index("ix_builds_tenant_status_queued_at", "tenant", "status", "queued_at"),
+        # Phase 4 (0004): one row per (lineage, revision); children of a revision
+        UniqueConstraint("root_build_id", "revision", name="uq_builds_root_build_id_revision"),
+        Index("ix_builds_parent_build_id", "parent_build_id"),
+    )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True, default=new_build_id)
     tenant: Mapped[str] = mapped_column(Text, nullable=False)
@@ -251,6 +276,31 @@ class Build(Base):
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
     attempt_started_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    # ---- Phase 4 (0004_living_projects) ----
+    # the revision this one changes (None for an original build)
+    parent_build_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("builds.id", name="fk_builds_parent_build_id_builds"), nullable=True
+    )
+    # first build of the lineage; = id for an original (set by ``_default_lineage`` on insert)
+    root_build_id: Mapped[str] = mapped_column(Text, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1,
+                                          server_default=text("1"))
+    change_request: Mapped[str | None] = mapped_column(Text, nullable=True)
+    origin: Mapped[str] = mapped_column(Text, nullable=False, default=Origin.web.value,
+                                        server_default=text("'web'"))
+    # B3: SHA-256 of the one-time worker claim code issued at dispatch; cleared when claimed
+    claim_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+
+
+@event.listens_for(Build, "before_insert")
+def _default_lineage(mapper, connection, target: Build) -> None:
+    """An original build is its own lineage root: ``root_build_id = id`` unless the caller (an
+    iterate revision) set it. The id default is applied here first so both are known."""
+    if target.id is None:
+        target.id = new_build_id()
+    if target.root_build_id is None:
+        target.root_build_id = target.id
 
 
 class QuestionCard(Base):
@@ -279,6 +329,11 @@ class QuestionCard(Base):
 
 class Event(Base):
     __tablename__ = "events"
+    __table_args__ = (
+        # (0004) a retried worker POST never appends twice
+        Index("ux_events_build_id_idem", "build_id", "idem", unique=True,
+              postgresql_where=text("idem IS NOT NULL")),
+    )
 
     build_id: Mapped[str] = mapped_column(
         Text, ForeignKey("builds.id", ondelete="CASCADE"), primary_key=True
@@ -290,6 +345,8 @@ class Event(Base):
         JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow)
+    # (0004) worker-chosen idempotency key ``<execution>:<n>``
+    idem: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class ClaudeStatus(Base):
@@ -330,5 +387,53 @@ class NotificationRow(Base):
     sent_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
 
 
+class TenantSettings(Base):
+    """Per-tenant Claude login (0004; spec/data.md → tenant_settings). Never holds a plaintext token:
+    ``claude_token_ciphertext`` is Fernet ciphertext (``db`` store) or null (``secretmanager``)."""
+
+    __tablename__ = "tenant_settings"
+
+    tenant: Mapped[str] = mapped_column(Text, primary_key=True)
+    claude_token_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    claude_token_set: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False,
+                                                   server_default=text("false"))
+    claude_token_updated_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    claude_token_updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    check_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    check_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    check_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Export(Base):
+    """A GitHub export of one revision (0004; spec/data.md → exports)."""
+
+    __tablename__ = "exports"
+    __table_args__ = (
+        Index("ix_exports_root_build_id_created_at", "root_build_id", "created_at"),
+        # at most one pending/running export per lineage
+        Index("ux_exports_root_build_id_active", "root_build_id", unique=True,
+              postgresql_where=text("status IN ('pending', 'running')")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    build_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("builds.id", ondelete="CASCADE"), nullable=False
+    )
+    root_build_id: Mapped[str] = mapped_column(Text, nullable=False)
+    repo_full_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    repo_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pushed_sha: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default=ExportStatus.pending.value,
+                                        server_default=text("'pending'"))
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+
+
 ALL_TABLES = ("users", "web_sessions", "builds", "question_cards", "events", "claude_status",
-              "notifications")
+              "notifications", "tenant_settings", "exports")

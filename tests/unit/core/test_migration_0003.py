@@ -20,9 +20,17 @@ def _columns(table: str) -> dict[str, dict]:
     return {c["name"]: c for c in inspect(get_engine()).get_columns(table)}
 
 
-def test_head_is_0003_away_mode():
+def test_0003_away_mode_is_in_the_applied_chain():
+    """Head moved on to 0004_living_projects (Phase 4, 4A); 0003 stays directly beneath it."""
+    from pathlib import Path
+
+    from alembic.script import ScriptDirectory
+
+    root = Path(__file__).resolve().parents[3] / "src" / "code0" / "db" / "migrations"
+    script = ScriptDirectory(str(root))
+    assert script.get_revision("0004_living_projects").down_revision == "0003_away_mode"
     with get_engine().connect() as conn:
-        assert MigrationContext.configure(conn).get_current_revision() == "0003_away_mode"
+        assert MigrationContext.configure(conn).get_current_revision() == script.get_current_head()
 
 
 def test_build_and_user_columns_types_and_server_defaults():

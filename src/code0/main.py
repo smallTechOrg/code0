@@ -26,8 +26,17 @@ SLICE_MODULES = (
     "code0.builds.routes",
     "code0.builds.retry",      # Phase 3 (3D): POST /api/builds/{id}/retry
     "code0.notify.routes",     # Phase 3 (3B): prefs + notify toggle; start/stop run notify.loop
+    "code0.builds.iterate",    # Phase 4 (4A stub → 4D): POST /api/builds/{id}/iterate
+    "code0.export.routes",     # Phase 4 (4A stub → 4E): GitHub export + download.zip
+    "code0.tenants.routes",    # Phase 4 (4A stub → 4C): /api/tenant/claude (admin)
     "code0.demos.routes",
     "code0.web.routes",
+)
+
+# ASGI sub-apps mounted (not routers): each module has ``mount(app)`` and optional ``start``/``stop``
+# lifespan hooks, run after the slice modules' (stopped before them).
+MOUNT_MODULES = (
+    "code0.zer0.server",       # Phase 4 (4A no-op stub → 4F): /mcp for Zer0; unset token → 404
 )
 
 # ---- request body cap ---------------------------------------------------------------------------
@@ -118,12 +127,13 @@ def create_app() -> FastAPI:
     settings = get_settings()  # raises ConfigError (refuses to start) on invalid config
     setup_logging(settings.log_level)
     modules = [importlib.import_module(name) for name in SLICE_MODULES]
+    mounts = [importlib.import_module(name) for name in MOUNT_MODULES]
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         started = []
         try:
-            for module in modules:
+            for module in (*modules, *mounts):
                 await _call_hook(getattr(module, "start", None), app)
                 started.append(module)
             log.info("startup", extra={"env": settings.env, "port": settings.port,
@@ -156,6 +166,8 @@ def create_app() -> FastAPI:
         if setup is not None:
             setup(app)
         app.include_router(module.router)
+    for module in mounts:
+        module.mount(app)
     return app
 
 

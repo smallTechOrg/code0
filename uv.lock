@@ -302,8 +302,10 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "google-cloud-run" },
+    { name = "google-cloud-secret-manager" },
     { name = "google-cloud-storage" },
     { name = "httpcore" },
     { name = "httpx" },
@@ -329,8 +331,10 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "alembic", specifier = ">=1.13" },
+    { name = "cryptography", specifier = ">=51" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "google-cloud-run", specifier = ">=0.16.3" },
+    { name = "google-cloud-secret-manager", specifier = ">=2.20" },
     { name = "google-cloud-storage", specifier = ">=3.17.3" },
     { name = "httpcore", specifier = ">=1.0.5,<2" },
     { name = "httpx", specifier = ">=0.27,<1" },
@@ -516,6 +520,23 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/9f/bb/f974a6d853b8e22a1621fad636c0e309470f4fa6c9990cde18950b0b2dad/google_cloud_run-0.16.3.tar.gz", hash = "sha256:3a87db9012059639b0c3d8f3f05d4a692c1f7b417c667ccca7b80cda47caa622", size = 553537, upload-time = "2026-11-12T14:23:22.273Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/52/51/1a2f411f0fdf106d8ccb6a9e0c83aee3171dce0c1af99c73d7ab92f6debf/google_cloud_run-0.16.3-py3-none-any.whl", hash = "sha256:e1d659cd1a58fbcfa6c0d2b7dfa2e316805657303ca219660112734127d30659", size = 500352, upload-time = "2026-11-12T14:22:35.335Z" },
+]
+
+[[package]]
+name = "google-cloud-secret-manager"
+version = "2.33.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "google-api-core", extra = ["grpc"] },
+    { name = "google-auth" },
+    { name = "grpc-google-iam-v1" },
+    { name = "grpcio" },
+    { name = "proto-plus" },
+    { name = "protobuf" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/86/3c/8c1ec941d66597c43b65502fcc9019cd79881261cfde0014f4e0c920e6c2/google_cloud_secret_manager-2.33.0.tar.gz", hash = "sha256:d94deb78a4f12b7edc4978cb5a41c9f4b66d77662cfd5897ecf57a19a0b3e8fb", size = 350369, upload-time = "2026-12-03T19:48:52.94Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/af/cbc99317372f8721024a9430ce125a4e89c0a555e2c131fff99849a2e179/google_cloud_secret_manager-2.33.0-py3-none-any.whl", hash = "sha256:70c5cd2fa17ca62521b9090237222a4c861688f30784ddb7c2ddbb8e728a3e2f", size = 284586, upload-time = "2026-12-03T19:48:22.52Z" },
 ]
 
 [[package]]
