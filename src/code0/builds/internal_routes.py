@@ -8,7 +8,8 @@ which part was wrong.
 ``POST /internal/builds/{id}/finished`` also accepts the token of a build that has just ended (its
 hash is kept as ``retired:<sha256>``, see ``queue.retire_token``) for ``FINISHED_WINDOW_S`` after
 ``finished_at``; it runs ``Dispatcher.dispatch_next()`` so the next queued build starts at once and answers
-``{"started": <count>}`` (never build ids — they may belong to other tenants).
+``{"started": <count>}`` (never build ids — they may belong to other tenants). Phase 3 (3B): it then
+runs one bounded ``notify.outbox.sweep()`` (≤ 10 s) before answering.
 """
 
 from __future__ import annotations
@@ -28,12 +29,17 @@ from code0 import questions
 from code0.db.engine import session_scope
 from code0.db.models import TERMINAL_STATUSES, Build, QuestionCard, User, utcnow
 from code0.errors import AppError
+from code0.logging import get_logger
+from code0.notify import outbox as notify_outbox
 
 from . import queue
+
+log = get_logger("code0.builds")
 
 router = APIRouter(prefix="/internal")
 
 FINISHED_WINDOW_S = 3600.0
+NOTIFY_SWEEP_BUDGET_S = 10.0
 
 
 def _supplied_hash(request: Request) -> str:
@@ -112,6 +118,16 @@ async def finished(build_id: str, request: Request):
     return await run_in_threadpool(_finished, build_id, request)
 
 
+def _notify_sweep(build_id: str) -> None:
+    """Phase 3 (3B): one bounded notification sweep before answering, so a scaled-to-zero service
+    sends the ``succeeded``/``failed`` notification while this request holds CPU. Never fails the call."""
+    try:
+        notify_outbox.sweep(budget_s=NOTIFY_SWEEP_BUDGET_S)
+    except Exception as exc:  # noqa: BLE001 — notifications never block or fail a build
+        log.warning("notify_sweep_failed", extra={"build_id": build_id,
+                                                  "error_type": type(exc).__name__})
+
+
 def _finished(build_id: str, request: Request):
     supplied = _supplied_hash(request) or "-"
     with session_scope() as s:
@@ -131,6 +147,7 @@ def _finished(build_id: str, request: Request):
 
         dispatcher = queue.Dispatcher(get_runner())
     started = dispatcher.dispatch_next()
+    _notify_sweep(build_id)
     # Only a count: the dispatcher may have started other tenants' builds, whose ids are not the
     # caller's business.
     return {"started": len(started)}

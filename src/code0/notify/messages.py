@@ -1,0 +1,93 @@
+"""Deterministic notification texts (spec/agent.md §11) — fixed templates over build facts, no LLM,
+no raw agent output beyond the card's own context/questions, no secrets. Plain text only.
+
+| kind      | title                                   | text                                                 |
+|-----------|-----------------------------------------|------------------------------------------------------|
+| needs_you | ``code0 needs you: <title or New idea>`` | context (≤ 200) + ``Questions: q1; q2 …`` (≤ 400) + fixed line |
+| succeeded | ``Ready: <title>``                       | ``Your build is done after <total>. Open the demo: <demo_url>`` |
+| failed    | ``Failed: <title>``                      | reason + partial-demo sentence (if any) + hint sentence |
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from typing import Any
+
+TITLE_MAX = 150
+TEXT_MAX = 1000
+CONTEXT_MAX = 200
+QUESTIONS_MAX = 400
+FALLBACK_TITLE = "New idea"
+ASSUME_LINE = "If nobody answers in time, code0 uses the suggested answers."
+HINT_LINE = "You can give a hint and retry on the build page."
+DEFAULT_FAILURE = "The build failed."
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def plain(text: Any) -> str:
+    """One line of plain text: control characters dropped, whitespace collapsed."""
+    return " ".join(_CONTROL.sub(" ", str(text or "")).split())
+
+
+def clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def build_title(title: str | None) -> str:
+    return plain(title) or FALLBACK_TITLE
+
+
+def duration(seconds: float) -> str:
+    """``1h 12m`` / ``14m`` / ``40s``."""
+    s = max(0, int(seconds))
+    hours, rest = divmod(s, 3600)
+    minutes = rest // 60
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m"
+    return f"{s}s"
+
+
+def _finish(title: str, parts: Sequence[str]) -> tuple[str, str]:
+    text = "\n".join(p for p in parts if p)
+    return clip(title, TITLE_MAX), clip(text, TEXT_MAX)
+
+
+def needs_you(title: str | None, context: str | None, questions: Sequence[str]) -> tuple[str, str]:
+    asked = "; ".join(q for q in (plain(q) for q in questions) if q)
+    parts = [clip(plain(context), CONTEXT_MAX),
+             clip(f"Questions: {asked}", QUESTIONS_MAX) if asked else "",
+             ASSUME_LINE]
+    return _finish(f"code0 needs you: {build_title(title)}", parts)
+
+
+def succeeded(title: str | None, total_s: float, demo_url: str) -> tuple[str, str]:
+    return _finish(f"Ready: {build_title(title)}",
+                   [f"Your build is done after {duration(total_s)}. Open the demo: {demo_url}"])
+
+
+def failed(title: str | None, failure_reason: str | None, partial_url: str | None) -> tuple[str, str]:
+    reason = clip(plain(failure_reason) or DEFAULT_FAILURE, 600)
+    partial = f"A partial demo of the last checked version is at {partial_url}." if partial_url else ""
+    return _finish(f"Failed: {build_title(title)}", [reason, partial, HINT_LINE])
+
+
+def build_url(public_url: str, build_id: str) -> str:
+    return f"{public_url.rstrip('/')}/b/{build_id}"
+
+
+def demo_url(public_url: str, build_id: str) -> str:
+    return f"{public_url.rstrip('/')}/apps/{build_id}/"
+
+
+def absolute(public_url: str, path_or_url: str) -> str:
+    if path_or_url.startswith(("http://", "https://")):
+        return path_or_url
+    return public_url.rstrip("/") + "/" + path_or_url.lstrip("/")
+
+
+__all__ = ["needs_you", "succeeded", "failed", "duration", "build_url", "demo_url", "absolute",
+           "plain", "clip"]

@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 
 from code0.auth import dev_login
@@ -26,6 +27,7 @@ from code0.auth.sessions import (
 )
 from code0.config import Settings, get_settings
 from code0.db.engine import session_scope
+from code0.db.models import User
 from code0.errors import AppError, error_page, unauthenticated
 from code0.logging import get_logger
 
@@ -162,6 +164,11 @@ async def logout(request: Request):
 
 @router.get("/api/me")
 def me(user: CurrentUser = Depends(require_viewer)):
+    # Phase 3 (3B): the person's remembered "Notify me in Slack" choice + whether notifications
+    # are configured at all (CODE0_NOTIFIER != none).
+    with session_scope() as db:
+        notify_default = db.execute(
+            select(User.notify_default).where(User.id == user.user_id)).scalar_one_or_none()
     return {
         "user": {"id": str(user.user_id), "email": user.email, "name": user.name,
                  "picture": user.picture},
@@ -169,6 +176,8 @@ def me(user: CurrentUser = Depends(require_viewer)):
         "role": user.role.value,
         "csrf_token": user.csrf_token,
         "dev": user.sub.startswith("dev:"),
+        "prefs": {"notify_default": bool(notify_default)},
+        "notify_available": get_settings().notifier != "none",
     }
 
 

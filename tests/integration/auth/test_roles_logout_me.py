@@ -76,7 +76,9 @@ async def test_me_with_expired_session_is_401(client, sign_in):
 async def test_me_shape(client, sign_in):
     e = sign_in("editor", email="ed@smalltech.in")
     body = (await client.get("/api/me", headers=e.cookie_header)).json()
-    assert set(body) == {"user", "tenant", "role", "csrf_token", "dev"}
+    assert set(body) == {"user", "tenant", "role", "csrf_token", "dev",
+                         "prefs", "notify_available"}  # Phase 3 (3B)
+    assert body["prefs"] == {"notify_default": False} and body["notify_available"] is False
     assert set(body["user"]) == {"id", "email", "name", "picture"}
     assert body["user"]["id"] == str(e.user_id) and body["csrf_token"] == e.csrf
 
