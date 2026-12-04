@@ -30,10 +30,17 @@ cp .env.example .env                         # optional; every variable has a lo
 ## Run
 
 ```sh
-uv run python -m code0
+CODE0_DEV_LOGIN=1 uv run python -m code0
 ```
 
-Open http://127.0.0.1:8001/healthz → `{"ok": true, "db": "ok", "claude_bin": true}`.
+Open http://127.0.0.1:8001/ → **Dev sign-in** (pick a role; `editor` can start builds) → type an idea →
+answer the question cards → watch the build timeline → open the demo at `/apps/<build_id>/`.
+Health check: http://127.0.0.1:8001/healthz → `{"ok": true, "db": "ok", "claude_bin": true}`.
+
+**Dev sign-in is a local-only stub** for Zer0 sign-in: it works only with `CODE0_ENV=local` (the default)
+and `CODE0_DEV_LOGIN=1`; code0 refuses to start with it in any other environment. Real Zer0 OIDC sign-in
+is enabled by setting `CODE0_ZER0_ISSUER` + `CODE0_ZER0_CLIENT_SECRET` (client id `code0`).
+Builds use the logged-in `claude` CLI (your Claude Pro login); no API key is used.
 
 ## Test
 
