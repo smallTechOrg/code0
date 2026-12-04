@@ -126,7 +126,7 @@ this — until every product decision that would force a guess in the MVP's firs
 then write the build brief.
 
 THE IDEA
-<user_text>{{idea}}</user_text>   # whitespace collapsed to single spaces; any user_text tags in it removed
+<user_text>{{idea}}</user_text>   # whitespace collapsed to single spaces; any user_text tags in it removed — `(?i)<\s*/?\s*user[\s_-]*text\b[^>]*>` (case, spacing, `-`/`_`/space, attributes)
 
 CONVERSATION SO FAR
 {{transcript}}            # "Round k — Q: <text> → A: <labels>; Other: <user_text><text></user_text> [assumed default]" lines, or "(none yet)";
@@ -252,10 +252,22 @@ RUN MANIFEST (mandatory) — commit `code0.json` at the repo root:
   No other keys in code0.json. pyproject.toml and uv.lock must be regular committed files (no symlinks).
 
 HOW TO WORK
-- Follow the zero-shot-harness build doctrine for everything else (spec → scaffold → phases → gates).
-- Git: commit locally on `main` after the scaffold and after every phase (`git commit -m "phase-N: …"`).
-  There is NO remote: skip push, branches-for-PR and `gh pr create` — they are not failures.
-  Finish with HEAD on `main` and everything committed.
+- Act as the zero-shot-harness project-builder (ROOT SESSION) and follow its build doctrine
+  (spec → scaffold → phases → gates). This is binding — the build is judged on it:
+  - Spec: delegate it to ONE `zero-shot-harness:spec-writer` sub-agent (Agent/Task tool).
+  - Code: delegate the scaffold slice and then each phase slice to its own
+    `zero-shot-harness:code-generator` sub-agent (Agent/Task tool), one slice per sub-agent.
+  - Gates: delegate the scaffold gate and every phase gate to a `zero-shot-harness:qa-auditor`
+    sub-agent (Agent/Task tool); fix what it finds through a code-generator, then re-gate.
+  - Do NOT write the spec or application code inline in this main session. The main session only
+    reads, plans, delegates, runs quick checks, and commits.
+  - Run sub-agents strictly one at a time (single Claude Pro quota): never spawn sub-agents in
+    parallel, even for independent slices. Keep sub-agent prompts tight: the slice, its files, its
+    gate command, and pointers to spec/ — not a copy of the spec.
+- Git: commit locally on `main` after the scaffold and after every phase, with a plain single-line
+  message: `git commit -m "scaffold: …"`, `git commit -m "phase-N: …"` (no heredoc, no -F, no
+  multi-line message). There is NO remote: skip push, branches-for-PR and `gh pr create` — they are
+  not failures. Finish with HEAD on `main` and everything committed.
 - Questions: the person may be away. Only when a decision truly blocks you and no safe default exists,
   call the tool mcp__code0__ask_user (1–4 multi-select questions, each with a default). It may take
   minutes to return; wait for it. It returns the answers, or the defaults when nobody answered — treat
@@ -374,6 +386,18 @@ Rules apply to every `assistant`/`user` message, **including sub-agent messages*
 `parent_tool_use_id`). `Highlight = {kind, title (≤ 120 chars), detail: dict}`. Agent-type names match
 by suffix (`zero-shot-harness:spec-writer` and `spec-writer` both match).
 
+The sub-agent rules (2–6, 13) are primary; rules 19–21 are fallbacks so the timeline still shows the
+spec/skeleton/phase stages when the session builds inline (no sub-agents) — regression fixture
+`tests/fixtures/streams/real_inline_build.jsonl` (a real, redacted stream of such a build).
+
+**Shell scanning** (`worker/shellscan.py`, pure): heredoc bodies are removed from a Bash command (and
+kept aside for `git commit -F -` / `$(cat <<EOF)`), backslash-newline continuations are joined, and
+the rest is split quote-aware into simple commands at `; & | ( ) newline`. Each simple command is
+normalised by dropping shell keywords (`do`, `then`, …), `VAR=value` assignments, `timeout N`, and
+runner prefixes (`uv run [opts]`, `poetry run`, `npx`/`uvx`, `python -m`, a `.venv/bin/` path); the
+first remaining word decides gate (rule 8) and commit (rule 10). `cd …` segments only move the
+directory used to resolve redirect targets (rule 19).
+
 | # | Stream shape | Highlight |
 |---|---|---|
 | 1 | `type=system, subtype=init` (first in build) | `stage` `build_started` "Build started" (detail: model); stores `session_id` |
@@ -384,13 +408,16 @@ by suffix (`zero-shot-harness:spec-writer` and `spec-writer` both match).
 | 5 | … ~ `code-generator` otherwise | `subagent` "Slice k: <description>" (k = count so far) |
 | 6 | … ~ `qa-auditor` | `stage` `gate` "Checking quality" (once per phase) + `subagent` "Review: <description>" |
 | 7 | any other Task/Agent | `subagent` "<subagent_type>: <description>" |
-| 8 | `tool_use` `Bash` whose `command` matches `(?i)\b(pytest|alembic (upgrade|current)|playwright|ruff check|mypy)\b` and not rule 10's `\bgit commit\b` (a commit message may name a tool) | none; remember `id` as pending gate |
-| 9 | `user` `tool_result` for a pending gate id | `gate_pass` if `is_error` is false and the text has no `\b\d+ (failed|errors?)\b`; else `gate_fail`. Title from the summary line: `Tests: 23 passed`, `Tests failed: 2 failed, 21 passed`, `Migrations applied`, else `Check passed/failed: <cmd ≤ 60>` |
-| 10 | `tool_use` `Bash` matching `\bgit commit\b` | pending commit |
-| 11 | `tool_result` for a pending commit, not error | `commit` "Committed: <message ≤ 100>" (message from `-m "…"` or the `[main abc1234] msg` output line) → triggers checkpoint |
+| 8 | `tool_use` `Bash` in which some simple command actually **runs a check runner** (see "Shell scanning" below): `pytest`/`py.test`, `alembic upgrade|check|current`, `ruff`, `mypy`, `pyright`, `tox`/`nox`, `playwright test`, `npm|pnpm|yarn|bun test` / `run test[:*]`, `make|just test|check|gate|lint|e2e|verify` — and the command is not a commit (rule 10; a commit message may name a tool). `ls`, `mkdir`, `cat >`, `which`, `grep`, `uv add`, curl wait loops etc. are never gates | none; remember `id` + the check's simple command as pending gate |
+| 9 | `user` `tool_result` for a pending gate id | `gate_pass` if `is_error` is false and the text has no `\b\d+ (failed|errors?)\b`; else `gate_fail`. Title from the summary line: `Tests: 23 passed`, `Tests failed: 2 failed, 21 passed`, `Migrations applied`, else `Check passed/failed: <check command ≤ 60>` |
+| 10 | `tool_use` `Bash` in which some simple command is `git [-C dir] commit` (heredoc bodies and quoted text don't count) | pending commit |
+| 11 | `tool_result` for a pending commit, not error, not "nothing to commit" | `commit` "Committed: <subject ≤ 100>" → triggers checkpoint. Subject, first that succeeds: the `[main abc1234] msg` output line; the command's `-m`/`-qm`/`-am`/`--message[=]` (any quoting, backslash-newline continuations, `"$(cat <<'EOF' … EOF)"`) or `-F -`/`--file=-` fed by a heredoc; `git -C <workspace> log -1 --format=%h%x00%s` run by the worker (deterministic, no LLM); only then "changes saved" |
 | 12 | `tool_use` `TodoWrite` | `progress` "k of n steps done" — only when k changes; detail: the `in_progress` item text (≤ 80) |
 | 13 | `tool_use` `Write`/`Edit` with `file_path` ending `spec/roadmap.md` (first time) | `stage` `spec` milestone "Spec written" |
 | 14 | `tool_use` `Write` with `file_path` ending `code0.json` (first time) | `note` "Run manifest written" |
+| 19 | `tool_use` `Write`/`Edit`/`MultiEdit` under `spec/`, or a `Bash` redirect/`tee` creating a file under `spec/` (resolved against in-command `cd`) — only while nothing spec-related was emitted, no commit happened yet and the stage is still `build_started` | `stage` `spec` "Writing the spec" (fallback, once) |
+| 20 | commit (rule 11) whose subject starts `scaffold` — first time | `stage` `spec` "Spec written" (only if not emitted yet) + `stage` `scaffold` "Skeleton built"; current phase becomes ≥ 1 and the gate stage (rule 6) re-arms |
+| 21 | commit whose subject starts `phase-N`/`phase N` — first time per N | `stage` `phase` "Phase N committed" (detail phase N); current phase becomes ≥ N+1 and rule 6 re-arms. A subject starting `spec` (or a first commit touching only `spec/`, via `git show --name-only HEAD`) → "Spec written" if not emitted yet |
 | 15 | `tool_use` `mcp__code0__ask_user` | none (server writes `needs_you` when the bridge posts) |
 | 16 | rate-limit shapes (§7) | `paused` "Paused: Claude usage limit, resumes ~HH:MM" |
 | 17 | `type=result`, `subtype=success`, not `is_error` | `stage` `verify` "Agent finished (N turns, 1h 12m) — checking the demo" |

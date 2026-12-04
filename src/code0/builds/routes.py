@@ -89,7 +89,9 @@ def _excerpt(text: str) -> str:
 def card_dict(card: QuestionCard, names: dict[Any, str]) -> dict[str, Any]:
     return {
         "id": str(card.id), "source": card.source, "round": card.round, "ack": card.ack,
-        "context": card.context, "questions": card.questions, "status": card.status,
+        # intake cards' context holds only the internal ``usage_limit:<n>`` retry marker — never sent
+        "context": card.context if card.source == "build" else None,
+        "questions": card.questions, "status": card.status,
         "answers": card.answers,
         "answered_by": {"name": names.get(card.answered_by, "")} if card.answered_by else None,
         "deadline_at": _iso(card.deadline_at), "created_at": _iso(card.created_at),

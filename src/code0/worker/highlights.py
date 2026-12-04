@@ -15,10 +15,13 @@ Rule → highlight (titles are plain language, ≤ 120 chars):
 5  … ~code-generator             subagent "Slice k: <description>"
 6  … ~qa-auditor                 stage gate "Checking quality" (once per phase) + subagent "Review: …"
 7  any other Task/Agent          subagent "<type>: <description>"
-8/9 gate Bash → tool_result      gate_pass / gate_fail ("Tests: 23 passed", "Migrations applied", …)
+8/9 check-runner Bash → result  gate_pass / gate_fail ("Tests: 23 passed", "Migrations applied", …)
 10/11 git commit → tool_result   commit "Committed: <message>"
 12 TodoWrite                     progress "k of n steps done" (only when k changes)
 13 Write/Edit spec/roadmap.md    stage spec "Spec written" (first time)
+19 Write/Edit/Bash redirect → spec/…  stage spec "Writing the spec" (fallback; once, before any commit)
+20 commit "scaffold: …" (first)  stage spec "Spec written" (if not yet) + stage scaffold "Skeleton built"
+21 commit "phase-N: …"           stage phase "Phase N committed" (once per N); "spec…" → "Spec written"
 14 Write code0.json              note "Run manifest written" (first time)
 15 mcp__code0__ask_user          nothing (the server writes ``needs_you``)
 17 result success                stage verify "Agent finished (N turns, 1h 12m) — checking the demo"
@@ -32,18 +35,21 @@ Everything else (text, thinking, Read/Glob/Grep, other Bash) produces nothing �
 from __future__ import annotations
 
 import re
+import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from code0.claude import limits
+from code0.worker import shellscan
 from code0.events import clip_title
 
-GATE_RE = re.compile(r"(?i)\b(pytest|alembic (upgrade|current)|playwright|ruff check|mypy)\b")
 FAIL_COUNT_RE = re.compile(r"\b\d+ (failed|errors?)\b")
-COMMIT_RE = re.compile(r"\bgit commit\b")
 COMMIT_OUT_RE = re.compile(r"^\[[^\]\s]+(?: \([^)]*\))? [0-9a-f]{5,40}\] (.+)$", re.M)
 COMMIT_SHA_RE = re.compile(r"^\[[^\]\s]+(?: \([^)]*\))? ([0-9a-f]{5,40})\] ", re.M)
-COMMIT_MSG_RE = re.compile(r"""-m\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)')""", re.S)
+PHASE_COMMIT_RE = re.compile(r"(?i)^phase[-\s_]*(\d+)\b")
+SPEC_COMMIT_RE = re.compile(r"(?i)^spec\b")
+SCAFFOLD_COMMIT_RE = re.compile(r"(?i)^scaffold\b")
 PHASE_RE = re.compile(r"[Pp]hase\s*(\d+)")
 SCAFFOLD_RE = re.compile(r"(?i)scaffold")
 COUNT_RE = re.compile(r"\b(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)\b")
@@ -99,6 +105,15 @@ def tool_result_text(block: dict[str, Any]) -> str:
     return ""
 
 
+def _is_spec_path(path: str) -> bool:
+    norm = (path or "").replace("\\", "/")
+    return norm.startswith("spec/") or "/spec/" in norm
+
+
+def _spec_only(files: list[str] | None) -> bool:
+    return bool(files) and all(f.startswith("spec/") for f in files or [])
+
+
 def _short(text: str, limit: int) -> str:
     text = " ".join(str(text or "").split())
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
@@ -124,27 +139,62 @@ def gate_title(command: str, text: str, passed: bool) -> tuple[str, dict[str, An
     return f"Check {word}: {_short(command, 60)}", detail
 
 
-def commit_message(command: str, output: str) -> tuple[str, str | None]:
-    """(message ≤ 100, short sha) from the ``[main abc1234] msg`` output line or ``-m "…"``."""
+def head_commit(workspace: str | Path | None) -> tuple[str | None, str | None]:
+    """(short sha, subject) of HEAD via ``git -C <workspace> log -1`` — the last-resort fallback."""
+    if not workspace:
+        return None, None
+    try:
+        res = subprocess.run(["git", "-C", str(workspace), "log", "-1", "--format=%h%x00%s"],
+                             capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if res.returncode != 0 or "\0" not in res.stdout:
+        return None, None
+    sha, subject = res.stdout.strip("\n").split("\0", 1)
+    return (sha or None), (subject.strip() or None)
+
+
+def commit_files(workspace: str | Path | None) -> list[str] | None:
+    """Paths changed by HEAD (for the spec-only commit fallback); None when unknown."""
+    if not workspace:
+        return None
+    try:
+        res = subprocess.run(["git", "-C", str(workspace), "show", "--name-only", "--format=", "HEAD"],
+                             capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+
+
+def commit_message(command: str, output: str,
+                   workspace: str | Path | None = None) -> tuple[str, str | None]:
+    """(message ≤ 100, short sha). Order: the ``[main abc1234] msg`` output line; the command's
+    ``-m``/``-qm``/``--message`` (any quoting, continuations, ``$(cat <<EOF)``) or ``-F -`` heredoc;
+    ``git log -1`` in the workspace; "changes saved" only when all of those fail."""
     m = COMMIT_OUT_RE.search(output or "")
     sha_m = COMMIT_SHA_RE.search(output or "")
     sha = sha_m.group(1)[:7] if sha_m else None
     if m:
         return _short(m.group(1), 100), sha
-    m = COMMIT_MSG_RE.search(command or "")
-    if m:
-        msg = m.group(1) if m.group(1) is not None else m.group(2)
-        msg = (msg or "").strip()
-        if msg and not msg.startswith("$("):
-            return _short(msg.splitlines()[0], 100), sha
+    subject = shellscan.commit_subject(command or "")
+    if subject:
+        if sha is None and workspace:
+            sha = head_commit(workspace)[0]
+        return _short(subject, 100), sha
+    head_sha, head_subject = head_commit(workspace)
+    if head_subject:
+        return _short(head_subject, 100), sha or head_sha
     return "changes saved", sha
 
 
 class Extractor:
     """Feeds parsed stream events through the rule table. One instance per build run."""
 
-    def __init__(self, *, resuming: bool = False):
+    def __init__(self, *, resuming: bool = False, workspace: str | Path | None = None):
         self.state = ExtractorState(started=resuming)
+        self.workspace = workspace  # only for the git-log commit-subject fallback (rule 11)
         self.resume_reason = "Resumed"
 
     # ---- entry point ----------------------------------------------------------------------------
@@ -190,10 +240,13 @@ class Extractor:
             return self._task(inp)
         if name == "Bash":
             command = str(inp.get("command") or "")
-            if COMMIT_RE.search(command):  # a commit message may name a gate tool ("add pytest")
+            info = shellscan.analyze(command)
+            if info.is_commit:  # a commit message may name a gate tool ("add pytest")
                 self.state.pending_commits[tid] = command
-            elif GATE_RE.search(command):
-                self.state.pending_gates[tid] = command
+            elif info.is_gate:
+                self.state.pending_gates[tid] = info.gate_command or command
+            if any(_is_spec_path(p) for p in info.written):
+                return self._spec_activity()
             return []
         if name == "TodoWrite":
             return self._todos(inp)
@@ -207,6 +260,7 @@ class Extractor:
         text = f"{desc}\n{inp.get('prompt') or ''}"
         label = _short(desc, 80) or "working"
         if agent_matches(stype, "spec-writer"):
+            self.state.milestones.add("spec_started")
             return [self._stage("spec", "Writing the spec")]
         if agent_matches(stype, "project-builder"):
             m = PHASE_RE.search(text)
@@ -255,7 +309,53 @@ class Extractor:
                 and "manifest" not in self.state.milestones:
             self.state.milestones.add("manifest")
             return [Highlight("note", "Run manifest written", {"milestone": "manifest"})]
+        if _is_spec_path(norm):
+            return self._spec_activity()
         return []
+
+    # ---- orchestration-shape fallbacks (inline builds, no sub-agents) ---------------------------
+    def _spec_activity(self) -> list[Highlight]:
+        """19: a file written under spec/ before anything else happened → "Writing the spec" (once)."""
+        ms = self.state.milestones
+        if ms & {"spec_started", "spec_written", "committed"}:
+            return []
+        if self.state.stage not in (None, "build_started"):
+            return []
+        ms.add("spec_started")
+        return [self._stage("spec", "Writing the spec", fallback=True)]
+
+    def _commit_stages(self, subject: str) -> list[Highlight]:
+        """20/21: milestone stages from the commit subject (``scaffold: …``, ``phase-N: …``, ``spec…``)."""
+        ms = self.state.milestones
+        out: list[Highlight] = []
+        first_commit = "committed" not in ms
+        ms.add("committed")
+        if SCAFFOLD_COMMIT_RE.match(subject):
+            if "skeleton_built" in ms:
+                return out
+            if "spec_written" not in ms:
+                ms.add("spec_written")
+                out.append(self._stage("spec", "Spec written", milestone="spec_written", fallback=True))
+            ms.add("skeleton_built")
+            out.append(self._stage("scaffold", "Skeleton built", milestone="skeleton_built"))
+            self.state.phase = max(self.state.phase, 1)
+            self.state.gate_phase = None
+            return out
+        m = PHASE_COMMIT_RE.match(subject)
+        if m:
+            n = int(m.group(1))
+            key = f"phase_{n}_committed"
+            if key not in ms:
+                ms.add(key)
+                out.append(self._stage("phase", f"Phase {n} committed", phase=n, milestone=key))
+                self.state.phase = max(self.state.phase, n + 1)
+                self.state.gate_phase = None
+            return out
+        if "spec_written" not in ms and (SPEC_COMMIT_RE.match(subject) or (
+                first_commit and _spec_only(commit_files(self.workspace)))):
+            ms.add("spec_written")
+            out.append(self._stage("spec", "Spec written", milestone="spec_written", fallback=True))
+        return out
 
     def _user(self, event: dict[str, Any]) -> list[Highlight]:
         out: list[Highlight] = []
@@ -276,9 +376,10 @@ class Extractor:
             if tid in self.state.pending_commits:
                 command = self.state.pending_commits.pop(tid)
                 if not is_error and "nothing to commit" not in text:
-                    msg, sha = commit_message(command, text)
+                    msg, sha = commit_message(command, text, self.workspace)
                     detail = {"sha": sha} if sha else {}
                     out.append(Highlight("commit", clip_title(f"Committed: {msg}"), detail))
+                    out.extend(self._commit_stages(msg))
         return out
 
     def _result(self, event: dict[str, Any]) -> list[Highlight]:

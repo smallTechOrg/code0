@@ -160,6 +160,7 @@ class BuildWorker:
                 log.error("worker_no_token", extra={"build_id": self.build_id})
                 return self._fail(FailureKind.internal)
             self.ws = workspace.prepare(b, self.token, self.settings)
+            self.extractor.workspace = self.ws
             self.checkpointer = Checkpointer(self.ws, self.build_id, self.storage, self._state)
             return self._loop(b)
         except _Stop:
@@ -186,7 +187,7 @@ class BuildWorker:
         initial = render_build_prompt(b, self.settings)
         resume_id = self.session_id
         if resume_id:
-            self.extractor = Extractor(resuming=True)
+            self.extractor = Extractor(resuming=True, workspace=self.ws)
             prompt, kind = prompts.render("resume_after_limit"), "resume"
         else:
             prompt, kind = initial, "build"

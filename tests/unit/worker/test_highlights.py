@@ -121,7 +121,7 @@ def test_non_gate_bash_and_unknown_results_produce_nothing():
 def test_commit_rules(command, output, title):
     ex = Extractor()
     ex.feed(tool_use("Bash", {"command": command}, "c"))
-    (h,) = ex.feed(tool_result("c", output))
+    h = ex.feed(tool_result("c", output))[0]  # may be followed by milestone stages (rules 20/21)
     assert (h.kind, h.title) == ("commit", title)
 
 

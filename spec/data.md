@@ -71,7 +71,7 @@ Index (`tenant`, `status`, `queued_at`).
 | source | text | `intake` \| `build` |
 | round | int, nullable | intake round number |
 | ack | text, nullable | intake round's acknowledgement sentence |
-| context | text, nullable | in-build: why the agent is asking |
+| context | text, nullable | build cards: why the agent is asking (shown in the UI). Intake cards: internal only — the error card's usage-limit retry marker `usage_limit:<n>` (spec/agent.md §8); never sent to clients (API returns `context: null` for intake cards) |
 | questions | jsonb | list of `{id, text, multi, options:[{label, description, default}]}` |
 | status | text | `pending` \| `answered` \| `assumed` \| `error` \| `cancelled` |
 | answers | jsonb, nullable | list of `{question_id, selected:[label], other: str\|null, assumed: bool}` |

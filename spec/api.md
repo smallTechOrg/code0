@@ -35,7 +35,8 @@ Build summary object (`BuildSummary`):
 Build detail (`BuildDetail`) = summary + `{idea, brief, phase1_path, assumptions, failure_kind,
 failure_reason, output_tail (failed only), result_summary, last_seq, cards: [Card], timers: Timers}`.
 `Card = {id, source, round, ack, context, questions, status, answers, answered_by:{name}|null,
-deadline_at, created_at, answered_at, error}`. `Timers = {total_s, active_s, paused_s, stages:
+deadline_at, created_at, answered_at, error}` — `context` is the agent's reason on build cards and
+always `null` on intake cards (their stored context is the internal `usage_limit:<n>` retry marker). `Timers = {total_s, active_s, paused_s, stages:
 [{stage, started_at, ended_at|null, seconds}]}` computed by `builds/timers.py` from stage/paused events.
 
 | Method | Path | Auth | Slice | Behaviour |

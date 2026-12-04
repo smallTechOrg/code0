@@ -93,7 +93,7 @@ _AUTH_RE = re.compile(r"(?i)(invalid api key|please run /login|not logged in|"
 # ---- pure helpers --------------------------------------------------------------------------------
 
 
-_USER_TAG_RE = re.compile(r"(?i)<\s*/?\s*user_text\s*>")
+_USER_TAG_RE = re.compile(r"(?i)<\s*/?\s*user[\s_-]*text\b[^>]*>")
 
 
 def user_text(text: str) -> str:
