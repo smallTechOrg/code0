@@ -147,21 +147,31 @@ def test_describe_runs_at_most_one_query(make_build, status, demo_status, retry_
 
 
 @pytest.fixture
-def partial_failed_build(fake_claude, make_build):
-    """Run the real worker (in process) on ``build_partial_fail.jsonl`` → (build, sha A, sha B)."""
-    from code0.worker.session import BuildWorker
+def partial_failed_build(fake_claude, make_build, monkeypatch, tmp_path):
+    """Run the real worker (a DB-less subprocess over the internal API of a live service, slice 4B) on
+    ``build_partial_fail.jsonl`` → (build, sha A, sha B)."""
+    import importlib.util
+    import sys
+
+    name = "code0_tests_worker_harness"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, FIXTURES / "worker_harness.py")
+        sys.modules[name] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sys.modules[name])
+    harness = sys.modules[name]
 
     fake_claude.use(STREAMS / "build_partial_fail.jsonl")
-    token = queue.new_bridge_token()
     now = utcnow()
     b = make_build(idea="a shared grocery list: an API and one page", status="running",
                    title="Grocery list", brief="A grocery list: add, list, tick off.",
                    phase1_path="add an item and see it listed", assumptions=["single list"],
-                   bridge_token_hash=queue.hash_token(token), started_at=now, queued_at=now,
-                   heartbeat_at=now, stage="queued", notify=True)
+                   started_at=now, queued_at=now, heartbeat_at=now, stage="queued", notify=True)
+    service = harness.start_live_service(monkeypatch)
     try:
-        assert BuildWorker(b.id, token).run() == "failed"
+        status = harness.WorkerHarness(service.url, tmp_path / "worker").run(b.id)
+        assert status == "failed", harness and status
     finally:
+        service.stop()
         kill_cli_groups(b.id)
     with session_scope() as s:
         evs = [events.to_dict(e) for e in events.since(s, b.id, 0)]

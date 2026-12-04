@@ -5,6 +5,16 @@ url}`` + ``AnonymousCredentials``, so the code under test runs the genuine clien
 and resumable uploads, media downloads, ``exists``, ``list_blobs`` with paging, ``delete``, generation
 preconditions → 412, 404s).
 
+Phase 4 (slice 4B) adds the **XML API with V4 signed URLs** — what the build worker's ``ServiceBucket``
+uses with the grants the service's ``GcsBucket.grant`` issues: ``GET``/``PUT /<bucket>/<object>`` with
+``X-Goog-Algorithm=GOOG4-RSA-SHA256`` … ``X-Goog-Signature``. The fake verifies like GCS: the canonical
+request is rebuilt from the request actually received (method, path, query minus the signature, the
+*signed* headers' actual values, ``UNSIGNED-PAYLOAD``), the signature is checked with the public key of
+``signing_credentials()`` (RSA-SHA256), ``X-Goog-Date + X-Goog-Expires`` must not have passed (else 400
+``ExpiredToken``), a signed ``x-goog-if-generation-match: 0`` makes a PUT create-only (412) and a
+signed ``x-goog-content-length-range: lo,hi`` refuses a body outside it (400 ``EntityTooLarge``). Any
+unsigned or wrongly signed XML request → 403. ``xml_requests`` records ``(method, object, status)``.
+
 Knobs:
 - ``fail_next(n, status=503, methods=None)`` — the next ``n`` matching requests answer ``status``;
 - ``page_size`` — max items per list page (exercises ``nextPageToken``);
@@ -38,6 +48,8 @@ class FakeGcs:
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._public_keys: dict[str, object] = {}       # signer e-mail → RSA public key
+        self.xml_requests: list[tuple[str, str, int]] = []
 
     # ---- lifecycle ------------------------------------------------------------------------------------
     def start(self) -> "FakeGcs":
@@ -78,6 +90,104 @@ class FakeGcs:
         with self._lock:
             self._fail.extend([(status, methods)] * n)
 
+    # ---- V4 signing (XML API) -------------------------------------------------------------------------
+    def signing_credentials(self, email: str = "code0-run@test-project.iam.gserviceaccount.com"):
+        """Service-account credentials with a fresh RSA key; the fake trusts its public key."""
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from google.oauth2 import service_account
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()).decode()
+        self._public_keys[email] = key.public_key()
+        return service_account.Credentials.from_service_account_info({
+            "type": "service_account", "project_id": "test-project", "private_key_id": "k1",
+            "private_key": pem, "client_email": email, "client_id": "1",
+            "token_uri": "https://oauth2.googleapis.com/token"})
+
+    def _verify_v4(self, h: BaseHTTPRequestHandler, raw_path: str, q: dict) -> tuple[int, str]:
+        """(0, "") if the signed request is valid, else (status, reason)."""
+        import binascii
+        from datetime import UTC, datetime, timedelta
+
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from urllib.parse import quote as _q
+
+        if q.get("X-Goog-Algorithm") != "GOOG4-RSA-SHA256" or "X-Goog-Signature" not in q:
+            return 403, "AccessDenied"
+        try:
+            email = q["X-Goog-Credential"].split("/", 1)[0]
+            date = datetime.strptime(q["X-Goog-Date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+            expires = int(q["X-Goog-Expires"])
+            signed = q["X-Goog-SignedHeaders"].split(";")
+            signature = binascii.unhexlify(q["X-Goog-Signature"])
+        except (KeyError, ValueError, binascii.Error):
+            return 400, "InvalidArgument"
+        if datetime.now(UTC) > date + timedelta(seconds=expires):
+            return 400, "ExpiredToken"
+        public = self._public_keys.get(email)
+        if public is None:
+            return 403, "SignatureDoesNotMatch"
+        params = {k: v for k, v in q.items() if k != "X-Goog-Signature"}
+        cqs = "&".join(sorted(f"{_q(k, safe='~')}={_q(str(v), safe='~')}" for k, v in params.items()))
+        lines = []
+        for name in signed:
+            value = h.headers.get(name)
+            if value is None:
+                return 403, "SignatureDoesNotMatch"
+            lines.append(f"{name.lower()}:{' '.join(value.split())}")
+        canonical = "\n".join([h.command, raw_path, cqs, "\n".join(lines) + "\n",
+                               ";".join(signed), "UNSIGNED-PAYLOAD"])
+        scope = q["X-Goog-Credential"].split("/", 1)[1]
+        to_sign = "\n".join(["GOOG4-RSA-SHA256", q["X-Goog-Date"], scope,
+                             hashlib.sha256(canonical.encode()).hexdigest()])
+        try:
+            public.verify(signature, to_sign.encode(), padding.PKCS1v15(), hashes.SHA256())
+        except InvalidSignature:
+            return 403, "SignatureDoesNotMatch"
+        return 0, ""
+
+    def _xml(self, h: BaseHTTPRequestHandler, raw_path: str, q: dict, body: bytes):
+        m = re.fullmatch(r"/([^/]+)/(.+)", raw_path)
+        if not m or h.command not in ("GET", "PUT"):
+            return 404, _xml_err("NoSuchKey"), {"Content-Type": "application/xml"}
+        bucket, name = m.group(1), unquote(m.group(2))
+        status, reason = self._verify_v4(h, raw_path, q)
+        if status:
+            self.xml_requests.append((h.command, name, status))
+            return status, _xml_err(reason), {"Content-Type": "application/xml"}
+        if h.command == "GET":
+            with self._lock:
+                obj = self.objects.get((bucket, name))
+            if obj is None:
+                self.xml_requests.append(("GET", name, 404))
+                return 404, _xml_err("NoSuchKey"), {"Content-Type": "application/xml"}
+            self.xml_requests.append(("GET", name, 200))
+            return 200, obj[0], {"Content-Type": "application/octet-stream",
+                                 "x-goog-generation": str(obj[1])}
+        rng = h.headers.get("x-goog-content-length-range")
+        if rng is not None:                       # (signed: _verify_v4 already checked its value)
+            try:
+                lo, hi = (int(x) for x in rng.split(","))
+            except ValueError:
+                return 400, _xml_err("InvalidArgument"), {"Content-Type": "application/xml"}
+            if not lo <= len(body) <= hi:
+                self.xml_requests.append(("PUT", name, 400))
+                return 400, _xml_err("EntityTooLarge"), {"Content-Type": "application/xml"}
+        igm = h.headers.get("x-goog-if-generation-match")
+        with self._lock:
+            cur = self.objects.get((bucket, name))
+            if igm is not None and int(igm) != (cur[1] if cur else 0):
+                self.xml_requests.append(("PUT", name, 412))
+                return 412, _xml_err("PreconditionFailed"), {"Content-Type": "application/xml"}
+            self._gen += 1
+            self.objects[(bucket, name)] = (body, self._gen)
+        self.xml_requests.append(("PUT", name, 200))
+        return 200, b"", {"x-goog-generation": str(self._gen)}
+
     # ---- helpers --------------------------------------------------------------------------------------
     def _resource(self, bucket: str, name: str) -> dict:
         data, gen = self.objects[(bucket, name)]
@@ -116,7 +226,11 @@ class FakeGcs:
         if fail is not None:
             return _send(h, fail, _err(fail, "backendError"))
         try:
-            status, payload, headers = self._route(h, u.path, q, body)
+            if "X-Goog-Algorithm" in q or "X-Goog-Signature" in q or not (
+                    u.path.startswith(("/storage/", "/upload/", "/download/"))):
+                status, payload, headers = self._xml(h, u.path, q, body)
+            else:
+                status, payload, headers = self._route(h, u.path, q, body)
         except KeyError:
             status, payload, headers = 404, _err(404, "notFound"), {}
         _send(h, status, payload, headers)
@@ -178,6 +292,10 @@ class FakeGcs:
             return 200, {"kind": "storage#bucket", "name": m.group(1), "id": m.group(1),
                          "projectNumber": "0", "location": "US-CENTRAL1"}, {}
         return 404, _err(404, f"no route {h.command} {path}"), {}
+
+
+def _xml_err(code: str) -> bytes:
+    return f"<?xml version='1.0' encoding='UTF-8'?><Error><Code>{code}</Code></Error>".encode()
 
 
 def _crc(data: bytes) -> str:

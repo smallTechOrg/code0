@@ -1,5 +1,7 @@
 """``<user_text>`` delimiter stripping, shared by intake (``intake/service.py``) and hint & retry
-(``builds/queue.py``, ``worker/session.py``).
+(``builds/queue.py``, ``worker/session.py``), plus the retry hint's cleaning rule (``clean_hint``,
+``HINT_MIN`` / ``HINT_MAX``) — kept here, DB-free, so the build worker never imports
+``code0.builds.queue`` (which imports the database engine; slice 4B, spec/agent.md §4.9).
 
 Person-typed text goes into prompts wrapped in ``<user_text>…</user_text>`` (spec/agent.md §3, §4.7);
 it must never be able to open or close that wrapper itself, so every tag-like opener is removed.
@@ -38,4 +40,16 @@ def strip_user_tags(text: str, repl: str = "") -> str:
     return text.replace("<", repl)
 
 
-__all__ = ["USER_TAG_RE", "MAX_PASSES", "strip_user_tags"]
+# Hint & retry (spec/api.md → POST /api/builds/{id}/retry; spec/agent.md §4.7).
+HINT_MIN, HINT_MAX = 3, 2000
+
+
+def clean_hint(text: str | None) -> str:
+    """A person's retry hint as stored and prompted: ``<user_text>`` tags removed (so it can't close
+    its own wrapper in ``retry_with_hint.md``), NULs dropped, line endings normalised, outer whitespace
+    trimmed. Newlines inside are kept (spec/agent.md §4.7)."""
+    text = str(text or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    return strip_user_tags(text).strip()
+
+
+__all__ = ["USER_TAG_RE", "MAX_PASSES", "strip_user_tags", "HINT_MIN", "HINT_MAX", "clean_hint"]

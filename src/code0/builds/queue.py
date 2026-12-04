@@ -25,9 +25,11 @@ to the caller's ``session_scope()``):
   ``interrupted``, active-time cap → ``timeout``), then dispatch one ``queued`` build per tenant whose
   slot (``running``/``waiting``/``paused``) is free and whose Claude status is not ``limited``.
 
-The worker (slice 1B) gets the raw per-build bridge token in env ``CODE0_BUILD_TOKEN`` (LocalRunner) or
-mints its own (CloudRunJobRunner, ``code0.worker.token``); only its SHA-256 is stored
-(``builds.bridge_token_hash``), prefixed ``retired:`` once the build is terminal (``retire_token``).
+Phase 4 (slice 4B, B3): dispatch issues a **one-time claim code** (``worker_ops.issue_claim``: only its
+SHA-256 + a 15-min expiry are stored) and starts the runner with ``CODE0_BUILD_CLAIM``,
+``CODE0_STORAGE=service`` and ``CODE0_INTERNAL_URL`` — nothing secret. The worker redeems the code at
+``POST /internal/builds/<id>/claim`` for its bridge token (minted by the service, only its SHA-256 stored
+in ``builds.bridge_token_hash``, prefixed ``retired:`` once the build is terminal — ``retire_token``).
 
 **Resume after an interruption (Phase 2, spec/agent.md §4.6):** when the watchdog (or ``recover()``)
 finds a build whose worker is gone (dead execution / stale heartbeat) and storage holds its checkpoint
@@ -83,7 +85,7 @@ from code0.db.models import (
 )
 from code0.errors import AppError
 from code0.logging import get_logger
-from code0.usertext import USER_TAG_RE, strip_user_tags
+from code0.usertext import HINT_MAX, HINT_MIN, USER_TAG_RE, clean_hint, strip_user_tags
 
 from . import timers
 from .runner import BuildRunner, RunnerError
@@ -98,7 +100,7 @@ CANCEL_GRACE_S = 15.0       # worker's own cancel path (agent.md §4: ≤2 s pol
                             # must finish first; module-level so tests monkeypatch it down
 
 IDEA_MIN, IDEA_MAX = 10, 4000
-HINT_MIN, HINT_MAX = 3, 2000            # hint & retry (spec/api.md → POST /api/builds/{id}/retry)
+# HINT_MIN, HINT_MAX, clean_hint: code0.usertext (shared with the DB-free worker; re-exported here)
 HINT_EXCERPT_MAX = 80
 RETRY_TITLE = "Retrying with your hint"
 RETRY_DISPATCH_TITLE = "Retrying the build"
@@ -245,6 +247,8 @@ def finish(session: Session, build: Build, status: BuildStatus | str, *,
     stage = build.stage
     build.finished_at = now
     retire_token(build)
+    build.claim_hash = None          # an unredeemed claim dies with the build (Phase 4, 4B)
+    build.claim_expires_at = None
     if failure_kind is not None:
         build.failure_kind = FailureKind(failure_kind).value
         build.failure_reason = reason
@@ -284,14 +288,6 @@ def _cancel_requested_by(session: Session, build_id: str) -> str | None:
 
 
 # ---- hint & retry (Phase 3, slice 3D; spec/data.md → Build lifecycle) -------------------------------
-
-
-def clean_hint(text: str | None) -> str:
-    """A person's retry hint as stored and prompted: ``<user_text>`` tags removed (so it can't close
-    its own wrapper in ``retry_with_hint.md``), line endings normalised, outer whitespace trimmed.
-    Newlines inside are kept (spec/agent.md §4.7)."""
-    text = str(text or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
-    return strip_user_tags(text).strip()
 
 
 def hint_excerpt(hint: str, limit: int = HINT_EXCERPT_MAX) -> str:
@@ -575,6 +571,10 @@ class Dispatcher:
             build.resume_attempts = (build.resume_attempts or 0) + 1
             build.queued_at = build.queued_at or now
             build.heartbeat_at = None
+            build.claim_hash = None          # the next dispatch issues a fresh claim (4B)
+            build.claim_expires_at = None
+            # …and the lingering execution's bridge token dies with it (a zombie can't write).
+            build.bridge_token_hash = None
             questions.cancel_pending(s, build.id)
             set_status(s, build, BuildStatus.queued, RESUME_TITLE, reason="interrupted",
                        resume_attempt=build.resume_attempts)
@@ -610,7 +610,8 @@ class Dispatcher:
         return started
 
     def dispatch_tenant(self, tenant: str) -> str | None:
-        token = new_bridge_token()
+        from .worker_ops import issue_claim
+
         with session_scope() as s:
             # One dispatcher at a time per tenant, across processes.
             s.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"code0.dispatch:{tenant}"))))
@@ -629,7 +630,9 @@ class Dispatcher:
             if build is None:
                 return None
             now = utcnow()
-            build.bridge_token_hash = hash_token(token)
+            # The token is minted at the claim; until then no bridge token is valid for this build.
+            build.bridge_token_hash = None
+            claim = issue_claim(build, now)
             build.started_at = build.started_at or now
             build.heartbeat_at = now
             build.runner_ref = None
@@ -644,14 +647,16 @@ class Dispatcher:
                 title = "Resuming the build" if resuming else "Build starting"
             set_status(s, build, BuildStatus.running, title)
             build_id = build.id
+        env = {"CODE0_BUILD_CLAIM": claim, "CODE0_STORAGE": "service",
+               "CODE0_INTERNAL_URL": get_settings().effective_internal_url}
         try:
-            ref = self.runner.start(build_id, {"CODE0_BUILD_TOKEN": token})
+            ref = self.runner.start(build_id, env)
         except (RunnerError, OSError) as e:
             log.error("dispatch_failed", extra={"build_id": build_id, "error": str(e)})
             self._fail_if_active(build_id, FailureKind.internal, SERVER_FAILURES[FailureKind.internal])
             return None
-        # Record the execution right away (the worker only mints its token for an unset or matching
-        # runner_ref — worker/token.py).
+        # Record the execution right away (the claim is redeemed only for an unset or matching
+        # runner_ref — builds/worker_ops.claim).
         with session_scope() as s:
             s.execute(update(Build).where(Build.id == build_id, Build.runner_ref.is_(None))
                       .values(runner_ref=ref))

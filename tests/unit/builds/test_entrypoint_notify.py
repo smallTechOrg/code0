@@ -99,43 +99,78 @@ def test_notify_skipped_without_token_or_terminal_status(token, status):
                                       transport=httpx.MockTransport(handler), backoff_s=0)
 
 
-@pytest.mark.parametrize("env, expect_token, minted", [
-    ({"CODE0_BUILD_TOKEN": "from-env"}, "from-env", False),                     # LocalRunner
-    ({"CODE0_BUILD_TOKEN_SOURCE": "mint"}, "minted-tok", True),                 # CloudRunJobRunner
-    ({}, "", False),                                                            # neither → no token
+@pytest.mark.parametrize("env, claimed", [
+    ({"CODE0_BUILD_CLAIM": "one-time-claim"}, True),                             # 4B: the only way
+    ({"CODE0_BUILD_TOKEN": "from-env"}, False),                                 # legacy: ignored
+    ({"CODE0_BUILD_TOKEN_SOURCE": "mint"}, False),                              # legacy: ignored
+    ({}, False),                                                                # no claim → exit 1
 ])
-def test_worker_main_token_source_and_finished_nudge(monkeypatch, env, expect_token, minted):
+def test_worker_main_redeems_the_claim_and_nudges_finished(monkeypatch, env, claimed):
     import signal
 
     import code0.worker.__main__ as wmain
+    import code0.worker.api as wapi
     import code0.worker.session as wsession
+    from code0 import storage as storage_mod
 
-    for k in ("CODE0_BUILD_TOKEN", "CODE0_BUILD_TOKEN_SOURCE"):
+    for k in ("CODE0_BUILD_CLAIM", "CODE0_BUILD_TOKEN", "CODE0_BUILD_TOKEN_SOURCE"):
         monkeypatch.delenv(k, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setenv("CODE0_ENV_FILE", "")
     seen = {}
 
+    def fake_claim(self, code, execution=None):
+        seen["claim"] = code
+        self._token = "bridge-tok"
+        return wapi.Claim(token="bridge-tok", build=wapi.WorkerBuild(id=self.build_id, tenant="t"))
+
     class FakeWorker:
-        def __init__(self, build_id, token):
-            seen["worker"] = (build_id, token)
+        def __init__(self, claim, api, storage=None):
+            seen["worker"] = (claim.build.id, claim.token, type(storage).__name__)
 
         def run(self):
             return "succeeded"
 
+    monkeypatch.setattr(wapi.WorkerApi, "claim", fake_claim)
     monkeypatch.setattr(wsession, "BuildWorker", FakeWorker)
-    monkeypatch.setattr(wtoken, "mint_build_token", lambda bid: seen.setdefault("mint", bid)
-                        and "minted-tok")
     monkeypatch.setattr(wtoken, "notify_finished",
                         lambda bid, tok, status: seen.setdefault("notify", (bid, tok, status)))
     old = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
     try:
-        assert wmain.main(["run", "b_abcdefghij"]) == 0
+        rc = wmain.main(["run", "b_abcdefghij"])
     finally:
         signal.signal(signal.SIGTERM, old[0])
         signal.signal(signal.SIGINT, old[1])
-    assert seen["worker"] == ("b_abcdefghij", expect_token)
-    assert ("mint" in seen) is minted
-    assert seen["notify"] == ("b_abcdefghij", expect_token, "succeeded")
-    assert "CODE0_BUILD_TOKEN" not in os.environ and "CODE0_BUILD_TOKEN_SOURCE" not in os.environ
+        storage_mod.set_storage(None)
+    for k in ("CODE0_BUILD_CLAIM", "CODE0_BUILD_TOKEN", "CODE0_BUILD_TOKEN_SOURCE"):
+        assert k not in os.environ                         # popped: nothing the session can read
+    if claimed:
+        assert rc == 0 and seen["claim"] == "one-time-claim"
+        assert seen["worker"] == ("b_abcdefghij", "bridge-tok", "ServiceBucket")
+        assert seen["notify"] == ("b_abcdefghij", "bridge-tok", "succeeded")
+    else:
+        assert rc == 1 and seen == {}
+
+
+def test_worker_main_exits_1_when_the_claim_is_refused(monkeypatch, capsys):
+    import code0.worker.__main__ as wmain
+    import code0.worker.api as wapi
+
+    monkeypatch.setenv("CODE0_BUILD_CLAIM", "used-claim")
+    monkeypatch.setenv("CODE0_ENV_FILE", "")
+
+    def refused(self, code, execution=None):
+        raise wapi.ApiRefused("POST claim: HTTP 403")
+
+    monkeypatch.setattr(wapi.WorkerApi, "claim", refused)
+    import signal
+
+    old = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    try:
+        assert wmain.main(["run", "b_abcdefghij"]) == 1
+    finally:
+        signal.signal(signal.SIGTERM, old[0])
+        signal.signal(signal.SIGINT, old[1])
+    err = capsys.readouterr().err
+    assert "claim refused" in err and "used-claim" not in err

@@ -20,6 +20,7 @@ LINE_MAX = 400
 AUTH_RE = re.compile(r"(?i)(invalid api key|please run /login|not logged in|"
                      r"oauth token.*(expired|revoked)|authentication_error|\b401\b)")
 BLOCKED_RE = re.compile(r"CODE0_BLOCKED\b[:\s]*(.*)")
+# "CODE0_DONE phase=<n>" (build) or "CODE0_DONE revision=<n>" (iterate, Phase 4) — any tail is kept.
 DONE_RE = re.compile(r"CODE0_DONE\b.*")
 
 SENTENCES: dict[FailureKind, str] = {

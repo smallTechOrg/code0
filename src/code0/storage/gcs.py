@@ -22,6 +22,11 @@ Same ``Storage`` protocol and key layout as ``LocalBucket`` (spec/data.md → St
   ``read_log`` concatenates chunks in numeric
   order. We chose chunks over ``compose`` because compose needs a re-write per append and caps at 32
   sources; chunks are one create-only upload per flush and never rewrite data.
+* **Grants (Phase 4, slice 4B):** ``grant(key, method, ttl_s=, create_only=)`` returns a V4 signed
+  URL (``Grant``) so the build worker — which holds no bucket credentials — can GET/PUT exactly one
+  object of its own build (``storage/grants.py`` checks the prefix first). Create-only grants sign
+  ``x-goog-if-generation-match: 0``. Signing: local private key in tests, IAM ``signBlob`` in Cloud Run.
+  The chunked-log engine lives in ``storage/chunklog.py`` (shared with the worker's ``ServiceBucket``).
 * **Retries/timeouts:** every call carries ``retry`` (google-api-core exponential backoff on 429/5xx/
   connection errors, also for the unconditional overwrites — re-uploading identical content is
   idempotent) and a per-request ``timeout``. Anything that still fails surfaces as ``StorageError``
@@ -35,9 +40,7 @@ import logging
 import os
 import re
 import tempfile
-import threading
-import time
-from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Callable, TypeVar
 
@@ -46,39 +49,27 @@ from google.api_core.retry import Retry
 from google.cloud import storage as gcs
 from google.cloud.storage.retry import DEFAULT_RETRY
 
-from code0.storage.base import StorageError, stream_key, stream_prefix, validate_key
+from code0.storage.base import (ChunkExists, Grant, StorageError, stream_key, stream_prefix,
+                                validate_key)
+from code0.storage.chunklog import (BACKOFF_BASE_S, BACKOFF_MAX_S, CHUNK_BYTES, FLUSH_S,
+                                    MAX_BUFFER_BYTES, ChunkedLog)
 
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-CHUNK_BYTES = 256 * 1024
-MAX_BUFFER_BYTES = 8 * 1024 * 1024
-BACKOFF_BASE_S = 1.0
-BACKOFF_MAX_S = 60.0
-FLUSH_S = 5.0
 TIMEOUT_S = 60.0
 BUNDLE_TIMEOUT_S = 600.0
 _CHUNK_RE = re.compile(r"^(\d+)\.jsonl$")
 
 
-@dataclass
-class _LogBuf:
-    next_n: int | None = None          # None → not yet discovered from the bucket (upload lock)
-    lines: list[bytes] = field(default_factory=list)
-    size: int = 0
-    first_at: float = 0.0
-    failures: int = 0                  # consecutive failed flushes
-    next_try: float = 0.0              # monotonic time before which appends don't retry the upload
-    dropped: int = 0                   # lines dropped because the buffer exceeded max_buffer_bytes
-    upload: threading.Lock = field(default_factory=threading.Lock)   # one upload per build at a time
-
-
-class GcsBucket:
+class GcsBucket(ChunkedLog):
     def __init__(self, bucket: str, *, client: gcs.Client | None = None, retry: Retry = DEFAULT_RETRY,
                  timeout: float = TIMEOUT_S, chunk_bytes: int = CHUNK_BYTES, flush_s: float = FLUSH_S,
                  background_flush: bool = True, max_buffer_bytes: int = MAX_BUFFER_BYTES,
-                 backoff_base_s: float = BACKOFF_BASE_S, backoff_max_s: float = BACKOFF_MAX_S):
+                 backoff_base_s: float = BACKOFF_BASE_S, backoff_max_s: float = BACKOFF_MAX_S,
+                 signing_credentials=None, service_account_email: str | None = None,
+                 signed_url_endpoint: str | None = None):
         if not bucket:
             raise StorageError("CODE0_GCS_BUCKET is required when CODE0_STORAGE=gcs")
         self.bucket_name = bucket
@@ -86,16 +77,12 @@ class GcsBucket:
         self._bucket: gcs.Bucket | None = None
         self.retry = retry
         self.timeout = timeout
-        self.chunk_bytes = chunk_bytes
-        self.flush_s = flush_s
-        self.max_buffer_bytes = max_buffer_bytes
-        self.backoff_base_s = backoff_base_s
-        self.backoff_max_s = backoff_max_s
-        self._bufs: dict[str, _LogBuf] = {}
-        self._lock = threading.RLock()        # guards _bufs' contents only — never held during an upload
-        self._background = background_flush
-        self._flusher: threading.Thread | None = None
-        self._stop = threading.Event()
+        self._signing_credentials = signing_credentials
+        self._service_account_email = service_account_email
+        self._signed_url_endpoint = signed_url_endpoint
+        self._init_chunked_log(chunk_bytes=chunk_bytes, flush_s=flush_s,
+                               background_flush=background_flush, max_buffer_bytes=max_buffer_bytes,
+                               backoff_base_s=backoff_base_s, backoff_max_s=backoff_max_s)
 
     # ---- plumbing -----------------------------------------------------------------------------------
     @property
@@ -181,7 +168,7 @@ class GcsBucket:
                 return False
             raise
 
-    # ---- raw stream log -------------------------------------------------------------------------------
+    # ---- raw stream log (code0.storage.chunklog; GCS hooks) --------------------------------------------
     def _chunks(self, build_id: str) -> list[tuple[int, str]]:
         prefix = stream_prefix(build_id)
         out = []
@@ -191,134 +178,83 @@ class GcsBucket:
                 out.append((int(m.group(1)), name))
         return sorted(out)
 
-    def append_log(self, build_id: str, line: str) -> None:
-        stream_prefix(build_id)  # validate before buffering
-        data = (line if line.endswith("\n") else line + "\n").encode("utf-8")
-        with self._lock:
-            buf = self._bufs.setdefault(build_id, _LogBuf())
-            now = time.monotonic()
-            if not buf.lines:
-                buf.first_at = now
-            buf.lines.append(data)
-            buf.size += len(data)
-            self._trim(build_id, buf)
-            due = (buf.size >= self.chunk_bytes or now - buf.first_at >= self.flush_s) \
-                and now >= buf.next_try
-        if due:
-            self._flush_one(build_id, buf, wait=False)   # raises StorageError if the upload failed
-        elif self._background:
-            with self._lock:
-                self._ensure_flusher()
+    def _chunk_numbers(self, build_id: str) -> list[int]:
+        return [n for n, _ in self._chunks(build_id)]
 
-    def flush_log(self, build_id: str | None = None) -> None:
-        """Upload buffered lines now (one build, or all). Raises ``StorageError``; lines stay buffered."""
-        with self._lock:
-            ids = [build_id] if build_id is not None else list(self._bufs)
-            bufs = [(bid, self._bufs.get(bid)) for bid in ids]
-        for bid, buf in bufs:
-            if buf is not None:
-                self._flush_one(bid, buf, wait=True)
+    def _discover_next_chunk(self, build_id: str) -> int:
+        chunks = self._chunks(build_id)
+        return chunks[-1][0] + 1 if chunks else 0
 
-    def _trim(self, build_id: str, buf: _LogBuf) -> None:
-        """Drop the oldest lines beyond ``max_buffer_bytes`` (caller holds ``_lock``)."""
-        dropped = 0
-        while buf.size > self.max_buffer_bytes and len(buf.lines) > 1:
-            buf.size -= len(buf.lines.pop(0))
-            dropped += 1
-        if dropped:
-            before = buf.dropped
-            buf.dropped += dropped
-            if before == 0 or buf.dropped // 1000 > before // 1000:
-                log.warning("stream_log_lines_dropped", extra={"build_id": build_id,
-                                                               "dropped": buf.dropped})
-
-    def _flush_one(self, build_id: str, buf: _LogBuf, *, wait: bool = True) -> None:
-        """Upload the buffered lines as the next chunk — outside ``_lock``. ``wait=False`` (appenders,
-        the background flusher) skips when another thread is uploading this build's log right now."""
-        if not buf.upload.acquire(blocking=wait):
-            return
+    def _create_chunk(self, build_id: str, n: int, payload: bytes) -> None:
+        key = stream_key(build_id, n)
         try:
-            with self._lock:
-                if not buf.lines:
-                    return
-                lines, size, first_at = buf.lines, buf.size, buf.first_at
-                buf.lines, buf.size = [], 0
-            try:
-                self._upload_chunk(build_id, buf, b"".join(lines))
-            except StorageError:
-                with self._lock:  # put the batch back in front of anything appended meanwhile
-                    buf.lines = lines + buf.lines
-                    buf.size += size
-                    buf.first_at = first_at
-                    buf.failures += 1
-                    delay = min(self.backoff_max_s, self.backoff_base_s * 2 ** (buf.failures - 1))
-                    buf.next_try = time.monotonic() + delay
-                    self._trim(build_id, buf)
-                raise
-            with self._lock:
-                buf.failures = 0
-                buf.next_try = 0.0
-                if buf.lines:
-                    buf.first_at = time.monotonic()
-        finally:
-            buf.upload.release()
+            self.put_bytes(key, payload, if_generation_match=0)  # create-only
+        except StorageError as e:
+            if isinstance(e.__cause__, gexc.PreconditionFailed):
+                raise ChunkExists(f"stream chunk {key!r} exists") from e
+            raise
 
-    def _upload_chunk(self, build_id: str, buf: _LogBuf, payload: bytes) -> None:
-        """Create-only upload of ``payload`` as the next free chunk number (caller holds buf.upload)."""
-        if buf.next_n is None:
-            chunks = self._chunks(build_id)
-            buf.next_n = chunks[-1][0] + 1 if chunks else 0
-        for _ in range(5):
-            key = stream_key(build_id, buf.next_n)
-            try:
-                self.put_bytes(key, payload, if_generation_match=0)  # create-only
-            except StorageError as e:
-                if isinstance(e.__cause__, gexc.PreconditionFailed):
-                    # Another writer owns this number (or a retried create already landed — in that
-                    # case re-reading proves it). Never overwrite: move on to the next free number.
-                    existing = self.get_bytes(key)
-                    buf.next_n += 1
-                    if existing == payload:
-                        return
-                    continue
-                raise
-            buf.next_n += 1
-            return
-        raise StorageError(f"gcs could not allocate a stream chunk for {build_id!r}")
+    def _chunk_bytes(self, build_id: str, n: int) -> bytes | None:
+        return self.get_bytes(stream_key(build_id, n))
 
-    def read_log(self, build_id: str) -> bytes:
-        self.flush_log(build_id)
-        return b"".join(self.get_bytes(name) or b"" for _, name in self._chunks(build_id))
+    # ---- grants (slice 4B: V4 signed URLs for the worker's ServiceBucket) ---------------------------------
+    def grant(self, key: str, method: str, *, ttl_s: int, create_only: bool = False) -> Grant:
+        """A V4 signed URL for one object, valid ``ttl_s`` seconds. ``create_only`` (PUT) signs the
+        header ``x-goog-if-generation-match: 0`` — the holder must send it, and GCS refuses (412) an
+        upload over an existing object. Every PUT grant signs ``x-goog-content-length-range:
+        0,<grants.MAX_BLOB_BYTES>`` (a larger body → GCS 400 ``EntityTooLarge``). Signed locally when ``signing_credentials`` hold a private key
+        (tests), else through the IAM Credentials ``signBlob`` API as the service's own account
+        (``CODE0_SERVICE_ACCOUNT_EMAIL`` or the metadata server's; needs
+        ``roles/iam.serviceAccountTokenCreator`` on itself — deploy/deploy.sh step ``iam``)."""
+        method = method.upper()
+        if method not in ("GET", "PUT"):
+            raise StorageError(f"unsupported grant method {method!r}")
+        from code0.storage.grants import MAX_BLOB_BYTES
 
-    def _ensure_flusher(self) -> None:
-        if self._flusher is not None and self._flusher.is_alive():
-            return
-        self._stop.clear()
-        self._flusher = threading.Thread(target=self._flush_loop, name="gcs-log-flusher", daemon=True)
-        self._flusher.start()
+        blob = self._blob(key)
+        headers: dict[str, str] = {}
+        if method == "PUT":
+            # Signed, so the holder must send it: GCS refuses a body outside the range (2 GiB cap).
+            headers["x-goog-content-length-range"] = f"0,{MAX_BLOB_BYTES}"
+            if create_only:
+                headers["x-goog-if-generation-match"] = "0"
+        ttl = timedelta(seconds=max(1, int(ttl_s)))
+        expires_at = datetime.now(UTC) + ttl
+        kwargs: dict = {"version": "v4", "expiration": ttl, "method": method,
+                        "api_access_endpoint": self.signed_url_endpoint}
+        if headers:
+            kwargs["headers"] = dict(headers)
+        sign = self._signing_kwargs()
+        kwargs.update(sign)
+        url = self._call("sign", key, lambda: blob.generate_signed_url(**kwargs))
+        exists = self.exists(key)
+        return Grant(key=key, method=method, url=url, headers=headers, expires_at=expires_at,
+                     exists=exists)
 
-    def _flush_loop(self) -> None:
-        interval = max(self.flush_s / 2, 0.05)
-        while not self._stop.wait(interval):
-            with self._lock:
-                now = time.monotonic()
-                due = [(bid, buf) for bid, buf in self._bufs.items()
-                       if buf.lines and now - buf.first_at >= self.flush_s and now >= buf.next_try]
-            for bid, buf in due:
-                try:
-                    self._flush_one(bid, buf, wait=False)
-                except StorageError:
-                    log.warning("stream_log_flush_failed", extra={"build_id": bid}, exc_info=True)
-            with self._lock:
-                if not any(b.lines for b in self._bufs.values()):
-                    self._flusher = None
-                    return
+    @property
+    def signed_url_endpoint(self) -> str:
+        if self._signed_url_endpoint:
+            return self._signed_url_endpoint.rstrip("/")
+        conn = getattr(self.bucket.client, "_connection", None)
+        base = getattr(conn, "API_BASE_URL", None) or "https://storage.googleapis.com"
+        return base.rstrip("/")
 
-    def close(self) -> None:
-        """Flush every buffer and stop the background flusher."""
-        self._stop.set()
-        t = self._flusher
-        if t is not None and t is not threading.current_thread():
-            t.join(timeout=5)
-        self._flusher = None
-        self.flush_log()
+    def _signing_kwargs(self) -> dict:
+        creds = self._signing_credentials
+        if creds is not None and hasattr(creds, "sign_bytes") and getattr(creds, "signer_email", None):
+            return {"credentials": creds}
+        # Cloud Run: metadata-server credentials can't sign locally → IAM signBlob with an access
+        # token (google-cloud-storage calls iamcredentials.googleapis.com itself).
+        import google.auth
+        from google.auth.transport.requests import Request
+
+        if creds is None:
+            creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+            self._signing_credentials = creds
+        if not creds.valid:
+            creds.refresh(Request())
+        email = self._service_account_email or getattr(creds, "service_account_email", None)
+        if not email or email == "default":
+            raise StorageError("no service account e-mail to sign URLs as "
+                               "(set CODE0_SERVICE_ACCOUNT_EMAIL)")
+        return {"service_account_email": email, "access_token": creds.token}

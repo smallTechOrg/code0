@@ -48,7 +48,8 @@ def _stage_titles(h, build_id):
 
 
 def test_killed_worker_resumes_from_checkpoint_in_a_new_process(fake_claude, queued_build_1b, h,
-                                                                 monkeypatch, settings, tmp_path):
+                                                                 monkeypatch, settings, tmp_path,
+                                                                 live_server):
     from code0.builds import queue
     from code0.builds.runner import LocalRunner
     from code0.storage import get_storage
@@ -56,7 +57,7 @@ def test_killed_worker_resumes_from_checkpoint_in_a_new_process(fake_claude, que
     from code0.worker.workspace import workspace_dir
 
     monkeypatch.delenv("CODE0_WORKER_CMD", raising=False)
-    monkeypatch.setenv("CODE0_INTERNAL_URL", "http://127.0.0.1:9")   # never a dev server's nudge port
+    live_server()            # the workers' internal API (CODE0_INTERNAL_URL: a free port, never 8001)
     fake_claude.use(h.STREAMS / "checkpoint_interrupted.jsonl",
                     resume=h.STREAMS / "checkpoint_resumed.jsonl")
     storage = get_storage()
@@ -186,18 +187,25 @@ def _make_checkpoint(b, storage, settings, h, *, with_session=True):
 
 def test_resume_on_gcs_restores_bundle_and_session(fake_claude, running_build, live_server, h,
                                                    gcs_bucket_factory, fake_gcs, settings):
-    """GcsBucket (fake GCS server): the bundle, state and session snapshot round-trip through GCS."""
-    live_server()
+    """GcsBucket (fake GCS server) on the service: the bundle, state and session snapshot round-trip
+    through GCS, the worker reaching them only through V4 signed URLs."""
+    from code0.storage import set_storage
+
     fake_claude.use(h.STREAMS / "build_happy.jsonl", resume=h.STREAMS / "checkpoint_resumed.jsonl")
     b, token = running_build(claude_session_id="fake-session-0001", resume_attempts=1)
-    storage = gcs_bucket_factory(background_flush=False)
+    storage = gcs_bucket_factory(background_flush=False,
+                                 signing_credentials=fake_gcs.signing_credentials(),
+                                 signed_url_endpoint=fake_gcs.url)
+    set_storage(storage)
+    live_server()
     ws = _make_checkpoint(b, storage, settings, h)
     names = {n for (_, n) in fake_gcs.objects}
     assert {bundle_key(b.id), state_key(b.id), session_key(b.id)} <= names
 
-    status = h.run_worker(b.id, token, storage=storage, verify=h.VerifyStub([(True, None, "")]))
+    status = h.run_worker(b.id, token, verify=h.VerifyStub([(True, None, "")]))
 
-    assert status == "succeeded"
+    assert status == "succeeded", h.last.output[-3000:]
+    assert ("GET", session_key(b.id), 200) in fake_gcs.xml_requests
     assert _git(ws, "log", "--format=%s").splitlines() == ["phase-1: handoff", "phase-1: todo API",
                                                           "scaffold: skeleton"]
     [call] = fake_claude.calls()

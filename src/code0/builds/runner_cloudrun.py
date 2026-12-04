@@ -5,19 +5,17 @@ Same protocol as ``LocalRunner`` (``start`` / ``is_alive`` / ``stop``); selected
 
 * **start(build_id, env)** → Cloud Run Admin API v2 ``jobs.run`` on
   ``projects/<CODE0_GCP_PROJECT>/locations/<CODE0_GCP_REGION>/jobs/<CODE0_JOB_NAME>`` with overrides
-  ``container_overrides=[{args: ["worker", "run", <build_id>], env: [CODE0_BUILD_TOKEN_SOURCE=mint]}]``,
+  ``container_overrides=[{args: ["worker", "run", <build_id>], env: [CODE0_BUILD_CLAIM=…, …]}]``,
   ``task_count=1`` and ``timeout=CODE0_JOB_TIMEOUT_S``. Returns ``"cloudrun:<execution name>"``
   (the full resource name ``projects/…/jobs/…/executions/…`` from the operation's metadata). The
   long-running operation is **not** awaited — it completes when the execution does.
-* **Token passing (security):** the raw bridge token is **not** put into the execution overrides —
-  overrides are stored in the Execution resource, readable by anyone with ``run.executions.get``
-  (e.g. ``roles/run.viewer``) and visible in the console/audit trail. Instead the env carries the
-  non-secret marker ``CODE0_BUILD_TOKEN_SOURCE=mint`` and the worker mints its own token at start
-  (``code0.worker.token.mint_build_token``: fresh 32 random bytes, only the SHA-256 written to
-  ``builds.bridge_token_hash`` while the build holds the slot). The worker already holds DB
-  credentials, so this widens nothing and needs no extra infra (no Secret Manager secret per build).
-  Every other ``env`` key the dispatcher passes is forwarded as an env override, except
-  ``CODE0_BUILD_TOKEN`` which is always dropped.
+* **Claim passing (Phase 4, slice 4B):** the execution overrides carry the dispatcher's env —
+  ``CODE0_BUILD_CLAIM`` (a one-time, 15-minute code), ``CODE0_STORAGE=service``,
+  ``CODE0_INTERNAL_URL`` — and nothing secret (``runner.WORKER_ENV_STRIPPED`` is dropped even if
+  passed). Overrides are readable by anyone with ``run.executions.get``; the claim code is single-use
+  and the worker redeems it within seconds (spec/architecture.md → "Worker isolation (B3)": accepted),
+  the raw bridge token never appears there. The job itself has no secrets and no VPC
+  (deploy/deploy.sh, Phase 4 plan).
 * **is_alive(ref)** → ``executions.get``: alive while the execution has no ``completion_time``
   (pending/running); completed / failed / cancelled → False; ``NotFound`` (deleted) or a non-cloudrun
   ref → False. A transient API failure that outlasts the retries → **True** (unknown ≠ dead; the
@@ -51,13 +49,11 @@ from typing import Any
 from code0.config import Settings, get_settings
 from code0.logging import get_logger
 
-from .runner import RunnerError
+from .runner import WORKER_ENV_STRIPPED, RunnerError
 
 log = get_logger("code0.runner.cloudrun")
 
 REF_PREFIX = "cloudrun:"
-TOKEN_ENV = "CODE0_BUILD_TOKEN"
-TOKEN_SOURCE_ENV = "CODE0_BUILD_TOKEN_SOURCE"
 REQUEST_TIMEOUT_S = 30.0
 RETRY_DEADLINE_S = 60.0
 ALIVE_TTL_S = 10.0
@@ -166,8 +162,7 @@ class CloudRunJobRunner:
 
         settings = self.settings
         env_vars = [run_v2.EnvVar(name=k, value=v) for k, v in sorted(env.items())
-                    if k not in (TOKEN_ENV, TOKEN_SOURCE_ENV)]
-        env_vars.append(run_v2.EnvVar(name=TOKEN_SOURCE_ENV, value="mint"))
+                    if k not in WORKER_ENV_STRIPPED]
         overrides = run_v2.RunJobRequest.Overrides(
             container_overrides=[run_v2.RunJobRequest.Overrides.ContainerOverride(
                 args=["worker", "run", build_id], env=env_vars)],

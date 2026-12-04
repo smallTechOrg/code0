@@ -1,4 +1,6 @@
-"""Usage-limit pause + auto-resume (each §7 shape), transient retries, failure taxonomy, demo repair."""
+"""Usage-limit pause + auto-resume (each §7 shape), transient retries, failure taxonomy, demo repair —
+the worker as a DB-less subprocess over the internal API (slice 4B); waits / demo checks call back
+into the test process."""
 
 from __future__ import annotations
 
@@ -54,9 +56,17 @@ def test_usage_limit_pauses_then_resumes_the_same_session(fake_claude, running_b
     assert paused["detail"]["shape"] == shape
     resets_at = datetime.fromisoformat(paused["detail"]["resets_at"])
     paused_until = datetime.fromisoformat(paused["detail"]["paused_until"])
-    assert paused_until - resets_at == timedelta(seconds=60)
+    legacy = datetime.fromtimestamp(1796336400, UTC)
+    if shape == 2 and legacy < before:
+        # The fixture's absolute reset time has passed: the service clamps a past reset / pause-until
+        # to "now" (4B audit hardening), so both read as ~now.
+        assert before - timedelta(seconds=2) <= resets_at <= utcnow() + timedelta(seconds=5)
+        assert timedelta(0) <= paused_until - resets_at <= timedelta(seconds=60)
+    else:
+        assert paused_until - resets_at == timedelta(seconds=60)
     if shape == 2:
-        assert resets_at == datetime.fromtimestamp(1796336400, UTC)
+        if legacy >= before:
+            assert resets_at == legacy
     elif shape == 1:
         assert before - timedelta(seconds=2) <= resets_at <= utcnow() + timedelta(seconds=5)
     elif shape == 3:
@@ -196,25 +206,13 @@ def test_demo_that_never_boots_fails_after_two_repairs(fake_claude, running_buil
     assert "ImportError: boom" in row.output_tail
 
 
-def test_bundle_upload_failing_three_times_is_storage_error(fake_claude, running_build, h, monkeypatch):
-    from code0.storage import get_storage
-    from code0.worker import checkpoint
-
-    monkeypatch.setattr(checkpoint, "RETRY_S", 0.01)
-    storage = get_storage()
-    attempts = []
-
-    def broken_put(key, src):
-        attempts.append(key)
-        raise OSError("disk full")
-
-    monkeypatch.setattr(storage, "put_file", broken_put)
+def test_bundle_upload_failing_three_times_is_storage_error(fake_claude, running_build, h):
     fake_claude.use(h.STREAMS / "build_happy.jsonl")
     b, token = running_build()
-    assert h.run_worker(b.id, token, storage=storage) == "failed"
+    assert h.run_worker(b.id, token, faults={"put_file": "oserror"}) == "failed"
     row = h.build_row(b.id)
     assert row.failure_kind == "storage_error" and row.failure_reason == "code0 couldn't save the work."
-    assert len(attempts) == 3
+    assert len(h.last.fault_calls) == 3 and set(h.last.fault_calls) == {f"builds/{b.id}/repo.bundle"}
 
 
 def test_worker_resumes_an_existing_session(fake_claude, running_build, h):
@@ -236,15 +234,25 @@ def test_worker_resumes_an_existing_session(fake_claude, running_build, h):
 
 
 def test_inactive_build_is_left_alone(fake_claude, make_build, h):
+    """A claim for a build that doesn't hold its slot is refused: the worker exits 1, nothing changes."""
     b = make_build(status="cancelled")
-    assert h.run_worker(b.id, "tok") == "cancelled"
+    claim = h.issue_claim(b.id)
+    assert h.run_worker(b.id, claim) == "exit:1"
+    assert "claim refused" in h.last.output
     assert fake_claude.calls() == []
+    row = h.build_row(b.id)
+    assert (row.status, row.bridge_token_hash, row.last_seq) == ("cancelled", None, 0)
 
 
-def test_missing_token_fails_internal(fake_claude, running_build, h):
-    b, _ = running_build()
-    assert h.run_worker(b.id, "") == "failed"
-    assert h.build_row(b.id).failure_kind == "internal"
+def test_missing_or_wrong_claim_exits_without_touching_the_build(fake_claude, running_build, h):
+    b, claim = running_build()
+    assert h.run_worker(b.id, "") == "exit:1"
+    assert "no claim code" in h.last.output
+    assert h.run_worker(b.id, "not-the-claim-" + "x" * 30) == "exit:1"
+    assert fake_claude.calls() == []
+    row = h.build_row(b.id)
+    assert (row.status, row.bridge_token_hash, row.failure_kind) == ("running", None, None)
+    assert row.claim_hash is not None                  # the real claim is still unused
 
 
 def test_near_limit_warning_sets_claude_status_without_pausing(fake_claude, running_build, h, tmp_path):
@@ -260,7 +268,9 @@ def test_near_limit_warning_sets_claude_status_without_pausing(fake_claude, runn
     b, token = running_build()
     assert h.run_worker(b.id, token, verify=h.VerifyStub([(True, None, "")])) == "succeeded"
     state, resets_at, message = _claude_status()
-    assert state == "near_limit" and resets_at == datetime.fromtimestamp(4102444800, UTC)
+    # the reported reset (year 2100) is clamped to at most now + 8 days (4B audit hardening)
+    assert state == "near_limit"
+    assert timedelta(days=8) - timedelta(minutes=5) <= resets_at - datetime.now(UTC) <= timedelta(days=8)
     assert message == "Close to the Claude usage limit"
     assert "paused" not in _statuses(h, b.id)
 

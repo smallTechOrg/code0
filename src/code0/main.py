@@ -45,6 +45,9 @@ MAX_BODY_BYTES = 1024 * 1024    # 1 MiB: every JSON body code0 accepts is a few 
 # Capped: the JSON API, auth and the worker bridge. Not capped: ``/apps/`` (the demo proxy forwards a
 # demo app's own requests, which may legitimately upload more) and the HTML pages (GET only).
 BODY_CAP_PREFIXES = ("/api/", "/auth/", "/internal/")
+# Phase 4 (4B): the worker's storage blob route carries multi-MB log chunks and checkpoint bundles
+# (HMAC-signed, short-lived URLs; streamed to disk by storage/grants.py) — not capped.
+BODY_CAP_EXEMPT_PREFIXES = ("/internal/blob/",)
 BODY_TOO_LARGE_MESSAGE = "That request is too large."
 
 
@@ -56,10 +59,12 @@ class BodySizeLimitMiddleware:
     ``max_bytes + 1`` bytes, then replayed to the app; past the cap → the same 413."""
 
     def __init__(self, app, max_bytes: int = MAX_BODY_BYTES,
-                 prefixes: tuple[str, ...] = BODY_CAP_PREFIXES):
+                 prefixes: tuple[str, ...] = BODY_CAP_PREFIXES,
+                 exempt: tuple[str, ...] = BODY_CAP_EXEMPT_PREFIXES):
         self.app = app
         self.max_bytes = max_bytes
         self.prefixes = prefixes
+        self.exempt = exempt
 
     async def _reject(self, send, declared: int | None) -> None:
         detail = {"max_bytes": self.max_bytes}
@@ -71,7 +76,8 @@ class BodySizeLimitMiddleware:
         await send({"type": "http.response.body", "body": body.body})
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or not scope.get("path", "").startswith(self.prefixes):
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if not path.startswith(self.prefixes) or path.startswith(self.exempt):
             await self.app(scope, receive, send)
             return
         declared: int | None = None

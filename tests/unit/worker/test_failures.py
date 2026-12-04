@@ -69,3 +69,10 @@ def test_tail_keeps_readable_lines_only_last_40():
         tail.add_text(f"n{i}")
     lines = tail.text().splitlines()
     assert len(lines) == 40 and lines[-1] == "n99" and "SECRET" not in tail.text()
+
+
+def test_done_line_accepts_an_iterate_revision_marker():
+    """Phase 4 (4B, for 4D's iterate prompt): ``CODE0_DONE revision=N`` is a done line too."""
+    assert failures.done_line("All set.\nCODE0_DONE revision=3") == "CODE0_DONE revision=3"
+    assert failures.done_line("CODE0_DONE phase=1") == "CODE0_DONE phase=1"
+    assert failures.done_line("nothing here") is None

@@ -1,5 +1,7 @@
 """Slice 2B: the finished → dispatch-next endpoint, and the dispatcher driving CloudRunJobRunner
-(Jobs API faked; the "execution" is the stub worker as a local process) end-to-end on a live server."""
+(Jobs API faked; the "execution" is the stub worker as a local process) end-to-end on a live server.
+Phase 4 (4B): the execution gets a one-time claim, redeems it over the internal API (the stub worker has
+no database access) and the overrides carry nothing secret."""
 
 from __future__ import annotations
 
@@ -160,12 +162,19 @@ def test_cloud_builds_chain_via_finished_nudge(start_server, fake_cloudrun, stub
     req = fake_cloudrun.requests[0]
     [co] = req.overrides.container_overrides
     assert list(co.args) == ["worker", "run", first.id]
-    assert {e.name: e.value for e in co.env} == {"CODE0_BUILD_TOKEN_SOURCE": "mint"}
+    env = {e.name: e.value for e in co.env}
+    # B3 (4B): only the one-time claim + the service URL + CODE0_STORAGE=service — nothing secret
+    assert set(env) == {"CODE0_BUILD_CLAIM", "CODE0_STORAGE", "CODE0_INTERNAL_URL"}
+    assert env["CODE0_STORAGE"] == "service" and len(env["CODE0_BUILD_CLAIM"]) >= 40
     assert req.overrides.task_count == 1 and req.overrides.timeout.total_seconds() == 86400
-    assert rec["env_token"] is False                      # no raw token in the execution spec
+    assert rec["env_claim"] is True and rec["claimed"] is True
     row = load(first.id)
     assert row.runner_ref == f"cloudrun:{EXEC}code0-worker-00001"
-    assert row.bridge_token_hash == rec["token_sha256"]   # the worker's minted token is the live one
+    assert row.bridge_token_hash == rec["token_sha256"]   # the token minted at the claim is the live one
+    assert row.claim_hash is None and row.claim_expires_at is None       # the claim is spent
+    from code0.builds import worker_ops
+
+    assert worker_ops.hash_claim(env["CODE0_BUILD_CLAIM"]) != row.bridge_token_hash
     time.sleep(0.5)
     assert load(second.id).status == "queued"
     stub_worker.release(first.id)
@@ -200,14 +209,21 @@ def test_cloud_execution_crash_and_cancel(start_server, fake_cloudrun, stub_work
     h.wait_for(lambda: not h.pid_alive(stub_worker.record(stuck.id)["pid"]), timeout=10)
 
 
-def test_mint_build_token_only_for_slot_holding_builds(make_build):
-    from code0.worker.token import mint_build_token
+def test_claim_only_for_slot_holding_builds(make_build):
+    from code0.builds import worker_ops
 
     b = make_build(status="running", bridge_token_hash=queue.hash_token(TOKEN), started_at=utcnow())
-    tok = mint_build_token(b.id)
+    with session_scope() as s:
+        code = worker_ops.issue_claim(s.get(Build, b.id))
+    with session_scope() as s:
+        tok = worker_ops.claim(s, b.id, code, "cloudrun:e-1")["token"]
     assert len(tok) >= 40 and tok != TOKEN
     assert load(b.id).bridge_token_hash == queue.hash_token(tok)
     done = finished_build(make_build)
-    assert mint_build_token(done.id) == ""
+    with session_scope() as s:
+        code = worker_ops.issue_claim(s.get(Build, done.id))
+    with pytest.raises(worker_ops.ClaimRefused), session_scope() as s:
+        worker_ops.claim(s, done.id, code, "cloudrun:e-1")
     assert load(done.id).bridge_token_hash == queue.RETIRED_PREFIX + queue.hash_token(TOKEN)
-    assert mint_build_token("b_doesnotexi") == ""
+    with pytest.raises(worker_ops.ClaimRefused), session_scope() as s:
+        worker_ops.claim(s, "b_doesnotexi", code, "cloudrun:e-1")

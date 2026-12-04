@@ -1,4 +1,6 @@
-"""Static checks for slice 2D ``deploy/`` — nothing here touches GCP.
+"""Static checks for slice 2D ``deploy/`` — nothing here touches GCP. Phase 4 (slice 4B): the default
+plan is the B3 worker-isolation plan (spec/architecture.md → "Phase 4 deploy plan"); ``B3=0`` restores
+the Phase 2 job settings for a rollback.
 
 ``deploy/deploy.sh`` runs only in its default dry-run mode, with a stub ``gcloud`` first on ``PATH``
 that records every invocation (the dry run must make none). The printed plan is then checked for the
@@ -172,12 +174,18 @@ def test_service_plan(plan):
     assert secrets["CODE0_ZER0_CLIENT_SECRET"] == "code0-zer0-client-secret:latest"
     assert secrets["CODE0_SESSION_SECRET"] == "code0-session-secret:latest"
     assert secrets["CODE0_DATABASE_URL"] == "code0-database-url:latest"
+    # Phase 4: the MCP bearer and the GitHub token live on the service only
+    assert secrets["CODE0_MCP_TOKEN"] == "code0-mcp-token:latest"
+    assert secrets["CODE0_GITHUB_TOKEN"] == "code0-github-token:latest"
+    assert env["CODE0_CREDENTIALS_STORE"] == "secretmanager"
+    assert env["CODE0_SERVICE_ACCOUNT_EMAIL"].startswith("code0-run@")   # signs the worker's URLs
     # secrets only via Secret Manager, never as plain env
     assert not {"CLAUDE_CODE_OAUTH_TOKEN", "CODE0_SESSION_SECRET", "CODE0_ZER0_CLIENT_SECRET",
-                "CODE0_DATABASE_URL"} & set(env)
+                "CODE0_DATABASE_URL", "CODE0_MCP_TOKEN", "CODE0_GITHUB_TOKEN"} & set(env)
 
 
 def test_job_plan(plan):
+    """B3 (slice 4B gate item 5): the build job holds no secret and has no VPC."""
     job = _one(plan, "gcloud run jobs deploy code0-worker ")
     assert _flag(job, "--max-retries") == "0"
     assert _flag(job, "--tasks") == "1"
@@ -185,21 +193,40 @@ def test_job_plan(plan):
     assert int(_flag(job, "--cpu")) >= 2
     assert _flag(job, "--memory").endswith("Gi") and int(_flag(job, "--memory")[:-2]) >= 4
     assert _flag(job, "--service-account").startswith("code0-worker@")
-    assert _flag(job, "--vpc-egress") == "private-ranges-only"
     assert "--args" not in job.split()  # each execution gets `worker run <id>` from the runner
+    words = job.split()
+    for flag in ("--set-secrets", "--update-secrets", "--network", "--subnet", "--vpc-egress",
+                 "--vpc-connector"):
+        assert flag not in words, flag
+    assert "--clear-secrets" in words and "--clear-network" in words
     env = _pairs(_flag(job, "--set-env-vars"))
-    assert env["CODE0_RUNNER"] == "cloudrun" and env["CODE0_STORAGE"] == "gcs"
-    assert env["CODE0_ENV"] == "production"
+    assert env == {"CODE0_ENV": "production", "CODE0_STORAGE": "service",
+                   "CODE0_INTERNAL_URL": env["CODE0_INTERNAL_URL"], "CODE0_LOG_LEVEL": "INFO"}
     assert env["CODE0_INTERNAL_URL"].startswith("https://")
-    secrets = _pairs(_flag(job, "--set-secrets"))
-    assert secrets["CLAUDE_CODE_OAUTH_TOKEN"] == "code0-claude-oauth-token:latest"
-    assert secrets["CODE0_DATABASE_URL"] == "code0-database-url:latest"
-    # the build session shares the worker's container: only what the worker needs
-    assert set(secrets) == {"CLAUDE_CODE_OAUTH_TOKEN", "CODE0_DATABASE_URL"}
+    # nothing secret, no DB, no bucket, no Zer0 settings in plain env either
+    assert not any(k.startswith(("CODE0_GCS", "CODE0_ZER0", "CODE0_DATABASE")) for k in env)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in job
+
+
+def test_b3_0_restores_the_phase_2_job_for_a_rollback(tmp_path):
+    res, calls = _run_script(tmp_path, "--only", "iam,job,service", env_extra={"B3": "0"})
+    assert res.returncode == 0, res.stderr
+    assert calls == []
+    job = _one(res.stdout, "gcloud run jobs deploy code0-worker ")
+    assert _flag(job, "--vpc-egress") == "private-ranges-only"
+    assert set(_pairs(_flag(job, "--set-secrets"))) == {"CLAUDE_CODE_OAUTH_TOKEN", "CODE0_DATABASE_URL"}
+    assert _pairs(_flag(job, "--set-env-vars"))["CODE0_STORAGE"] == "gcs"
+    assert "remove-iam-policy-binding" not in res.stdout
+    assert "serviceAccountTokenCreator" not in res.stdout
+    worker = [c for c in _commands(res.stdout, "gcloud ") if "serviceAccount:code0-worker@" in c]
+    assert any("roles/storage.objectAdmin" in c for c in worker)
+    res, _ = _run_script(tmp_path, env_extra={"B3": "2"})
+    assert res.returncode == 2
 
 
 def test_migrations_and_database_plan(plan):
     mig = _one(plan, "gcloud run jobs deploy code0-migrate ")
+    assert _flag(mig, "--service-account").startswith("code0-run@")   # B3: only code0-run reads the DB URL
     assert _flag(mig, "--command") == "alembic"
     assert _flag(mig, "--args") == "upgrade,head"
     assert _flag(mig, "--vpc-egress") == "private-ranges-only"
@@ -215,12 +242,15 @@ def test_migrations_and_database_plan(plan):
 
 def test_secrets_and_iam_plan(plan):
     for name in ("code0-claude-oauth-token", "code0-zer0-client-secret", "code0-session-secret",
-                 "code0-db-password", "code0-database-url"):
+                 "code0-db-password", "code0-database-url", "code0-mcp-token", "code0-github-token",
+                 "code0-claude-token-smalltech"):
         assert f"gcloud secrets create {name} " in plan
-    # the Claude token is a human step — the script never adds a value for it
-    assert not any("versions add code0-claude-oauth-token" in line
-                   for line in plan.splitlines() if not line.startswith("#"))
-    assert "HUMAN STEP (a)" in plan and "HUMAN STEP (b)" in plan
+    # human values: the script never adds a value for the Claude, GitHub or tenant tokens
+    for name in ("code0-claude-oauth-token", "code0-github-token", "code0-claude-token-"):
+        assert not any(f"versions add {name}" in line
+                       for line in plan.splitlines() if not line.startswith("#")), name
+    assert "versions add code0-mcp-token" in plan                       # generated (64 hex)
+    assert "HUMAN STEP (a)" in plan and "HUMAN STEP (b)" in plan and "HUMAN STEP (c)" in plan
     assert "/auth/zer0/callback" in plan
     job_grants = _commands(plan, "gcloud run jobs add-iam-policy-binding code0-worker ")
     roles = {_flag(c, "--role") for c in job_grants}
@@ -230,13 +260,49 @@ def test_secrets_and_iam_plan(plan):
     assert "roles/storage.objectAdmin" in plan
     assert "roles/secretmanager.secretAccessor" in plan
     assert "roles/cloudsql.client" not in plan  # private-IP password TCP needs no Cloud SQL IAM
-    worker_secrets = [_flag(c, "gcloud secrets add-iam-policy-binding")
-                      for c in _commands(plan, "gcloud secrets add-iam-policy-binding ")
-                      if "serviceAccount:code0-worker@" in c]
-    assert sorted(worker_secrets) == ["code0-claude-oauth-token", "code0-database-url"]
     assert "roles/owner" not in plan and "roles/editor" not in plan
     assert "gcloud builds submit" in plan and "deploy/cloudbuild.yaml" in plan
     assert "--uniform-bucket-level-access" in plan
+
+
+def test_iam_plan_strips_the_job_sa_and_lets_code0_run_sign(plan):
+    """B3 (slice 4B gate item 5): the job SA ends with no role; code0-run may sign as itself only."""
+    worker = "serviceAccount:code0-worker@"
+    adds = [c for c in _commands(plan, "gcloud ") if "add-iam-policy-binding" in c and worker in c]
+    assert adds == []                                     # nothing is ever granted to the job SA
+    removals = [c for c in _commands(plan, "gcloud ") if "remove-iam-policy-binding" in c]
+    assert all(worker in c for c in removals)
+    bucket = [c for c in removals if c.startswith("gcloud storage buckets remove-iam-policy-binding ")]
+    assert len(bucket) == 1 and _flag(bucket[0], "--role") == "roles/storage.objectAdmin"
+    assert "gs://code0-builds-ai-agent-boilerplate0" in bucket[0]
+    secrets = sorted(c.split()[3] for c in removals if c.startswith("gcloud secrets remove-"))
+    assert secrets == ["code0-claude-oauth-token", "code0-database-url"]
+    assert all(_flag(c, "--role") == "roles/secretmanager.secretAccessor"
+               for c in removals if c.startswith("gcloud secrets remove-"))
+    [tc] = [c for c in _commands(plan, "gcloud iam service-accounts add-iam-policy-binding ")
+            if "serviceAccountTokenCreator" in c]
+    assert tc.split()[4].startswith("code0-run@")         # the resource: code0-run itself …
+    assert _flag(tc, "--member").startswith("serviceAccount:code0-run@")   # … granted to itself
+    # tenant Claude logins: code0-run reads, adds and disables versions
+    tenant = [c for c in _commands(plan, "gcloud secrets add-iam-policy-binding code0-claude-token-smalltech ")]
+    assert {_flag(c, "--role") for c in tenant} == {"roles/secretmanager.secretAccessor",
+                                                    "roles/secretmanager.secretVersionAdder",
+                                                    "roles/secretmanager.secretVersionManager"}
+    service_secrets = {c.split()[3] for c in _commands(plan, "gcloud secrets add-iam-policy-binding ")
+                       if "serviceAccount:code0-run@" in c}
+    assert {"code0-github-token", "code0-mcp-token", "code0-database-url"} <= service_secrets
+    # the verify step lists the read-only checks the PENDING-DEPLOY gate runs
+    assert "gcloud storage buckets get-iam-policy gs://code0-builds-ai-agent-boilerplate0" in plan
+    assert "gcloud secrets get-iam-policy code0-database-url" in plan
+
+
+def test_tenants_are_configurable_and_validated(tmp_path):
+    res, calls = _run_script(tmp_path, "--only", "secrets,iam", env_extra={"TENANTS": "smalltech acme"})
+    assert res.returncode == 0 and calls == []
+    for t in ("smalltech", "acme"):
+        assert f"gcloud secrets create code0-claude-token-{t} " in res.stdout
+    res, _ = _run_script(tmp_path, env_extra={"TENANTS": "bad;name"})
+    assert res.returncode == 2 and "bad tenant name" in res.stderr
 
 
 def test_plan_never_enables_dev_login(plan):
@@ -306,6 +372,20 @@ SENTINEL_TOKEN = "SENTINELtok-ya29.abcdefghijklmnop"
 
 APPLY_STUB_GCLOUD = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_DIR/argv"
+case " $* " in
+  *" remove-iam-policy-binding "*)
+    if [ "${STUB_REMOVE_FAILS:-0}" = 1 ]; then
+      printf '%s\n' "${STUB_REMOVE_ERR:-ERROR: Policy binding with the specified principal, role, and condition not found!}" >&2
+      exit 1
+    fi ;;
+  *" get-iam-policy "*)
+    if [ -n "${STUB_POLICY_FAILS:-}" ]; then
+      case " $* " in *" $STUB_POLICY_FAILS "*)
+        echo "ERROR: (gcloud) PERMISSION_DENIED: Permission denied on resource" >&2; exit 1 ;; esac
+    fi
+    if [ -n "${STUB_POLICY_JSON:-}" ]; then printf '%s\n' "$STUB_POLICY_JSON"; else echo '{"bindings": []}'; fi
+    exit 0 ;;
+esac
 case "$1 $2 $3" in
   "config get-value project") echo "$STUB_PROJECT"; exit 0 ;;
   "secrets versions access") printf '%s' "$STUB_PW"; exit 0 ;;
@@ -420,3 +500,80 @@ def test_apply_refuses_multi_line_password(tmp_path):
         (tmp_path / f"ok{i}").mkdir()
         ok, _ = _run_apply(tmp_path / f"ok{i}", "--only", "database", STUB_PW=value)
         assert ok.returncode == 0, ok.stderr
+
+
+def test_apply_iam_removals_are_idempotent_and_job_needs_no_claude_token(tmp_path):
+    """A binding that is already gone is not an error; the B3 job deploys without the Claude secret."""
+    res, stub = _run_apply(tmp_path, "--only", "iam,job", STUB_REMOVE_FAILS="1",
+                           STUB_NO_VERSION="code0-claude-oauth-token")
+    assert res.returncode == 0, res.stdout + res.stderr
+    argv = (stub / "argv").read_text()
+    assert argv.count("remove-iam-policy-binding") == 3
+    assert "already removed" in res.stdout
+    assert "run jobs deploy code0-worker" in argv and "--clear-secrets" in argv
+
+
+def test_apply_iam_removal_permission_denied_aborts(tmp_path):
+    """Regression (4B audit B1): a removal that failed for any reason other than "binding not found"
+    used to be reported as "already removed". PERMISSION_DENIED must abort the deploy."""
+    res, stub = _run_apply(tmp_path, "--only", "iam,job", STUB_REMOVE_FAILS="1",
+                           STUB_REMOVE_ERR="ERROR: (gcloud.secrets.remove-iam-policy-binding) "
+                                           "PERMISSION_DENIED: Permission 'secretmanager.secrets."
+                                           "setIamPolicy' denied for resource")
+    assert res.returncode != 0
+    assert "already removed" not in res.stdout
+    assert "IAM binding removal failed" in res.stderr and "PERMISSION_DENIED" in res.stderr
+    argv = (stub / "argv").read_text()
+    assert argv.count("remove-iam-policy-binding") == 1      # stopped at the first failure
+    assert "run jobs deploy code0-worker" not in argv        # nothing after it ran
+
+
+@pytest.mark.parametrize("err", [
+    "ERROR: (gcloud.secrets.remove-iam-policy-binding) NOT_FOUND: Secret "
+    "[projects/870371939888/secrets/code0-database-url] not found or has no versions.",
+    "ERROR: (gcloud) There was a problem refreshing your current auth tokens: network unreachable",
+    "ERROR: (gcloud) The project property is set to the empty string, which is invalid.",
+])
+def test_apply_iam_removal_other_failures_abort(tmp_path, err):
+    """A missing resource (wrong project), a network or a config error is not "already removed"."""
+    res, _ = _run_apply(tmp_path, "--only", "iam", STUB_REMOVE_FAILS="1", STUB_REMOVE_ERR=err)
+    assert res.returncode != 0
+    assert "already removed" not in res.stdout
+    assert "IAM binding removal failed" in res.stderr
+
+
+def test_apply_iam_removal_binding_not_found_is_tolerated(tmp_path):
+    res, stub = _run_apply(tmp_path, "--only", "iam", STUB_REMOVE_FAILS="1",
+                           STUB_REMOVE_ERR="ERROR: Policy binding with the specified principal, role, "
+                                           "and condition not found!")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.stdout.count("already removed") == 3
+    assert (stub / "argv").read_text().count("remove-iam-policy-binding") == 3
+
+
+def test_apply_verify_ok_when_policies_are_clean(tmp_path):
+    res, stub = _run_apply(tmp_path, "--only", "verify")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.stdout.count("ok: no code0-worker member") == 3
+    assert (stub / "argv").read_text().count("get-iam-policy") == 3
+
+
+def test_apply_verify_unreadable_policy_is_a_failure_not_ok(tmp_path):
+    """Regression (4B audit B1): ``gcloud … get-iam-policy 2>/dev/null | grep -q`` printed "ok" when
+    gcloud itself failed. An unreadable policy is now reported as a failure and exits non-zero."""
+    res, _ = _run_apply(tmp_path, "--only", "verify", STUB_POLICY_FAILS="code0-database-url")
+    assert res.returncode != 0
+    assert "ok: no code0-worker member in: gcloud secrets get-iam-policy code0-database-url" \
+        not in res.stdout
+    assert "could not read the IAM policy" in res.stderr
+    assert "FAILED: unverified" in res.stdout
+    # the other two (readable, clean) policies are still checked and reported
+    assert res.stdout.count("ok: no code0-worker member") == 2
+
+
+def test_apply_verify_leftover_member_fails(tmp_path):
+    res, _ = _run_apply(tmp_path, "--only", "verify", STUB_POLICY_JSON=(
+        '{"bindings": [{"role": "roles/storage.objectAdmin", "members": '
+        '["serviceAccount:code0-worker@ai-agent-boilerplate0.iam.gserviceaccount.com"]}]}'))
+    assert res.returncode != 0
+    assert "still appears" in res.stdout and "ok: no code0-worker" not in res.stdout

@@ -121,9 +121,12 @@ def test_one_build_at_a_time_per_tenant_fifo(queued, dispatcher, runner):
     assert dispatcher.tick() == [first.id]
     b1 = load(first.id)
     assert b1.status == "running" and b1.runner_ref == "local:1000" and b1.started_at
-    token = runner.started[0][1]["CODE0_BUILD_TOKEN"]
-    assert len(token) >= 40 and b1.bridge_token_hash == queue.hash_token(token)
-    assert token not in (b1.bridge_token_hash or "")
+    from code0.builds import worker_ops
+
+    claim = runner.started[0][1]["CODE0_BUILD_CLAIM"]       # 4B: a one-time claim, no token
+    assert len(claim) >= 40 and b1.claim_hash == worker_ops.hash_claim(claim)
+    assert claim not in (b1.claim_hash or "") and b1.bridge_token_hash is None
+    assert runner.started[0][1]["CODE0_STORAGE"] == "service"
     # second stays queued at position 1 while the slot is held (running, waiting or paused)
     for status in ("running", "waiting", "paused"):
         with session_scope() as s:

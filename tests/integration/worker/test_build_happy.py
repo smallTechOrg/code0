@@ -1,5 +1,6 @@
-"""Happy path: the real worker drives the fake CLI replaying build_happy.jsonl, which creates the
-fixture FastAPI MVP + real commits in the workspace; the snapshot is verified for real."""
+"""Happy path: the real worker (a subprocess with no database access, over the internal API) drives
+the fake CLI replaying build_happy.jsonl, which creates the fixture FastAPI MVP + real commits in the
+workspace; the snapshot is uploaded through storage grants and verified for real."""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ import json
 
 import httpx
 
-from code0.storage import bundle_key, get_storage, state_key, stream_key
+from code0.storage import bundle_key, get_storage, state_key
 
 PRIVATE = ("SECRET-THINKING", "PRIVATE-NARRATION", "PRIVATE-FILE-CONTENT")
 
@@ -28,14 +29,15 @@ def _subsequence(needle, hay):
 
 
 def test_happy_build_succeeds_with_verified_demo(fake_claude, running_build, live_server, sign_in, h,
-                                                  settings, caplog):
+                                                  settings):
     live = live_server()
     fake_claude.use(h.STREAMS / "build_happy.jsonl")
     b, token = running_build()
 
     status = h.run_worker(b.id, token)
 
-    assert status == "succeeded"
+    assert status == "succeeded", h.last.output[-3000:]
+    assert h.last.returncode == 0
     row = h.build_row(b.id)
     assert row.status == "succeeded" and row.demo_status == "ready" and row.stage == "done"
     assert row.result_summary == "CODE0_DONE phase=1"
@@ -61,7 +63,7 @@ def test_happy_build_succeeds_with_verified_demo(fake_claude, running_build, liv
 
     # storage: every stream line verbatim, final bundle + state checkpoint
     storage = get_storage()
-    raw = storage.get_bytes(stream_key(b.id)).decode().splitlines()
+    raw = storage.read_log(b.id).decode().splitlines()
     assert raw[0].startswith('{"type": "system", "subtype": "init"')
     assert any("SECRET-THINKING" in line for line in raw)  # raw log keeps everything
     assert sum(1 for line in raw if '"type": "result"' in line) == 1
@@ -113,3 +115,24 @@ def test_workspace_repo_is_on_main_with_the_commits(fake_claude, running_build, 
     get_storage().get_file(bundle_key(b.id), tmp_path / "r.bundle")
     subprocess.run(["git", "clone", "-q", str(tmp_path / "r.bundle"), str(clone)], check=True)
     assert (clone / "code0.json").is_file()
+
+
+def test_worker_ran_without_database_or_claude_token(fake_claude, running_build, live_server, h):
+    """B3: the worker process had no DB URL / Claude token and reached its build only via the API."""
+    live_server()
+    fake_claude.use(h.STREAMS / "build_resume_ok.jsonl")
+    b, claim = running_build()
+    assert h.run_worker(b.id, claim, verify=h.VerifyStub([(True, None, "")])) == "succeeded"
+    out = h.last.output
+    for marker in ("CODE0_DATABASE_URL", "postgresql", "sqlalchemy"):
+        assert marker not in out, marker
+    claimed = h.last.log_events("worker_claimed")
+    assert claimed == []                                    # service-side log, not the worker's
+    calls = [rec for rec in h.last.log_events("claude_call")]
+    assert calls and calls[0]["kind"] == "build"
+    # the claim code was single use: redeeming it again is refused
+    import httpx
+
+    r = httpx.post(f"{h.harness.base_url}/internal/builds/{b.id}/claim",
+                   headers={"Authorization": f"Bearer {claim}"}, json={"execution": "local:1"})
+    assert r.status_code == 403

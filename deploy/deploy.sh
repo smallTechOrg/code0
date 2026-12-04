@@ -10,6 +10,9 @@
 # Human-only steps (the script never does them; see deploy/README.md):
 #   (a) the Claude token:  printf %s "$TOKEN" | gcloud secrets versions add code0-claude-oauth-token --data-file=-
 #   (b) register code0 as an OIDC client in Zer0 (redirect <PUBLIC_URL>/auth/zer0/callback).
+#   (c) Phase 4: the GitHub export token -> code0-github-token; tenant Claude logins from /settings.
+# Phase 4 (B3 worker isolation) is the default plan; B3=0 restores the Phase 2 job settings (rollback
+# to a Phase 3 image: IMAGE_TAG=<old> B3=0 deploy/deploy.sh --apply --only iam,job,service).
 # Every name below can be overridden from the environment, e.g. `PROJECT=x REGION=y deploy/deploy.sh`.
 # Never trace: secret values pass through this script (only ever on pipes/stdin, never on argv), and
 # `bash -x deploy.sh` would otherwise print them. Silenced so the `set +x` itself isn't traced.
@@ -52,6 +55,10 @@ JOB_CPU="${JOB_CPU:-2}"
 JOB_MEMORY="${JOB_MEMORY:-4Gi}"
 JOB_TASK_TIMEOUT="${JOB_TASK_TIMEOUT:-86400s}"       # 24 h: 6 h active cap + usage-limit pauses
 IMAGE_TAG="${IMAGE_TAG:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo manual)}"
+# Phase 4 B3 (spec/architecture.md -> "Phase 4 deploy plan"): the build job holds no secret, has no
+# VPC and its SA no role; the worker reaches only its own build through the service's internal API.
+B3="${B3:-1}"
+TENANTS="${TENANTS:-smalltech}"                      # one code0-claude-token-<tenant> secret each
 
 SERVICE_SA="${SERVICE_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 JOB_SA="${JOB_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
@@ -62,6 +69,9 @@ SECRET_ZER0="code0-zer0-client-secret"       # generated here; the same value is
 SECRET_SESSION="code0-session-secret"        # generated here
 SECRET_DB_PASSWORD="code0-db-password"       # generated here; the Cloud SQL user's password
 SECRET_DB_URL="code0-database-url"           # composed here from the password (CODE0_DATABASE_URL)
+SECRET_GITHUB="code0-github-token"           # Phase 4: HUMAN adds the value (GitHub export); service only
+SECRET_MCP="code0-mcp-token"                 # Phase 4: generated here; the bearer Zer0 sends to /mcp
+TENANT_SECRET_PREFIX="code0-claude-token-"   # Phase 4: per-tenant Claude login, set from /settings
 
 ALL_STEPS="apis registry bucket accounts secrets database iam image migrate job service verify"
 
@@ -82,6 +92,10 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; usage 2 ;;
   esac
   shift
+done
+case "$B3" in 0|1) ;; *) echo "B3 must be 0 or 1" >&2; exit 2 ;; esac
+for t in $TENANTS; do
+  [[ "$t" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "bad tenant name in TENANTS: $t" >&2; exit 2; }
 done
 if [ -n "$ONLY" ]; then
   for s in ${ONLY//,/ }; do
@@ -143,6 +157,37 @@ add_secret_value() {
 }
 
 random_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+
+# run_removal CMD…: an IAM binding removal. Idempotent: ONLY gcloud's "policy binding … not found"
+# answer (the binding is already gone) is tolerated. Any other failure — permission denied, a network
+# error, a missing secret/bucket, a wrong project — aborts the deploy with gcloud's error, so a removal
+# that did not happen can never pass for one that did. Dry-run prints it and calls nothing.
+run_removal() {
+  if [ "$APPLY" -eq 1 ]; then
+    printf '+ %s\n' "$(quote_cmd "$@")"
+    local err rc=0
+    err="$("$@" 2>&1 >/dev/null)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    fi
+    # gcloud's own wording for an absent binding: "Policy binding with the specified principal, role,
+    # and condition not found!". An API status (NOT_FOUND for a missing secret/bucket, i.e. a wrong
+    # project; PERMISSION_DENIED; …) is never this case, even though the command name says "binding".
+    if ! printf '%s\n' "$err" | grep -Eq 'NOT_FOUND|PERMISSION_DENIED|UNAUTHENTICATED|FAILED_PRECONDITION' \
+       && printf '%s\n' "$err" | grep -Eqi 'policy binding .*not (found|present)'; then
+      note "  (no such binding — already removed)"
+      return 0
+    fi
+    echo "ERROR: IAM binding removal failed (exit ${rc}): $(quote_cmd "$@")" >&2
+    printf '%s\n' "$err" | sed 's/^/  gcloud: /' >&2
+    echo "  The binding may still be in place; fix the cause and re-run: deploy/deploy.sh --apply --only iam" >&2
+    exit 1
+  else
+    printf '%s\n' "$(quote_cmd "$@")"
+  fi
+}
+
+tenant_secrets() { local t; for t in $TENANTS; do printf '%s%s\n' "$TENANT_SECRET_PREFIX" "$t"; done; }
 
 # A secret's latest value → stdout (APPLY only). Callers pipe it on; it is never put in a variable
 # that reaches argv.
@@ -214,14 +259,35 @@ COMMON_ENV=(
   "CODE0_ZER0_TENANT=${ZER0_TENANT}"
   "CODE0_LOG_LEVEL=INFO"
 )
-ENV_FLAG="$(join_by , "${COMMON_ENV[@]}")"
+SERVICE_ENV=("${COMMON_ENV[@]}")
 SERVICE_SECRETS="CLAUDE_CODE_OAUTH_TOKEN=${SECRET_CLAUDE}:latest,CODE0_ZER0_CLIENT_SECRET=${SECRET_ZER0}:latest,CODE0_SESSION_SECRET=${SECRET_SESSION}:latest,CODE0_DATABASE_URL=${SECRET_DB_URL}:latest"
-# The worker and the migrate job never sign cookies → no CODE0_SESSION_SECRET (code0.config process role).
-# The build session runs inside the worker container, so every secret here is reachable by it
-# (spec/architecture.md → Security → What a Cloud Run build session can reach).
-JOB_SECRETS="CLAUDE_CODE_OAUTH_TOKEN=${SECRET_CLAUDE}:latest,CODE0_DATABASE_URL=${SECRET_DB_URL}:latest"
 MIGRATE_SECRETS="CODE0_DATABASE_URL=${SECRET_DB_URL}:latest"
 VPC_FLAGS=(--network "$NETWORK" --subnet "$SUBNET" --vpc-egress private-ranges-only)
+if [ "$B3" -eq 1 ]; then
+  # Phase 4: the service signs the worker's storage URLs as itself (IAM signBlob), keeps the tenant
+  # Claude logins in Secret Manager, and alone holds the MCP bearer and the GitHub token.
+  SERVICE_ENV+=("CODE0_CREDENTIALS_STORE=secretmanager" "CODE0_SERVICE_ACCOUNT_EMAIL=${SERVICE_SA}")
+  SERVICE_SECRETS="${SERVICE_SECRETS},CODE0_MCP_TOKEN=${SECRET_MCP}:latest"
+  # The build job: no secret at all (the Claude env comes from the claim response), no DB, no
+  # bucket name, no Zer0 settings — CODE0_HARNESS_DIR is baked into the image. The runner adds the
+  # one-time CODE0_BUILD_CLAIM (+ CODE0_STORAGE=service) per execution.
+  JOB_ENV=("CODE0_ENV=production" "CODE0_STORAGE=service" "CODE0_INTERNAL_URL=${INTERNAL_URL}"
+           "CODE0_LOG_LEVEL=INFO")
+  JOB_SECRET_FLAGS=(--clear-secrets)
+  JOB_NETWORK_FLAGS=(--clear-network)                 # public egress only: nothing private to reach
+  MIGRATE_SA="$SERVICE_SA"                            # the DB URL is readable by code0-run only
+else
+  # Phase 2 job (rollback to a Phase 3 image): DB URL + Claude token mounted, Direct VPC egress.
+  # The build session runs inside the worker container, so every secret here is reachable by it
+  # (spec/architecture.md -> Security -> What a Cloud Run build session can reach).
+  JOB_ENV=("${COMMON_ENV[@]}")
+  JOB_SECRET_FLAGS=(--set-secrets "CLAUDE_CODE_OAUTH_TOKEN=${SECRET_CLAUDE}:latest,CODE0_DATABASE_URL=${SECRET_DB_URL}:latest")
+  JOB_NETWORK_FLAGS=("${VPC_FLAGS[@]}")
+  MIGRATE_SA="$JOB_SA"
+fi
+ENV_FLAG="$(join_by , "${SERVICE_ENV[@]}")"
+JOB_ENV_FLAG="$(join_by , "${JOB_ENV[@]}")"
+# The worker and the migrate job never sign cookies -> no CODE0_SESSION_SECRET (code0.config process role).
 
 if [ "$APPLY" -eq 1 ]; then
   note "APPLY mode: project=${PROJECT} region=${REGION} image=${IMAGE}"
@@ -275,11 +341,19 @@ fi
 # ---- 5. secrets (values never printed) ------------------------------------------------------------
 if want secrets; then
   step secrets
-  for s in "$SECRET_CLAUDE" "$SECRET_ZER0" "$SECRET_SESSION" "$SECRET_DB_PASSWORD" "$SECRET_DB_URL"; do
+  all_secrets=("$SECRET_CLAUDE" "$SECRET_ZER0" "$SECRET_SESSION" "$SECRET_DB_PASSWORD" "$SECRET_DB_URL")
+  if [ "$B3" -eq 1 ]; then
+    all_secrets+=("$SECRET_MCP" "$SECRET_GITHUB")
+    while IFS= read -r s; do all_secrets+=("$s"); done < <(tenant_secrets)
+  fi
+  for s in "${all_secrets[@]}"; do
     if ! exists gcloud secrets describe "$s" --project "$PROJECT"; then
       run gcloud secrets create "$s" --replication-policy automatic --project "$PROJECT"
     fi
   done
+  if [ "$B3" -eq 1 ] && ! secret_has_version "$SECRET_MCP"; then
+    random_hex 32 | add_secret_value "$SECRET_MCP" "generated: 32 random bytes, hex — the bearer for Zer0's MCP registration"
+  fi
   if ! secret_has_version "$SECRET_SESSION"; then
     random_hex 48 | add_secret_value "$SECRET_SESSION" "generated: 48 random bytes, hex"
   fi
@@ -300,6 +374,13 @@ if want secrets; then
   if ! secret_has_version "$SECRET_CLAUDE"; then
     note "HUMAN STEP (a): ${SECRET_CLAUDE} has no value yet. The owner runs 'claude setup-token' locally, then:"
     note "  printf %s \"\$TOKEN\" | gcloud secrets versions add ${SECRET_CLAUDE} --project ${PROJECT} --data-file=-"
+  fi
+  if [ "$B3" -eq 1 ]; then
+    if ! secret_has_version "$SECRET_GITHUB"; then
+      note "HUMAN STEP (c): ${SECRET_GITHUB} is empty — GitHub export stays off until a smallTechOrg owner adds"
+      note "  a fine-grained token: printf %s \"\$TOKEN\" | gcloud secrets versions add ${SECRET_GITHUB} --project ${PROJECT} --data-file=-"
+    fi
+    note "Tenant Claude logins (${TENANTS}): set from code0's /settings by a tenant admin (no value here)."
   fi
 fi
 
@@ -353,19 +434,44 @@ if want iam; then
   step iam
   # No roles/cloudsql.client: both connect over private IP with a password (direct TCP, no Cloud SQL
   # connector / Auth Proxy / IAM DB auth), which needs no Cloud SQL IAM permission at all.
-  for sa in "$SERVICE_SA" "$JOB_SA"; do
-    run gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" --member "serviceAccount:${sa}" \
-      --role roles/storage.objectAdmin
-  done
-  for s in "$SECRET_CLAUDE" "$SECRET_ZER0" "$SECRET_SESSION" "$SECRET_DB_URL"; do
+  run gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" --member "serviceAccount:${SERVICE_SA}" \
+    --role roles/storage.objectAdmin
+  service_secrets=("$SECRET_CLAUDE" "$SECRET_ZER0" "$SECRET_SESSION" "$SECRET_DB_URL")
+  [ "$B3" -eq 1 ] && service_secrets+=("$SECRET_GITHUB" "$SECRET_MCP")
+  for s in "${service_secrets[@]}"; do
     run gcloud secrets add-iam-policy-binding "$s" --member "serviceAccount:${SERVICE_SA}" \
       --role roles/secretmanager.secretAccessor --project "$PROJECT"
   done
-  # The job SA (the build session can use it via the metadata server): only what the worker needs.
-  for s in "$SECRET_CLAUDE" "$SECRET_DB_URL"; do
-    run gcloud secrets add-iam-policy-binding "$s" --member "serviceAccount:${JOB_SA}" \
-      --role roles/secretmanager.secretAccessor --project "$PROJECT"
-  done
+  if [ "$B3" -eq 1 ]; then
+    # Tenant Claude logins: the service reads them, adds a version on save and disables old ones.
+    while IFS= read -r s; do
+      for role in roles/secretmanager.secretAccessor roles/secretmanager.secretVersionAdder \
+                  roles/secretmanager.secretVersionManager; do
+        run gcloud secrets add-iam-policy-binding "$s" --member "serviceAccount:${SERVICE_SA}" \
+          --role "$role" --project "$PROJECT"
+      done
+    done < <(tenant_secrets)
+    # V4 signed URLs for the worker's storage grants: code0-run signs as itself through the IAM
+    # Credentials signBlob API (no key file) — TokenCreator on ITSELF only.
+    run gcloud iam service-accounts add-iam-policy-binding "$SERVICE_SA" --member "serviceAccount:${SERVICE_SA}" \
+      --role roles/iam.serviceAccountTokenCreator --project "$PROJECT"
+    # B3: the job SA keeps no role at all (the build session can use it via the metadata server).
+    # Removals are idempotent: a binding that is already gone is fine.
+    run_removal gcloud storage buckets remove-iam-policy-binding "gs://${BUCKET}" \
+      --member "serviceAccount:${JOB_SA}" --role roles/storage.objectAdmin
+    for s in "$SECRET_CLAUDE" "$SECRET_DB_URL"; do
+      run_removal gcloud secrets remove-iam-policy-binding "$s" --member "serviceAccount:${JOB_SA}" \
+        --role roles/secretmanager.secretAccessor --project "$PROJECT"
+    done
+  else
+    # Phase 2 (B3=0): the job SA reads the bucket and the two secrets the worker mounts.
+    run gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" --member "serviceAccount:${JOB_SA}" \
+      --role roles/storage.objectAdmin
+    for s in "$SECRET_CLAUDE" "$SECRET_DB_URL"; do
+      run gcloud secrets add-iam-policy-binding "$s" --member "serviceAccount:${JOB_SA}" \
+        --role roles/secretmanager.secretAccessor --project "$PROJECT"
+    done
+  fi
   # The service starts job executions as the job's SA → it must be able to act as that SA.
   run gcloud iam service-accounts add-iam-policy-binding "$JOB_SA" --member "serviceAccount:${SERVICE_SA}" \
     --role roles/iam.serviceAccountUser --project "$PROJECT"
@@ -395,8 +501,9 @@ require_claude_token() {
 # ---- 9. migrations: a one-off Cloud Run Job running `alembic upgrade head` -------------------------
 if want migrate; then
   step migrate
+  # Runs as code0-run under B3 (only the service SA may read the DB URL); needs the VPC for Cloud SQL.
   run gcloud run jobs deploy "$MIGRATE_JOB" --image "$IMAGE" --project "$PROJECT" --region "$REGION" \
-    --service-account "$JOB_SA" --command alembic --args upgrade,head \
+    --service-account "$MIGRATE_SA" --command alembic --args upgrade,head \
     --tasks 1 --max-retries 0 --task-timeout 600s --cpu 1 --memory 1Gi \
     "${VPC_FLAGS[@]}" --set-env-vars "CODE0_ENV=production" --set-secrets "$MIGRATE_SECRETS"
   run gcloud run jobs execute "$MIGRATE_JOB" --project "$PROJECT" --region "$REGION" --wait
@@ -405,12 +512,13 @@ fi
 # ---- 10. the build worker job ---------------------------------------------------------------------
 if want job; then
   step job
-  require_claude_token
+  [ "$B3" -eq 1 ] || require_claude_token
   # No args on the job itself: every execution gets `worker run <build_id>` from CloudRunJobRunner.
+  # B3: no secrets (--clear-secrets), no VPC (--clear-network), env without bucket/DB/Zer0 settings.
   run gcloud run jobs deploy "$JOB" --image "$IMAGE" --project "$PROJECT" --region "$REGION" \
     --service-account "$JOB_SA" --tasks 1 --max-retries 0 --task-timeout "$JOB_TASK_TIMEOUT" \
     --cpu "$JOB_CPU" --memory "$JOB_MEMORY" --execution-environment gen2 \
-    "${VPC_FLAGS[@]}" --set-env-vars "$ENV_FLAG" --set-secrets "$JOB_SECRETS"
+    "${JOB_NETWORK_FLAGS[@]}" --set-env-vars "$JOB_ENV_FLAG" "${JOB_SECRET_FLAGS[@]}"
   # The service may run (with arg overrides) and cancel executions of this job only…
   run gcloud run jobs add-iam-policy-binding "$JOB" --project "$PROJECT" --region "$REGION" \
     --member "serviceAccount:${SERVICE_SA}" --role roles/run.jobsExecutorWithOverrides
@@ -424,13 +532,21 @@ fi
 if want service; then
   step service
   require_claude_token
+  svc_secrets="$SERVICE_SECRETS"
+  if [ "$B3" -eq 1 ]; then
+    if [ "$APPLY" -eq 0 ] || secret_has_version "$SECRET_GITHUB"; then
+      svc_secrets="${svc_secrets},CODE0_GITHUB_TOKEN=${SECRET_GITHUB}:latest"
+    else
+      note "${SECRET_GITHUB} has no value yet: deploying without CODE0_GITHUB_TOKEN (export stays off)."
+    fi
+  fi
   # --allow-unauthenticated: code0 does its own auth (Zer0 OIDC); /internal/* uses per-build bearer
   # tokens; the worker's finished-nudge and the public /apps/<id>/ demos must reach it without IAM.
   run gcloud run deploy "$SERVICE" --image "$IMAGE" --project "$PROJECT" --region "$REGION" \
     --service-account "$SERVICE_SA" --port 8080 --cpu "$SERVICE_CPU" --memory "$SERVICE_MEMORY" \
     --min-instances 0 --max-instances "$SERVICE_MAX_INSTANCES" --concurrency "$SERVICE_CONCURRENCY" \
     --timeout "$SERVICE_TIMEOUT" --execution-environment gen2 --cpu-boost --allow-unauthenticated \
-    "${VPC_FLAGS[@]}" --set-env-vars "$ENV_FLAG" --set-secrets "$SERVICE_SECRETS"
+    "${VPC_FLAGS[@]}" --set-env-vars "$ENV_FLAG" --set-secrets "$svc_secrets"
 fi
 
 # ---- 12. verify (read-only) -----------------------------------------------------------------------
@@ -448,6 +564,35 @@ if want verify; then
     printf 'gcloud run services describe %s --project %s --region %s --format=value(status.url)\n' \
       "$SERVICE" "$PROJECT" "$REGION"
     printf 'curl -fsS %s/healthz\n' "$SERVICE_URL"
+  fi
+  if [ "$B3" -eq 1 ]; then
+    # B3: the job SA must appear in none of these policies. A policy that cannot be read is a failed
+    # check (never an "ok"): the step reports it and the script exits non-zero.
+    verify_failed=0
+    for pol in "storage buckets get-iam-policy gs://${BUCKET}" "secrets get-iam-policy ${SECRET_DB_URL}" \
+               "secrets get-iam-policy ${SECRET_CLAUDE}"; do
+      if [ "$APPLY" -eq 1 ]; then
+        policy_rc=0
+        # shellcheck disable=SC2086  # $pol is a fixed, space-separated gcloud subcommand
+        policy_json="$(gcloud $pol --project "$PROJECT" --format=json)" || policy_rc=$?
+        if [ "$policy_rc" -ne 0 ]; then
+          echo "ERROR: could not read the IAM policy (exit ${policy_rc}): gcloud ${pol} --project ${PROJECT}" >&2
+          note "FAILED: unverified — gcloud ${pol} did not answer"
+          verify_failed=1
+        elif printf '%s\n' "$policy_json" | grep -q "serviceAccount:${JOB_SA}"; then
+          note "WARNING: ${JOB_SA} still appears in: gcloud ${pol} — re-run --only iam"
+          verify_failed=1
+        else
+          note "ok: no ${JOB_SA_NAME} member in: gcloud ${pol}"
+        fi
+      else
+        printf 'gcloud %s --project %s   # must list no %s member\n' "$pol" "$PROJECT" "$JOB_SA"
+      fi
+    done
+    if [ "$verify_failed" -eq 1 ]; then
+      echo "ERROR: verify: the B3 IAM check did not pass (see above)." >&2
+      exit 1
+    fi
   fi
   note "HUMAN STEP (b): register in Zer0: ZER0_OIDC_CLIENTS += code0=${PUBLIC_URL}/auth/zer0/callback"
   note "  with the client secret from ${SECRET_ZER0} (deploy/README.md → Zer0 client registration)."

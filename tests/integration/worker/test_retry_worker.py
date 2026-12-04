@@ -1,8 +1,10 @@
 """Slice 3D — the worker's hint & retry path (spec/agent.md §4.7) with the fake CLI, real Postgres,
 real git, real LocalBucket storage and real session snapshots (``CLAUDE_CONFIG_DIR`` in tmp).
 
-Each test fails a build first through the real worker, retries it through ``queue.retry`` (or the API),
-dispatches it through the real ``Dispatcher`` (fake runner → the bridge token) and runs the worker again
+Each test fails a build first through the real worker (a DB-less subprocess over the internal API,
+slice 4B), retries it through ``queue.retry`` (or the API), dispatches it through the real
+``Dispatcher`` (fake runner → the one-time claim code; the claim hands the retry over and clears
+``retry_pending`` server-side) and runs the worker again
 — on a "new machine" (workspace and ``~/.claude`` projects wiped) unless the test is about the local
 workspace. The headline test does the whole thing across processes (LocalRunner + ``python -m
 code0.worker``) with the real demo check."""
@@ -24,14 +26,15 @@ BUILD_PHRASE = "code0 BUILD"
 
 
 class TokenRunner:
-    """Records the bridge token the dispatcher hands a worker; never starts a process."""
+    """Records the one-time claim code the dispatcher hands a worker; never starts a process."""
 
     def __init__(self):
         self.tokens: dict[str, str] = {}
         self.alive: set[str] = set()
 
     def start(self, build_id, env):
-        self.tokens[build_id] = env["CODE0_BUILD_TOKEN"]
+        assert env["CODE0_STORAGE"] == "service" and "CODE0_BUILD_TOKEN" not in env
+        self.tokens[build_id] = env["CODE0_BUILD_CLAIM"]
         ref = f"local:{4000 + len(self.tokens)}"
         self.alive.add(ref)
         return ref
@@ -58,11 +61,20 @@ def _retry(build_id, hint=HINT, name="Ana"):
 
 
 def _dispatch(build_id) -> str:
-    """The real dispatcher starts the retried build; returns the new bridge token."""
+    """The real dispatcher starts the retried build; returns the new one-time claim code."""
     from code0.builds import queue
+
+    from sqlalchemy import update
+
+    from code0.db.engine import session_scope
+    from code0.db.models import Build
 
     runner = TokenRunner()
     assert queue.Dispatcher(runner).dispatch() == [build_id]
+    # The worker the test then starts is "the execution": the claim only accepts an unset runner_ref
+    # or one naming the claiming process, and the fake runner never knew that process's pid.
+    with session_scope() as s:
+        s.execute(update(Build).where(Build.id == build_id).values(runner_ref=None))
     return runner.tokens[build_id]
 
 
@@ -77,9 +89,14 @@ def _hint_in_user_text(stdin: str) -> bool:
     return f"<user_text>{HINT}</user_text>" in stdin
 
 
-def _retry_calls(caplog):
-    return [r for r in caplog.records if r.getMessage() == "claude_call"
-            and getattr(r, "kind", None) == "retry"]
+def _retry_calls(h):
+    """``event=claude_call`` lines of kind ``retry`` in the last worker run's log."""
+    return [r for r in h.last.log_events("claude_call") if r.get("kind") == "retry"]
+
+
+def _mcp_token(ws) -> str:
+    mcp = json.loads((Path(ws) / ".code0" / "mcp.json").read_text())
+    return mcp["mcpServers"]["code0"]["env"]["CODE0_BUILD_TOKEN"]
 
 
 def _scenario(tmp_path, h, **calls) -> Path:
@@ -150,7 +167,7 @@ def test_blocked_build_retries_with_resume_and_hint_and_succeeds(fake_claude, ru
     assert "failed: The build agent got stuck: the brief requires a paid SMS gateway " \
            "(code0 failure kind: agent_blocked)" in stdin
     assert "scaffold: spec and skeleton" in stdin                       # the commit log
-    assert len(_retry_calls(caplog)) == 1                              # CLI call kind `retry`
+    assert len(_retry_calls(h)) == 1                              # CLI call kind `retry`
 
     # earlier commit intact underneath the retry's commit; restored on the new machine
     assert _git(ws, "log", "--format=%s").splitlines() == [
@@ -206,7 +223,7 @@ def test_crashed_build_retries_in_a_fresh_session_on_the_restored_repo(fake_clau
     assert stdin.index(BUILD_PHRASE) < stdin.index(RETRY_PHRASE)
     assert _hint_in_user_text(stdin) and "(code0 failure kind: crashed)" in stdin
     assert "scaffold: spec and skeleton" in stdin
-    assert len(_retry_calls(caplog)) == 1
+    assert len(_retry_calls(h)) == 1
     assert _git(ws, "log", "--format=%s").splitlines() == [
         "phase-1: todo MVP (with the hint applied)", "scaffold: spec and skeleton"]
     resumed = [e for e in h.build_events(b.id) if e["kind"] == "resumed"]
@@ -258,8 +275,10 @@ def test_failed_before_any_commit_retries_with_a_fresh_workspace(fake_claude, ru
     assert _hint_in_user_text(second["stdin"]) and "(no commits)" in second["stdin"]
     assert _git(ws, "log", "--format=%s").splitlines() == ["phase-1: todo MVP (with the hint applied)"]
     assert not (ws / "NOTES.md").exists()                              # a fresh, empty workspace
-    mcp = json.loads((ws / ".code0" / "mcp.json").read_text())
-    assert token2 in json.dumps(mcp) and token not in json.dumps(mcp)  # prepare rewrote .code0/
+    from code0.builds import queue
+
+    # prepare rewrote .code0/ with the token minted at this attempt's claim (now retired)
+    assert h.build_row(b.id).bridge_token_hash == queue.RETIRED_PREFIX + queue.hash_token(_mcp_token(ws))
     resumed = [e for e in h.build_events(b.id) if e["kind"] == "resumed"]
     assert resumed[-1]["detail"] == {"from": "retry", "retry": 1, "session": True, "commits": 0}
 
@@ -334,7 +353,7 @@ def test_resume_failing_before_init_falls_back_once_to_a_fresh_session(fake_clau
     assert "--resume" in resume["argv"] and _hint_in_user_text(resume["stdin"])
     assert "--resume" not in fresh["argv"]
     assert BUILD_PHRASE in fresh["stdin"] and _hint_in_user_text(fresh["stdin"])
-    assert len(_retry_calls(caplog)) == 2                              # both calls are kind `retry`
+    assert len(_retry_calls(h)) == 2                              # both calls are kind `retry`
     notes = [e for e in h.build_events(b.id) if e["kind"] == "note"
              and e["title"] == "Couldn't reopen the Claude session — continuing in a new one"]
     assert len(notes) == 1 and notes[0]["detail"] == {"from": "retry"}
@@ -380,7 +399,7 @@ async def test_api_retry_runs_in_a_new_worker_process_to_succeeded(fake_claude, 
     from code0.worker.workspace import workspace_dir
 
     monkeypatch.delenv("CODE0_WORKER_CMD", raising=False)
-    monkeypatch.setenv("CODE0_INTERNAL_URL", "http://127.0.0.1:9")   # never a dev server's nudge port
+    h.harness.ensure_server()   # the workers' internal API (a free port, never a dev server's 8001)
     fake_claude.use(h.STREAMS / "build_blocked.jsonl", resume=h.STREAMS / "retry_success.jsonl")
     e = sign_in("editor")
     b, token = running_build()

@@ -46,8 +46,10 @@ CANCEL_POLL_S = 2.0
 GROUP_POLL_S = 0.05
 HARNESS_PLUGIN = "zero-shot-harness"
 HARNESS_SLASH = "/zero-shot-harness:zero-shot-build"
-# ``event=claude_call`` kinds (spec/agent.md §10). Phase 3 adds ``retry`` (hint & retry, §4.7).
-CALL_KINDS = frozenset({"intake", "intake_repair", "build", "resume", "repair", "spike", "retry"})
+# ``event=claude_call`` kinds (spec/agent.md §10). Phase 3 adds ``retry`` (hint & retry, §4.7);
+# Phase 4 ``iterate`` (a revision's first call, §4.8) and ``credential_check`` (tenant "Test login").
+CALL_KINDS = frozenset({"intake", "intake_repair", "build", "resume", "repair", "spike", "retry",
+                        "iterate", "credential_check"})
 INTAKE_DISALLOWED = ("Bash Edit Write Read Glob Grep NotebookEdit WebFetch WebSearch Task "
                      "TodoWrite AskUserQuestion")
 
@@ -91,13 +93,22 @@ def _scrubbed(env: dict[str, str]) -> dict[str, str]:
 def child_env(tenant: str, settings: Settings | None = None,
               base: Mapping[str, str] | None = None,
               extra: Mapping[str, str] | None = None,
-              provider: ClaudeCredentialProvider | None = None) -> dict[str, str]:
+              provider: ClaudeCredentialProvider | None = None, *,
+              credential_env: Mapping[str, str] | None = None) -> dict[str, str]:
     """code0's env minus API-key vars and every ``CODE0_*`` var, + credential env (e.g.
-    ``CLAUDE_CODE_OAUTH_TOKEN``, the CLI's own auth) + MCP timeout + quiet flags."""
+    ``CLAUDE_CODE_OAUTH_TOKEN``, the CLI's own auth) + MCP timeout + quiet flags.
+
+    ``credential_env`` (Phase 4, slice 4B): the build worker passes the ``claude_env`` it got from its
+    claim (spec/agent.md §4.9) — the only way Claude credentials reach a worker — instead of reading a
+    provider. ``{}`` (locally: the logged-in CLI) adds nothing. Without it the provider is used
+    (intake and other service-side calls)."""
     settings = settings or get_settings()
-    provider = provider or OwnerLoginProvider(settings)
     env = _scrubbed(dict(os.environ if base is None else base))
-    env.update(provider.env_for(tenant))
+    if credential_env is not None:
+        env.update({k: str(v) for k, v in credential_env.items()})
+    else:
+        provider = provider or OwnerLoginProvider(settings)
+        env.update(provider.env_for(tenant))
     env["MCP_TOOL_TIMEOUT"] = str(mcp_tool_timeout_ms(settings))
     env["DISABLE_AUTOUPDATER"] = "1"
     env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"

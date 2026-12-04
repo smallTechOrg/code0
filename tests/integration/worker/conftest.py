@@ -1,5 +1,12 @@
-"""Fixtures for slice 1B: a live code0 server (real 1D internal API for the ask bridge), running
-builds with a real bridge token, and an in-process / subprocess worker driven by the fake CLI."""
+"""Fixtures for the worker integration tests: a live code0 service on a free port (the real internal
+API), running builds holding a one-time claim code, and the real worker as a **subprocess with no
+database access** (slice 4B, B3 gate item 2: no ``CODE0_DATABASE_URL`` / ``CODE0_TEST_DATABASE_URL`` /
+``CLAUDE_CODE_OAUTH_TOKEN`` in its env, ``CODE0_STORAGE=service``) driven by the fake CLI.
+
+``h.run_worker(build_id, claim, verify=…, wait=…)`` starts the live service if the test hasn't, runs
+the worker through ``tests/fixtures/worker_harness.py`` and returns ``BuildWorker.run()``'s result;
+in-process ``verify`` / ``wait`` callables are served back over a file RPC. ``h.last`` is the last
+run's ``RunResult`` (exit code, JSON log lines)."""
 
 from __future__ import annotations
 
@@ -18,6 +25,19 @@ from types import SimpleNamespace
 import pytest
 
 STREAMS = Path(__file__).resolve().parents[2] / "fixtures" / "streams"
+FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
+
+
+def _harness_module():
+    import importlib.util
+
+    name = "code0_tests_worker_harness"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, FIXTURES / "worker_harness.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
 
 
 def free_port() -> int:
@@ -72,6 +92,8 @@ def live_server(monkeypatch):
         servers.append(live)
         return live
 
+    _start.servers = servers  # type: ignore[attr-defined]
+    _start.url = f"http://127.0.0.1:{port}"  # type: ignore[attr-defined]
     yield _start
     for live in servers:
         live.stop()
@@ -79,19 +101,22 @@ def live_server(monkeypatch):
 
 @pytest.fixture
 def running_build(make_build):
-    """``running_build(**fields)`` → (build, raw bridge token), status running as the dispatcher leaves it."""
-    from code0.builds import queue
-    from code0.db.models import utcnow
+    """``running_build(**fields)`` → (build, one-time claim code), status running as the dispatcher
+    leaves it (the claim is redeemed by the worker for its bridge token)."""
+    from code0.builds import worker_ops
+    from code0.db.engine import session_scope
+    from code0.db.models import Build, utcnow
 
     def _make(**fields):
-        token = queue.new_bridge_token()
         now = utcnow()
         defaults = dict(status="running", title="Todo list", brief="A todo list: add, list, complete.",
                         phase1_path="add a todo and see it listed", assumptions=["single user"],
-                        bridge_token_hash=queue.hash_token(token), started_at=now, queued_at=now,
-                        heartbeat_at=now, stage="queued")
+                        started_at=now, queued_at=now, heartbeat_at=now, stage="queued")
         defaults.update(fields)
-        return make_build(idea="a todo list: an API and one page", **defaults), token
+        b = make_build(idea="a todo list: an API and one page", **defaults)
+        with session_scope() as s:
+            claim = worker_ops.issue_claim(s.get(Build, b.id))
+        return b, claim
 
     return _make
 
@@ -153,12 +178,6 @@ def build_events(build_id):
         return [events.to_dict(e) for e in events.since(s, build_id, 0)]
 
 
-def run_worker(build_id, token, **kwargs):
-    from code0.worker.session import BuildWorker
-
-    return BuildWorker(build_id, token, **kwargs).run()
-
-
 def pid_gone(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -168,15 +187,6 @@ def pid_gone(pid: int) -> bool:
         return False
     out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     return not out.stdout.strip() or out.stdout.strip().startswith("Z")
-
-
-def worker_subprocess(build_id: str, token: str) -> subprocess.Popen:
-    """``python -m code0.worker run <id>`` exactly as LocalRunner starts it (own process group)."""
-    env = {**os.environ, "CODE0_BUILD_TOKEN": token}
-    # The worker's finished nudge must never reach a dev server on the default port 8001.
-    env.setdefault("CODE0_INTERNAL_URL", "http://127.0.0.1:9")
-    return subprocess.Popen([sys.executable, "-m", "code0.worker", "run", build_id], env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def kill_group(proc: subprocess.Popen) -> None:
@@ -189,9 +199,39 @@ def kill_group(proc: subprocess.Popen) -> None:
 
 
 @pytest.fixture
-def h():
+def worker_harness(live_server, tmp_path):
+    """The subprocess worker runner; starts the live service on first use if the test hasn't."""
+    mod = _harness_module()
+    harness = mod.WorkerHarness(live_server.url, tmp_path / "worker-harness")
+
+    def ensure_server():
+        if not live_server.servers:
+            live_server()
+
+    harness.ensure_server = ensure_server
+    return harness
+
+
+@pytest.fixture
+def h(worker_harness):
     """Helpers (conftest modules can't be imported under --import-mode=importlib)."""
-    return SimpleNamespace(
+    mod = _harness_module()
+
+    def run_worker(build_id, claim=None, **kwargs):
+        worker_harness.ensure_server()
+        status = worker_harness.run(build_id, claim, **kwargs)
+        ns.last = worker_harness.last
+        return status
+
+    def worker_subprocess(build_id: str, claim: str | None = None) -> subprocess.Popen:
+        """The real worker as LocalRunner starts it (own process group, scrubbed env)."""
+        worker_harness.ensure_server()
+        return worker_harness.start(build_id, claim)
+
+    ns = SimpleNamespace(
         STREAMS=STREAMS, wait_for=wait_for, VerifyStub=VerifyStub, WaitRecorder=WaitRecorder,
         build_row=build_row, build_events=build_events, run_worker=run_worker, pid_gone=pid_gone,
-        worker_subprocess=worker_subprocess, kill_group=kill_group, json=json, shlex=shlex)
+        worker_subprocess=worker_subprocess, kill_group=kill_group, json=json, shlex=shlex,
+        issue_claim=mod.issue_claim, kill_cli_groups=mod.kill_cli_groups, last=None,
+        harness=worker_harness)
+    return ns

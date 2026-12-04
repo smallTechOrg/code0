@@ -1,5 +1,6 @@
-"""The worker as a real process: cancel, SIGTERM, and the full dispatcher → LocalRunner → worker →
-fake CLI → ask bridge → answer → verified demo path."""
+"""The worker as a real process (no database access, over the internal API): cancel, SIGTERM, and
+the full dispatcher → LocalRunner → worker (claim) → fake CLI → ask bridge → answer → verified demo
+path."""
 
 from __future__ import annotations
 
@@ -124,9 +125,14 @@ def test_dispatcher_runs_the_real_worker_end_to_end(fake_claude, queued_build_1b
         log = (h.build_row and __import__("code0.builds.runner", fromlist=["x"]).worker_log_path(b.id))
         lines = [json.loads(ln) for ln in log.read_text().splitlines() if ln.startswith("{")]
         events = {ln["event"] for ln in lines}
-        assert {"claude_call", "highlight"} <= events
+        assert "claude_call" in events
+        assert "highlight" not in events          # B3: the service appends (and logs) highlights
+        assert not any("sig=" in ln or "X-Goog-Signature" in ln for ln in log.read_text().splitlines())
         call = next(ln for ln in lines if ln["event"] == "claude_call")
         assert call["kind"] == "build" and call["is_error"] is False
+        # B3: the real `python -m code0.worker` got no DB URL and no Claude token from LocalRunner
+        text = log.read_text()
+        assert "postgresql" not in text and "CODE0_DATABASE_URL" not in text
     finally:
         # a failing step must not orphan the worker or its fake CLI (cf. test_resume.py)
         from code0.builds.runner import get_runner

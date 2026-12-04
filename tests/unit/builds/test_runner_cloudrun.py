@@ -79,7 +79,9 @@ def finished():
 def test_start_request_shape_and_ref():
     jobs = FakeJobs(op())
     r = CloudRunJobRunner(settings(), jobs_client=jobs, executions_client=FakeExecutions())
-    ref = r.start("b_abcdefghij", {"CODE0_BUILD_TOKEN": TOKEN, "EXTRA": "1"})
+    ref = r.start("b_abcdefghij", {"CODE0_BUILD_TOKEN": TOKEN, "EXTRA": "1",
+                                   "CODE0_BUILD_CLAIM": "one-time", "CODE0_DATABASE_URL": "pg://x",
+                                   "CLAUDE_CODE_OAUTH_TOKEN": "oauth"})
     assert ref == f"cloudrun:{EXEC}"
     [call] = jobs.calls
     req = call["request"]
@@ -87,8 +89,11 @@ def test_start_request_shape_and_ref():
     [co] = req.overrides.container_overrides
     assert list(co.args) == ["worker", "run", "b_abcdefghij"]
     env = {e.name: e.value for e in co.env}
-    assert env == {"EXTRA": "1", "CODE0_BUILD_TOKEN_SOURCE": "mint"}
-    assert TOKEN not in str(req)  # the raw token never lands in the execution spec
+    # 4B: the dispatcher's env (the one-time claim…) is forwarded; a token, the DB URL or a Claude
+    # token never land in the execution spec, even if passed
+    assert env == {"EXTRA": "1", "CODE0_BUILD_CLAIM": "one-time"}
+    for secret in (TOKEN, "pg://x", "oauth"):
+        assert secret not in str(req)
     assert req.overrides.task_count == 1
     assert req.overrides.timeout.total_seconds() == 7200
     assert call["timeout"] == r.request_timeout_s

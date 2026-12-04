@@ -10,6 +10,13 @@ The default ``CODE0_WORKER_CMD`` is ``"<sys.executable> -m code0.worker"``; test
 the whole tree down (the worker, its Claude CLI and anything that started): SIGTERM to the group,
 SIGKILL after 5 s.
 
+Phase 4 (slice 4B, B3): the worker's env is the server's env **minus** every secret and the database
+URLs (``WORKER_ENV_STRIPPED``: ``CODE0_DATABASE_URL``, ``CODE0_TEST_DATABASE_URL``,
+``CODE0_SESSION_SECRET``, ``CODE0_ZER0_CLIENT_SECRET``, ``CODE0_GITHUB_TOKEN``, ``CODE0_MCP_TOKEN``,
+``CODE0_CREDENTIALS_KEY``, ``CLAUDE_CODE_OAUTH_TOKEN``) plus what the dispatcher passes
+(``CODE0_BUILD_CLAIM``, ``CODE0_STORAGE=service``, ``CODE0_INTERNAL_URL``) — so local runs prove the
+same isolation as the Cloud Run job: the worker reaches its build only through the internal API.
+
 ``runner_ref`` is ``"local:<pid>"``. Workers outlive a server restart (own session); a restarted
 server can still probe and stop them by pid (``is_alive`` / ``stop`` work for foreign pids too).
 ``CloudRunJobRunner`` (``runner_cloudrun.py``, ``CODE0_RUNNER=cloudrun``) implements the same protocol.
@@ -33,6 +40,18 @@ log = get_logger("code0.runner")
 
 STOP_GRACE_S = 5.0
 _POLL_S = 0.05
+# Never handed to a worker process (spec/architecture.md → "Worker isolation (B3)").
+WORKER_ENV_STRIPPED = ("CODE0_DATABASE_URL", "CODE0_TEST_DATABASE_URL", "CODE0_SESSION_SECRET",
+                       "CODE0_ZER0_CLIENT_SECRET", "CODE0_GITHUB_TOKEN", "CODE0_MCP_TOKEN",
+                       "CODE0_CREDENTIALS_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+                       "CODE0_BUILD_TOKEN", "CODE0_BUILD_TOKEN_SOURCE")
+
+
+def worker_env(base: dict[str, str], env: dict[str, str]) -> dict[str, str]:
+    """``base`` minus ``WORKER_ENV_STRIPPED`` (also never re-added through ``env``), plus ``env``."""
+    out = {k: v for k, v in base.items() if k not in WORKER_ENV_STRIPPED}
+    out.update({k: v for k, v in env.items() if k not in WORKER_ENV_STRIPPED})
+    return out
 
 
 class RunnerError(RuntimeError):
@@ -79,7 +98,7 @@ class LocalRunner:
         argv = worker_argv(build_id, self.settings)
         log_path = worker_log_path(build_id, self.settings)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        child_env = {**os.environ, **env}
+        child_env = worker_env(dict(os.environ), env)
         try:
             with open(log_path, "ab") as out:
                 proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out,

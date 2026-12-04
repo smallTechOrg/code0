@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shlex
 import sys
@@ -19,9 +18,13 @@ def test_default_worker_cmd_is_python_m_code0_worker(monkeypatch):
     assert worker_argv("b_abcdefghij") == [sys.executable, "-m", "code0.worker", "run", "b_abcdefghij"]
 
 
-def test_start_spawns_exact_command_in_own_group_with_token_and_log(stub_worker, h):
+def test_start_spawns_exact_command_in_own_group_with_claim_and_log(stub_worker, h, monkeypatch):
+    # B3 (slice 4B): the worker gets the claim + CODE0_STORAGE=service, never a DB URL or a secret
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sentinel-oauth")
+    monkeypatch.setenv("CODE0_GITHUB_TOKEN", "sentinel-gh")
     runner = LocalRunner()
-    ref = runner.start("b_aaaaaaaaaa", {"CODE0_BUILD_TOKEN": "tok-123"})
+    ref = runner.start("b_aaaaaaaaaa", {"CODE0_BUILD_CLAIM": "", "CODE0_STORAGE": "service",
+                                        "CODE0_BUILD_TOKEN": "tok-123"})
     try:
         pid = parse_ref(ref)
         rec = h.wait_for(lambda: stub_worker.record("b_aaaaaaaaaa").get("pid") and
@@ -29,7 +32,9 @@ def test_start_spawns_exact_command_in_own_group_with_token_and_log(stub_worker,
         expected = shlex.split(get_settings().worker_cmd) + ["run", "b_aaaaaaaaaa"]
         assert rec["argv"] == expected[1:]  # sys.argv of the script = argv minus the interpreter
         assert rec["pid"] == pid and rec["pgid"] == pid  # its own process group
-        assert rec["token_sha256"] == hashlib.sha256(b"tok-123").hexdigest()
+        assert rec["env_db"] == [] and rec["env_storage"] == "service"   # no DB URL reaches a worker
+        assert rec["env_secrets"] == []                                   # …and no secret
+        assert "token_sha256" not in rec                                  # a legacy token is dropped
         assert rec["cwd"] == os.getcwd()
         assert worker_log_path("b_aaaaaaaaaa").exists()
         assert runner.is_alive(ref)
@@ -101,3 +106,15 @@ def test_reused_pid_that_is_not_a_group_leader_is_never_killed(h):
     finally:
         stranger.kill()
         stranger.wait(timeout=5)
+
+
+def test_worker_env_strips_every_secret_and_database_url():
+    from code0.builds.runner import WORKER_ENV_STRIPPED, worker_env
+
+    base = {k: "secret" for k in WORKER_ENV_STRIPPED} | {"PATH": "/bin", "CODE0_DATA_DIR": "/d"}
+    env = worker_env(base, {"CODE0_BUILD_CLAIM": "c", "CODE0_DATABASE_URL": "postgresql://x"})
+    assert env == {"PATH": "/bin", "CODE0_DATA_DIR": "/d", "CODE0_BUILD_CLAIM": "c"}
+    for k in ("CODE0_DATABASE_URL", "CODE0_TEST_DATABASE_URL", "CODE0_SESSION_SECRET",
+              "CODE0_ZER0_CLIENT_SECRET", "CODE0_GITHUB_TOKEN", "CODE0_MCP_TOKEN",
+              "CODE0_CREDENTIALS_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        assert k in WORKER_ENV_STRIPPED

@@ -34,9 +34,9 @@ def _tool_result(raw_lines):
 
 
 def _raw(build_id):
-    from code0.storage import get_storage, stream_key
+    from code0.storage import get_storage
 
-    return get_storage().get_bytes(stream_key(build_id)).decode().splitlines()
+    return get_storage().read_log(build_id).decode().splitlines()
 
 
 def test_question_answered_in_the_ui_flows_back_to_the_agent(fake_claude, running_build, live_server,
@@ -96,7 +96,9 @@ def test_unanswered_question_times_out_to_the_defaults(fake_claude, running_buil
 
 
 def test_bridge_returns_defaults_when_code0_is_unreachable(fake_claude, running_build, monkeypatch, h):
-    """No server listening: the bridge retries until deadline + grace, then answers with the defaults."""
+    """No server listening at the bridge's URL: the bridge retries until deadline + grace, then answers
+    with the defaults. (The worker itself reaches the live service; the service hands the bridge the
+    unreachable ``CODE0_INTERNAL_URL`` through the claim config.)"""
     from code0.config import reset_settings
 
     monkeypatch.setenv("CODE0_INTERNAL_URL", "http://127.0.0.1:9")  # nothing listens on port 9

@@ -13,6 +13,9 @@ What gets deployed, in project `ai-agent-boilerplate0`, region `us-central1`:
 | Secrets | `code0-claude-oauth-token`, `code0-zer0-client-secret`, `code0-session-secret`, `code0-db-password`, `code0-database-url` | values never printed |
 | Cloud SQL | database `code0` + user `code0` on the **existing** instance `ai-agent-db` | private IP only, reached by Direct VPC egress |
 
+> **Phase 4 (B3 worker isolation) is the default plan** — see [Phase 4 — worker isolation](#phase-4--worker-isolation-b3)
+> below. The table above describes the Phase 2 layout; the job and its service account changed.
+
 `deploy/deploy.sh` is **dry-run by default**: it prints every `gcloud` command and runs none (it does not
 even call `gcloud` to look things up). Only `deploy/deploy.sh --apply` changes anything; re-running it is
 safe (each create is guarded by a describe; deploys and IAM bindings are idempotent).
@@ -132,6 +135,75 @@ safe (each create is guarded by a describe; deploys and IAM bindings are idempot
 
 6. **Sign in** at the service URL with Google via Zer0, start a build, close the laptop.
 
+## Phase 4 — worker isolation (B3)
+
+From Phase 4 (slice 4B) the build worker holds **no database credentials and no secrets**. It talks only
+to the service's internal API with a per-build bridge token, which it gets by redeeming a one-time
+claim code (15-minute expiry, stored hashed) that the dispatcher passes in the execution's overrides
+(`CODE0_BUILD_CLAIM`). It reads and writes only its own build's `builds/<id>/` objects, through
+short-lived (15 min) V4 signed URLs the service issues. The Claude login reaches it only in the claim
+response. See `spec/architecture.md` → "Worker isolation (B3)" and "Phase 4 deploy plan".
+
+What `deploy.sh` now plans (dry-run shows exactly this; `B3=0` restores the Phase 2 job for a rollback):
+
+| Resource | Phase 2 | Phase 4 (default) |
+|---|---|---|
+| Job `code0-worker` secrets | Claude token, DB URL | **none** (`--clear-secrets`) |
+| Job `code0-worker` network | Direct VPC egress (private ranges) | **none** (`--clear-network`): public egress only |
+| Job `code0-worker` env | the service's env (bucket, Zer0, …) | `CODE0_ENV=production`, `CODE0_STORAGE=service`, `CODE0_INTERNAL_URL`, `CODE0_LOG_LEVEL` (+ `CODE0_HARNESS_DIR` baked in) |
+| SA `code0-worker` | `storage.objectAdmin` on the bucket; `secretAccessor` on the two secrets | **no roles** — step `iam` removes the three bindings (idempotent: an already-removed binding is fine). It stays the job's identity |
+| SA `code0-run` | bucket, its secrets, run roles on the job, `serviceAccountUser` on `code0-worker` | unchanged **plus** `roles/iam.serviceAccountTokenCreator` **on itself** (IAM `signBlob` for the signed URLs; no key file); `secretAccessor` on `code0-github-token`, `code0-mcp-token`; `secretAccessor` + `secretVersionAdder` + `secretVersionManager` on each `code0-claude-token-<tenant>` |
+| Service `code0` | session secret, Zer0 secret, DB URL, Claude token | + `CODE0_MCP_TOKEN` ← `code0-mcp-token`, `CODE0_GITHUB_TOKEN` ← `code0-github-token` (mounted once it has a value); env `CODE0_CREDENTIALS_STORE=secretmanager`, `CODE0_SERVICE_ACCOUNT_EMAIL=code0-run@…` |
+| New secrets (step `secrets`) | — | `code0-mcp-token` (generated, 64 hex), `code0-github-token` (empty — HUMAN STEP (c)), `code0-claude-token-<tenant>` per tenant in `TENANTS` (default `smalltech`; empty — set from `/settings`) |
+| Migrate job `code0-migrate` | runs as `code0-worker` | runs as **`code0-run`** (the only SA that may read `code0-database-url`); keeps the VPC for Cloud SQL |
+
+**Apply it (PENDING-DEPLOY)** — new image, migration `0004_living_projects`, then the new IAM/job/service:
+
+```sh
+deploy/deploy.sh                                    # review the plan first (runs no gcloud)
+deploy/deploy.sh --apply --only secrets,image,migrate
+deploy/deploy.sh --apply --only iam,job,service,verify
+```
+
+The `iam` step's removals of the old `code0-worker` bindings tolerate only gcloud's "policy binding …
+not found" answer (already removed); any other failure (permission denied, network, a missing secret or
+bucket — e.g. a wrong project) stops the script with gcloud's error.
+
+**Verify** (the `verify` step prints/runs these; each must list **no** `code0-worker` member). A policy
+that cannot be read, or that still lists the member, fails the step (non-zero exit) — never an "ok":
+
+```sh
+gcloud storage buckets get-iam-policy gs://code0-builds-ai-agent-boilerplate0
+gcloud secrets get-iam-policy code0-database-url --project ai-agent-boilerplate0
+gcloud secrets get-iam-policy code0-claude-oauth-token --project ai-agent-boilerplate0
+```
+
+then re-run the Phase 2 deployed e2e (`tests/e2e/test_real_build.py` with `CODE0_E2E_BASE_URL` +
+`CODE0_E2E_SESSION_COOKIE`, below).
+
+**Rollback to a Phase 3 image** (its worker still needs the DB and the bucket):
+
+```sh
+IMAGE_TAG=<phase-3-git-sha> B3=0 deploy/deploy.sh --apply --only iam,job,service
+```
+
+`B3=0` re-grants the job SA its Phase 2 bindings, mounts the two secrets on the job again and puts it back
+on the VPC. Caution: a Phase 3 image cannot create builds on the `0004` schema (`builds.root_build_id`
+is `NOT NULL` without a server default) — a full rollback also needs a deliberate
+`alembic downgrade 0003_away_mode` through the migrate job (it drops the Phase 4 columns and tables).
+
+**What a build session can still reach after B3 (PENDING-HUMAN: the owner accepts this):** its own
+build's bridge token (it is in `.code0/mcp.json` anyway) and therefore its own build's internal API and
+`builds/<id>/` objects; its tenant's Claude token (inherent: the CLI needs it); the job SA's metadata
+token (no roles at all); the public internet. Through its own build's API it can also report its
+tenant's Claude status as `limited` (or pause its build), which holds back that tenant's queue — bounded:
+the service clamps any reported reset / pause-until time to at most now + 8 days (a `limited` report
+without a time to now + 5 h; a past time to now), so it can never halt the tenant's dispatch
+indefinitely. Its writes stop as soon as the build stops holding its slot (a build re-queued for resume
+also loses its token), and each stored object is capped at 2 GiB. It cannot reach the database, other
+builds' objects, the session secret, the Zer0 secret, the GitHub token, the MCP token or other
+tenants' Claude logins.
+
 ## PENDING-DEPLOY gates (Phase 2 gate, run after steps 1–6)
 
 1. **Deployed real build.** Sign in as the dedicated editor account in a browser, copy the
@@ -183,7 +255,7 @@ Builds also use the owner's **Claude Pro** quota (not billed here).
 # previous service revision
 gcloud run revisions list --service code0 --region us-central1 --project ai-agent-boilerplate0
 gcloud run services update-traffic code0 --to-revisions <previous-revision>=100 --region us-central1 --project ai-agent-boilerplate0
-# previous image for job + service
+# previous image for job + service (a Phase 3 image also needs B3=0 — see "Phase 4 — worker isolation")
 IMAGE_TAG=<previous-git-sha> deploy/deploy.sh --apply --only job,service
 ```
 
@@ -198,7 +270,8 @@ gcloud run services delete code0 --region $R --project $P --quiet
 gcloud run jobs delete code0-worker --region $R --project $P --quiet
 gcloud run jobs delete code0-migrate --region $R --project $P --quiet
 gcloud storage rm -r gs://code0-builds-ai-agent-boilerplate0
-for s in code0-claude-oauth-token code0-zer0-client-secret code0-session-secret code0-db-password code0-database-url; do
+for s in code0-claude-oauth-token code0-zer0-client-secret code0-session-secret code0-db-password code0-database-url \
+         code0-mcp-token code0-github-token code0-claude-token-smalltech; do
   gcloud secrets delete $s --project $P --quiet; done
 gcloud sql users delete code0 --instance ai-agent-db --project $P --quiet
 gcloud sql databases delete code0 --instance ai-agent-db --project $P --quiet
@@ -228,7 +301,8 @@ Then remove the `code0` client from Zer0 (`ZER0_OIDC_CLIENTS` / `/admin/clients`
   generating a password that would not match.
 - **No `roles/cloudsql.client`:** the service and job reach the private IP over direct TCP with a password;
   that needs no Cloud SQL IAM role (only the connector / Auth Proxy / IAM DB auth would).
-- **Security — what a build session can reach on Cloud Run (read this before granting anything).** The
+- **Security — what a build session could reach on Cloud Run in Phase 2 (`B3=0`).** Superseded by
+  Phase 4 B3 (above): the job now has no secrets, no VPC and its SA no role. The Phase 2 text: The
   Claude session runs `bypassPermissions` as the worker's uid in the job container. Removing `CODE0_*`
   from the CLI's env does **not** protect anything there: the session can read the worker process's
   environment and call the metadata server as the job SA. It can therefore reach: the Claude token
