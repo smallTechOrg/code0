@@ -1,4 +1,5 @@
-// code0 shared helpers: api() with CSRF + 401 redirect, safe DOM builder, formatting, header.
+// code0 shared helpers: api() with CSRF + 401 redirect, safe DOM builder, formatting, header
+// (Phase 4: the admins-only Settings link; no labelled stubs remain).
 // Every piece of server text is rendered with textContent (via el()) — never innerHTML.
 (function () {
   "use strict";
@@ -75,17 +76,6 @@
   }
 
   function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
-
-  function stubChip() { return el("span", { class: "chip-stub", text: "Coming in a later phase" }); }
-
-  // A visible, disabled, clearly-labelled control for a later phase.
-  function stubButton(label, testid) {
-    return el("span", { class: "stub-wrap" }, [
-      el("button", { type: "button", class: "btn stub", disabled: true, "aria-disabled": "true",
-                     testid: testid, title: "Coming in a later phase", text: label }),
-      stubChip(),
-    ]);
-  }
 
   function parseTime(iso) { return iso ? new Date(iso).getTime() : null; }
 
@@ -198,11 +188,9 @@
       el("span", { text: me.user.name || me.user.email }),
       el("span", { class: "muted small", text: " · " + me.role + (me.dev ? " (dev)" : "") }),
     ]));
-    bar.appendChild(el("span", { class: "stub-wrap" }, [
-      el("a", { class: "stub-link stub", testid: "stub-settings", "aria-disabled": "true", role: "link",
-                title: "Claude account: smallTech owner's Claude Pro", text: "Settings" }),
-      stubChip(),
-    ]));
+    // Phase 4: tenant settings (the team's Claude login) — admins only; others see no link.
+    if (isAdmin()) bar.appendChild(el("a", { href: "/settings", class: "btn btn-link", testid: "settings-link",
+                                             text: "Settings" }));
     bar.appendChild(logout);
     refreshClaude(pill);
     setInterval(function () { refreshClaude(pill); }, 30000);
@@ -217,7 +205,7 @@
   }
 
   window.code0 = {
-    state: state, api: api, el: el, clear: clear, stubChip: stubChip, stubButton: stubButton,
+    state: state, api: api, el: el, clear: clear,
     parseTime: parseTime, fmtClock: fmtClock, fmtDuration: fmtDuration, fmtAgo: fmtAgo,
     statusInfo: statusInfo, stageLabel: stageLabel, isTerminal: isTerminal, isEditor: isEditor,
     isAdmin: isAdmin, fmtMinutes: fmtMinutes, ANSWER_TIMEOUT_CHOICES: ANSWER_TIMEOUT_CHOICES,

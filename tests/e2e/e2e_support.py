@@ -351,3 +351,195 @@ def load_fake_notify():
         sys.modules[name] = module
         spec.loader.exec_module(module)
     return sys.modules[name]
+
+
+# ---- Phase 4 (slice 4G) -------------------------------------------------------------------------------
+
+WORKER_PROBE = Path(__file__).resolve().parent / "worker_env_probe.py"
+# What a B3 worker must never hold (spec/architecture.md → "Worker isolation (B3)").
+WORKER_FORBIDDEN_ENV = ("CODE0_DATABASE_URL", "CODE0_TEST_DATABASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
+                        "CODE0_SESSION_SECRET", "CODE0_GITHUB_TOKEN", "CODE0_MCP_TOKEN",
+                        "CODE0_CREDENTIALS_KEY", "CODE0_ZER0_CLIENT_SECRET")
+GIT_ENV = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+           "GIT_AUTHOR_NAME": "Dev", "GIT_AUTHOR_EMAIL": "dev@example.com",
+           "GIT_COMMITTER_NAME": "Dev", "GIT_COMMITTER_EMAIL": "dev@example.com",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def worker_probe_env(probe_file: Path) -> dict[str, str]:
+    """Server env overrides that start every worker through ``worker_env_probe.py``."""
+    import shlex
+
+    return {"CODE0_WORKER_CMD": f"{shlex.quote(sys.executable)} {shlex.quote(str(WORKER_PROBE))}",
+            "CODE0_E2E_WORKER_PROBE": str(probe_file)}
+
+
+def read_worker_probe(probe_file: Path, build_id: str) -> list[dict]:
+    """The probe lines recorded for ``build_id`` (one per worker start)."""
+    import json
+
+    if not probe_file.exists():
+        return []
+    out = []
+    for line in probe_file.read_text().splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and build_id in (rec.get("argv") or []):
+            out.append(rec)
+    return out
+
+
+def b3_violations(record: dict) -> list[str]:
+    """Why a worker probe record breaks B3 (``[]`` = isolated): a forbidden variable is present, the
+    storage isn't ``service``, or there is no claim code."""
+    present = set(record.get("present") or [])
+    bad = [f"{k} in the worker env" for k in WORKER_FORBIDDEN_ENV if k in present]
+    if record.get("storage") != "service":
+        bad.append(f"CODE0_STORAGE={record.get('storage')!r} (want 'service')")
+    if "CODE0_BUILD_CLAIM" not in present:
+        bad.append("no CODE0_BUILD_CLAIM")
+    return bad
+
+
+def git(cwd, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def fixture_bundle(work_dir: Path, fixture: str = "mvp_fastapi",
+                   message: str = "the hand-written app") -> tuple[Path, str]:
+    """``tests/fixtures/<fixture>`` as a one-commit git repo on ``main`` → (bundle path, HEAD sha)."""
+    import shutil
+
+    repo = work_dir / f"{fixture}-repo"
+    shutil.copytree(FIXTURES / fixture, repo, ignore=shutil.ignore_patterns("__pycache__", ".venv"))
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", message)
+    head = git(repo, "rev-parse", "HEAD")
+    bundle = work_dir / f"{fixture}.bundle"
+    git(repo, "bundle", "create", str(bundle), "--all")
+    return bundle, head
+
+
+def seed_iterate_parent(url: str, data_dir: Path, email: str, work_dir: Path, *,
+                        fixture: str = "mvp_fastapi", title: str = "Fixture FastAPI MVP",
+                        idea: str = "a small hand-written FastAPI app with a home page") -> dict:
+    """Phase 4 gate step 4's parent, SEEDED (no build spent): ``tests/fixtures/<fixture>`` as a one-commit
+    repo whose bundle is stored as ``builds/<id>/repo.bundle`` in the server's local bucket
+    (``<data_dir>/bucket``), and a ``succeeded`` build with ``demo_status=ready`` created by the
+    (already signed-in) ``dev:<email>`` user — a codebase code0 did not build and that has no ``spec/``.
+    Returns ``{"build_id", "head", "bundle"}``."""
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+
+    from code0.db.models import Build, User, utcnow
+    from code0.storage import LocalBucket, bundle_key
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    bundle, head = fixture_bundle(work_dir, fixture)
+    engine = create_engine(url)
+    try:
+        with Session(engine) as s, s.begin():
+            user = s.execute(select(User).where(User.sub == f"dev:{email}")).scalar_one()
+            now = utcnow()
+            build = Build(tenant=user.tenant, created_by=user.id, idea=idea, scope="phase1",
+                          skip_intake=True, status="succeeded", stage="done", title=title,
+                          brief=idea, phase1_path="Open the home page.", assumptions=[],
+                          demo_status="ready", created_at=now, updated_at=now, queued_at=now,
+                          started_at=now, finished_at=now)
+            s.add(build)
+            s.flush()
+            build_id = build.id
+    finally:
+        engine.dispose()
+    LocalBucket(Path(data_dir) / "bucket").put_file(bundle_key(build_id), bundle)
+    return {"build_id": build_id, "head": head, "bundle": bundle}
+
+
+def bundle_contains_ancestor(bundle: Path, sha: str, work_dir: Path) -> bool:
+    """True when commit ``sha`` is an ancestor of (or equal to) the bundle's ``main``."""
+    clone = work_dir / f"anc-{bundle.stem}-{sha[:8]}"
+    subprocess.run(["git", "clone", "-q", "--branch", "main", str(bundle), str(clone)], env=GIT_ENV,
+                   check=True, capture_output=True)
+    r = subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], cwd=clone, env=GIT_ENV,
+                       capture_output=True)
+    return r.returncode == 0
+
+
+def zip_names(data: bytes) -> list[str]:
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        return zf.namelist()
+
+
+def zip_has(names: list[str], rel: str) -> bool:
+    """``rel`` (e.g. ``app/main.py``) under the archive's one top-level ``<slug>/`` prefix."""
+    return any(n.split("/", 1)[-1] == rel for n in names if "/" in n)
+
+
+def ping_request(word: str) -> str:
+    """Phase 4 gate step 4's change request, word for word."""
+    return ('Add an endpoint GET /api/ping that returns JSON {"pong": "' + word +
+            '"} and show that word on the home page.')
+
+
+RAW_TRANSCRIPT_MARKERS = ('"tool_use"', '"tool_result"', '"parent_tool_use_id"', '"type": "assistant"',
+                          '"type":"assistant"', '"thinking"')
+
+
+def raw_transcript_markers(text: str) -> list[str]:
+    """The raw stream-json markers found in an API response body (``[]`` = clean)."""
+    return [m for m in RAW_TRANSCRIPT_MARKERS if m in text]
+
+
+@dataclass
+class FakeGitHubProc:
+    url: str
+    token: str
+    root: Path
+    proc: subprocess.Popen
+
+    def bare_ref(self, full_name: str, ref: str = "refs/heads/main") -> str | None:
+        bare = self.root / f"{full_name}.git"
+        if not bare.is_dir():
+            return None
+        r = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "--verify", "-q", ref],
+                           env=GIT_ENV, capture_output=True, text=True)
+        return r.stdout.strip() or None
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+
+
+def start_fake_github(token: str, root: Path, timeout: float = 20) -> FakeGitHubProc:
+    """``python tests/fixtures/fake_github.py --port 0 --token T --root DIR`` → its URL (from the
+    ``FAKE_GITHUB_URL=…`` line). The caller stops it (``.stop()``)."""
+    root.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen([sys.executable, str(FIXTURES / "fake_github.py"), "--port", "0",
+                             "--token", token, "--root", str(root)],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    deadline = time.monotonic() + timeout
+    url = None
+    while time.monotonic() < deadline and url is None:
+        line = proc.stdout.readline()
+        if not line:
+            if proc.poll() is not None:
+                break
+            continue
+        if line.startswith("FAKE_GITHUB_URL="):
+            url = line.split("=", 1)[1].strip()
+    if url is None:
+        proc.kill()
+        raise RuntimeError("fake_github.py did not print FAKE_GITHUB_URL")
+    return FakeGitHubProc(url, token, root, proc)

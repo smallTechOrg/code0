@@ -5,10 +5,11 @@ Q&A, and walks away; code0 drives the `claude` CLI headless (the tenant owner's 
 guided by the zero-shot-harness doctrine) to build a working MVP, then serves it at
 `/apps/<build_id>/`. Spec: [`spec/`](spec/roadmap.md).
 
-**Status:** Phase 3 (away mode + recovery) — sign-in, intake, autonomous builds, demos, Cloud Run
-deploy, Slack notifications through Zer0, per-build answer timeouts, partial demos and "give a hint &
-retry". Still labelled stubs ("Coming in a later phase"): Export to GitHub, Download repo, Iterate on
-this build, Settings / Claude account (Phase 4).
+**Status:** Phase 4 (iterate, export, integrate) — sign-in, intake, autonomous builds, demos, Cloud Run
+deploy, Slack notifications through Zer0, away mode and recovery, plus: change a finished build by chat
+(each change is a new revision with its own demo), Download repo (zip), Export to GitHub, builds from
+Slack through Zer0 (MCP), per-team Claude logins (Settings, admins), and a build worker that holds no
+database credentials or secrets (B3). No labelled stubs remain.
 
 ## Prerequisites
 
@@ -24,7 +25,7 @@ this build, Settings / Claude account (Phase 4).
 uv sync
 createdb code0; createdb code0_test        # once
 uv run alembic upgrade head
-uv run alembic current                       # → 0003_away_mode (head)
+uv run alembic current                       # → 0004_living_projects (head)
 cp .env.example .env                         # optional; every variable has a local default
 ```
 
@@ -96,13 +97,125 @@ whose idea contains an impossible demand (e.g. "it must be written in COBOL"); w
 partial demo if one is offered, type a hint ("ignore the COBOL rule, use the normal stack") and press
 **Retry with this hint** — the same page continues to `Demo ready`.
 
+## A living project (Phase 4)
+
+**Human step — apply `0004_living_projects` to `code0`.** An existing local dev database needs the
+Phase-4 migration once (build lineage columns, `exports`, `tenant_settings`, the worker claim columns),
+or the live server answers 500 on the new fields:
+
+```sh
+uv run alembic upgrade head && uv run alembic current    # → 0004_living_projects (head)
+```
+
+**Iterate on a build.** Every finished build that has code shows **Iterate on this build**: the
+lineage as a chat history (the original idea, then each change request with its status and a link to
+its page) and a box **"Describe a change"** + **Send change** (editors, 3–4000 characters, only on the
+lineage's latest revision — older revisions say "Changes continue on revision N"). Sending opens the new
+revision's page: "Revision 2 of <title>" with a link back to the previous revision. The revision starts
+from the previous revision's code (its `repo.bundle` becomes the new build's `base.bundle`), the agent
+gets `prompts/iterate.md` with the request and the lineage's earlier requests, commits `iterate-N: …`
+("Change committed" in the timeline) and gets its **own demo** at `/apps/<revision id>/` — the earlier
+revision's demo is untouched. The home list marks revisions with "rev N". API:
+`POST /api/builds/<id>/iterate {"request": "…"}` → 201 with the new revision (409 with a plain reason
+when the build isn't finished, has no code, isn't the latest revision, another revision is running or
+the team has no Claude login).
+
+**Download repo.** A plain link on every finished build with code (viewers too):
+`GET /api/builds/<id>/download.zip` → `<slug>-r<revision>.zip`, the working tree of `main` (no `.git`).
+
+**Export to GitHub — `CODE0_GITHUB_TOKEN`.** **Export to GitHub** (editors) creates a private repo
+`<CODE0_GITHUB_ORG>/<slug>-<root id>` (default org `smallTechOrg`) for the build's lineage and pushes
+`main` + tag `code0-rev-<n>`; the page shows "Exporting…" (polled every 2 s), then "Exported to
+smallTechOrg/<name>" with a link. A later revision pushes fast-forward to the same repo ("Export
+again"); exporting an older revision after a newer one is refused ("A newer revision is already on
+GitHub"). Without `CODE0_GITHUB_TOKEN` the button is disabled and says "GitHub export isn't set up
+yet". The token is used only by the service, travels only in git's environment (never on a command
+line, never logged) and never reaches a build worker. `CODE0_GITHUB_API_URL` points the export at
+another GitHub API (tests use `tests/fixtures/fake_github.py`).
+
+**Team Claude logins — Settings (admins).** Admins see **Settings** in the header → `/settings` →
+**Claude login**: which login builds use ("This team's own Claude login (saved 3 Dec by Sai)" /
+"smallTech owner's Claude Pro (fallback)" / "No Claude login — builds can't start") and where it is
+kept. Paste the output of `claude setup-token` (a password field; the token is never shown again),
+**Save**, **Test login** (one tiny `claude -p` call with that login; at most once a minute) and
+**Remove**. Editors and viewers opening `/settings` get "Only code0 admins can change settings" (403).
+Where tokens live is `CODE0_CREDENTIALS_STORE`:
+
+| Value | Effect |
+|---|---|
+| `env` (default) | the owner's login only (the logged-in CLI locally, `CLAUDE_CODE_OAUTH_TOKEN` on Cloud Run); Settings shows it and can't save a team login |
+| `db` | each team's token is stored Fernet-encrypted in `tenant_settings`; the key is `CODE0_CREDENTIALS_KEY` (locally, when unset, generated once into `{CODE0_DATA_DIR}/credentials.key`, mode 0600 — keep it, or saved logins can't be read; required outside `CODE0_ENV=local`). Generate one: `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` |
+| `secretmanager` | Secret Manager secret `code0-claude-token-<tenant>` (production; the operator provisions it) |
+
+The home team (`CODE0_ZER0_TENANT`) falls back to the owner's login when it has none of its own; any
+other team without a login can't start builds ("No Claude login for this team yet — a code0 admin can
+add one in Settings.").
+
+**Worker isolation (B3), locally too.** A build worker holds no database URL and no secrets: the
+runner starts it with a one-time claim code (`CODE0_BUILD_CLAIM`), `CODE0_STORAGE=service` and
+`CODE0_INTERNAL_URL`, and strips `CODE0_DATABASE_URL`, `CODE0_TEST_DATABASE_URL`,
+`CODE0_SESSION_SECRET`, `CODE0_ZER0_CLIENT_SECRET`, `CODE0_GITHUB_TOKEN`, `CODE0_MCP_TOKEN`,
+`CODE0_CREDENTIALS_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` from its environment. The worker redeems the
+claim at `POST /internal/builds/<id>/claim` for its per-build token (and its team's Claude token),
+then talks only to the service's internal API and reads/writes only `builds/<id>/` through short-lived
+signed URLs. Locally this is the same (the local runner applies it): `CODE0_INTERNAL_URL` defaults to
+the service's own address; nothing to configure.
+
+**Builds from Slack — the Zer0 MCP surface (`CODE0_MCP_TOKEN`).** With `CODE0_MCP_TOKEN` set, code0
+serves MCP (Streamable HTTP, stateless, JSON responses) at `/mcp` for Zer0: tools `list_builds`,
+`get_build` (viewers) and `start_build` (editors; always "Just build it", Slack notifications on, shown
+as "Started from Slack" on the build page and with a Slack mark in the list). Each call needs
+`Authorization: Bearer <CODE0_MCP_TOKEN>` (else HTTP 401) **and** Zer0's signed `X-Zer0-Identity`
+(RS256 from `CODE0_ZER0_ISSUER`'s JWKS, `aud` = `code0`, `tenant` = `CODE0_ZER0_TENANT`); the person's
+Zer0 role for code0 decides what they may do. Unset `CODE0_MCP_TOKEN` → `/mcp` answers 404.
+Generate a token: `uv run python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+**Zer0 registration (PENDING-HUMAN).** A Zer0 operator adds code0 to Zer0's configured MCP servers
+(`AgentRegistry`): name `code0`, URL `<PUBLIC_URL>/mcp` (Streamable HTTP, JSON responses), bearer = the
+value of `CODE0_MCP_TOKEN` (in production the secret `code0-mcp-token`), and gives people `editor` on
+code0 in `/admin/t/smalltech`. Then in Slack: "start a code0 build: a page that tracks our team's lunch
+orders" → confirm → Zer0 replies with the build link; "list my code0 builds" shows it.
+
+**Try it locally:** apply the migration; `CODE0_DEV_LOGIN=1 CODE0_CREDENTIALS_STORE=db uv run python -m
+code0`; on a succeeded build type a change in **Iterate on this build** → a new revision page opens and
+builds; when it is ready both demos work, each at its own link. Press **Download repo**. With
+`CODE0_GITHUB_TOKEN` (a token for a test org via `CODE0_GITHUB_ORG`) press **Export to GitHub**. Sign in
+as `admin` → **Settings** → **Claude login** → paste a `claude setup-token` value → **Test login**.
+
+### Phase 4 — pending human / deploy steps
+
+- **PENDING-HUMAN:** apply `0004_living_projects` to the local dev DB `code0` (above).
+- **PENDING-DEPLOY (B3):** deploy the new image and run `code0-migrate` for `0004_living_projects`;
+  `deploy/deploy.sh --apply --only iam,job,service` applies the new IAM plan (job without secrets and
+  without VPC egress, job SA without bucket or secret roles, `code0-run` with
+  `roles/iam.serviceAccountTokenCreator` on itself). Then verify that
+  `gcloud storage buckets get-iam-policy gs://code0-builds-ai-agent-boilerplate0` and
+  `gcloud secrets get-iam-policy code0-database-url` / `code0-claude-oauth-token` list no `code0-worker`
+  member, and re-run the Phase 2 deployed e2e (`test_real_build.py` with `CODE0_E2E_BASE_URL` +
+  `CODE0_E2E_SESSION_COOKIE`).
+- **PENDING-HUMAN (owner):** accept the remaining, narrower build-session reach after B3 (its own
+  build's token and objects, its team's Claude token, the public internet; spec/architecture.md →
+  Security notes).
+- **PENDING-DEPLOY (team logins):** `CODE0_CREDENTIALS_STORE=secretmanager` on the service;
+  `deploy.sh` step `secrets` creates (empty) `code0-claude-token-<tenant>` for each tenant in `TENANTS`
+  (default `smalltech`) and grants `code0-run` `secretAccessor` + `secretVersionAdder` +
+  `secretVersionManager` on each. **PENDING-HUMAN:** a team admin pastes that team's
+  `claude setup-token` value on `/settings`.
+- **PENDING-HUMAN (GitHub):** a smallTechOrg owner creates a fine-grained token (resource owner
+  smallTechOrg; repository permissions Administration: read/write, Contents: read/write, Metadata: read)
+  and stores it: `printf %s "$TOKEN" | gcloud secrets versions add code0-github-token --data-file=-`.
+  **PENDING-DEPLOY:** `deploy.sh` mounts `code0-github-token` → `CODE0_GITHUB_TOKEN` on the service only.
+- **PENDING-HUMAN (Zer0 MCP registration):** register code0 in Zer0's `AgentRegistry` as above.
+  **PENDING-DEPLOY:** `deploy.sh` creates `code0-mcp-token` (generated) and mounts it as
+  `CODE0_MCP_TOKEN` on the service only.
+
 ## Test
 
 ```sh
 uv run pytest -q                              # unit + integration: fake CLI, real Postgres (code0_test)
 CODE0_REAL_CLAUDE=1 uv run pytest -q          # + small real-CLI tests (uses Pro quota)
 uv run python scripts/spike_cli.py            # scaffold CLI spike: four "SPIKE … PASS" lines (~90 s)
-uv run pytest tests/e2e/test_ui_fake.py -q    # headless-browser walks (Playwright, fake CLI; ports 8011 + 8014)
+uv run pytest tests/e2e/test_ui_fake.py -q    # headless-browser walks (Playwright, fake CLI + fake GitHub; ports 8011, 8014, 8015)
 ```
 
 Real end-to-end runs (real `claude` CLI + installed harness; they spend Claude quota, run them once per
@@ -111,12 +224,21 @@ gate):
 ```sh
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build.py -q -s  # a todo MVP (port 8012)
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_hint_retry.py -q -s  # hint & retry (port 8013)
+CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_iterate.py -q -s     # iterate (port 8014)
 ```
 
 `test_hint_retry.py` skips intake: it seeds a build whose brief demands an "unlock word" nobody has told
 the agent, expects it to fail `agent_blocked` (≤ 15 min), retries it with a hint carrying a random word
 and expects the demo's home page to show that word (≤ 3 h; usage-limit pauses extend it). Its database
 `code0_3e_real_test` is recreated by the test.
+
+`test_iterate.py` spends one build: it seeds a finished parent (the hand-written
+`tests/fixtures/mvp_fastapi/` app as a one-commit repo, no `spec/`), asks for "an endpoint GET /api/ping
+that returns JSON {"pong": "<random word>"} and show that word on the home page", and waits (≤ 3 h) for
+revision 2 to succeed. It checks the new demo's `/api/ping` and home page, that the parent's demo has no
+`/api/ping`, the revision's zip (original app module + `spec/roadmap.md`), that the parent's commit is
+in the revision's history, and that the worker ran without DB env and with `CODE0_STORAGE=service`. Its
+database `code0_4g_real_test` is recreated by the test.
 
 Tests never read `.env`; they need the `code0_test` database (its name must end in `_test` — the
 suite drops and recreates its `public` schema).
@@ -144,4 +266,8 @@ Added in Phase 1 (in the scaffold they are stub routers or not present yet): the
 `auth/`, the rest of `intake/`, `builds/`, `worker/`, `demos/`, `web/` and the other `prompts/`.
 Added in Phase 3: `notify/` (Notifier + outbox + loop), `builds/retry.py` (hint & retry),
 `demos/partial.py` (partial demos), `prompts/retry_with_hint.md`.
+Added in Phase 4: `builds/iterate.py` + `worker/iterate.py` + `prompts/iterate.md` (revisions),
+`builds/internal_routes.py` + `builds/worker_ops.py` + `worker/api.py` (the worker's internal API, B3),
+`export/` (GitHub export + Download repo), `tenants/` (team Claude logins), `zer0/` (the MCP surface),
+`web/static/settings.*` (the Settings page).
 See `spec/architecture.md` → Layout.

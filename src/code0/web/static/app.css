@@ -188,3 +188,19 @@ details > summary { cursor: pointer; }
   .head-right, .timer { align-items: flex-start; text-align: left; }
   .topbar { gap: .5rem; padding: .5rem .8rem; }
 }
+
+/* Phase 4: a living project — revisions, iterate chat, download + export, settings */
+.badge-slack { background: #f3e8fd; color: #6b2fa3; }
+.revision-line { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin: 0 0 .3rem; }
+.living-actions { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+.export-status { margin: .5rem 0 0; }
+.iterate { margin-top: 1rem; }
+.iterate-history { list-style: none; margin: 0 0 .8rem; padding: 0; display: flex; flex-direction: column; gap: .5rem; }
+.iterate-entry { border: 1px solid var(--line); border-radius: 10px; padding: .55rem .8rem; background: #fbfbfa; }
+.iterate-entry.is-current { border-color: var(--accent); background: var(--blue-bg); }
+.iterate-entry .msg { white-space: pre-wrap; overflow-wrap: anywhere; margin: .2rem 0 0; }
+.settings-page { max-width: 720px; margin: 1.2rem auto; padding: 0 1rem; }
+input[type=password] { width: 100%; font: inherit; padding: .55rem .7rem; border: 1px solid var(--line);
+  border-radius: 8px; background: #fff; }
+.ok-line { color: var(--green); } .bad-line { color: var(--red); }
+.forbidden { max-width: 560px; margin: 4rem auto; padding: 0 1rem; text-align: center; }

@@ -1,5 +1,6 @@
-"""Unit tests for the pure / DB helpers in ``e2e_support`` that tests/e2e/test_hint_retry.py relies on
-(that test only runs with real Claude; its helper logic is checked here on every run)."""
+"""Unit tests for the pure / DB helpers in ``e2e_support`` that tests/e2e/test_hint_retry.py and (slice 4G)
+tests/e2e/test_iterate.py rely on (those tests only run with real Claude; their helper logic is checked
+here on every run)."""
 
 from __future__ import annotations
 
@@ -125,3 +126,137 @@ def test_home_page_carries_the_server_answer_timeout_default(monkeypatch):
     reset_settings()
     html = render_home()
     assert '<body data-answer-timeout-default="45">' in html and 'data-answer-timeout-default="30"' not in html
+
+
+
+# ---- Phase 4 (slice 4G): test_iterate.py's helpers ------------------------------------------------------
+
+
+def test_ping_request_is_the_gate_text_word_for_word():
+    from e2e_support import ping_request
+
+    assert ping_request("mango") == ('Add an endpoint GET /api/ping that returns JSON {"pong": "mango"} '
+                                     'and show that word on the home page.')
+
+
+def test_b3_violations_flags_db_env_secrets_storage_and_missing_claim():
+    from e2e_support import b3_violations
+
+    ok = {"argv": ["run", "b_1"], "storage": "service", "present": ["CODE0_BUILD_CLAIM", "CODE0_INTERNAL_URL"]}
+    assert b3_violations(ok) == []
+    bad = {"argv": ["run", "b_1"], "storage": "local",
+           "present": ["CODE0_DATABASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CODE0_GITHUB_TOKEN"]}
+    out = b3_violations(bad)
+    assert "CODE0_DATABASE_URL in the worker env" in out
+    assert "CLAUDE_CODE_OAUTH_TOKEN in the worker env" in out
+    assert "CODE0_GITHUB_TOKEN in the worker env" in out
+    assert "CODE0_STORAGE='local' (want 'service')" in out and "no CODE0_BUILD_CLAIM" in out
+    assert b3_violations({}) == ["CODE0_STORAGE=None (want 'service')", "no CODE0_BUILD_CLAIM"]
+
+
+def test_worker_env_probe_records_names_only_and_read_back_by_build(tmp_path, monkeypatch):
+    import importlib.util
+
+    from e2e_support import WORKER_PROBE, read_worker_probe, worker_probe_env
+
+    spec = importlib.util.spec_from_file_location("code0_e2e_worker_env_probe", WORKER_PROBE)
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    env = {"CODE0_DATABASE_URL": "postgresql://secret-db", "CODE0_STORAGE": "service",
+           "CODE0_BUILD_CLAIM": "claim-value-xyz", "CLAUDE_CODE_OAUTH_TOKEN": ""}
+    snap = probe.snapshot(env, ["run", "b_abc"])
+    assert snap == {"argv": ["run", "b_abc"], "storage": "service",
+                    "present": ["CODE0_BUILD_CLAIM", "CODE0_DATABASE_URL"]}
+    assert "secret-db" not in json.dumps(snap) and "claim-value-xyz" not in json.dumps(snap)
+
+    out = tmp_path / "probe.jsonl"
+    calls = []
+    monkeypatch.setenv("CODE0_E2E_WORKER_PROBE", str(out))
+    monkeypatch.setattr(probe.os, "execv", lambda path, argv: calls.append((path, argv)))
+    probe.main(["run", "b_abc"])
+    probe.main(["run", "b_other"])
+    assert calls[0][1][1:] == ["-m", "code0.worker", "run", "b_abc"]
+    assert [r["argv"] for r in read_worker_probe(out, "b_abc")] == [["run", "b_abc"]]
+    assert read_worker_probe(tmp_path / "missing.jsonl", "b_abc") == []
+    overrides = worker_probe_env(out)
+    assert overrides["CODE0_E2E_WORKER_PROBE"] == str(out)
+    assert overrides["CODE0_WORKER_CMD"].endswith("worker_env_probe.py")
+
+
+def test_zip_helpers_and_raw_markers():
+    import io
+    import zipfile
+
+    from e2e_support import raw_transcript_markers, zip_has, zip_names
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("roombook/app/main.py", "x")
+        zf.writestr("roombook/spec/roadmap.md", "y")
+        zf.writestr("roombook/code0.json", "{}")
+    names = zip_names(buf.getvalue())
+    assert zip_has(names, "app/main.py") and zip_has(names, "spec/roadmap.md") and zip_has(names, "code0.json")
+    assert not zip_has(names, "main.py") and not zip_has(names, "spec/architecture.md")
+    assert raw_transcript_markers('{"status": "succeeded"}') == []
+    assert raw_transcript_markers('{"type": "assistant", "x": "a tool_use"}') == ['"type": "assistant"']
+
+
+def test_seed_iterate_parent_stores_the_bundle_and_a_succeeded_build(make_user, tmp_path):
+    from code0.db.engine import session_scope
+    from code0.db.models import Build
+    from code0.storage import LocalBucket, bundle_key
+    from e2e_support import bundle_contains_ancestor, git, seed_iterate_parent
+
+    make_user(email="iter@smalltech.in", name="Iter")
+    data_dir = tmp_path / "data"
+    seed = seed_iterate_parent(BASE_TEST_URL, data_dir, "iter@smalltech.in", tmp_path / "work")
+    with session_scope() as s:
+        b = s.get(Build, seed["build_id"])
+        assert b.status == "succeeded" and b.demo_status == "ready" and b.stage == "done"
+        assert b.revision == 1 and b.root_build_id == b.id and b.parent_build_id is None
+        assert b.origin == "web" and b.finished_at is not None
+    stored = LocalBucket(data_dir / "bucket")
+    assert stored.exists(bundle_key(seed["build_id"]))
+    # one commit, no spec/, the fixture's app module and manifest
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", str(seed["bundle"]), str(clone))
+    assert git(clone, "rev-list", "--count", "HEAD") == "1"
+    assert git(clone, "rev-parse", "HEAD") == seed["head"]
+    assert (clone / "app" / "main.py").is_file() and (clone / "code0.json").is_file()
+    assert not (clone / "spec").exists()
+    # ancestry: a child commit on top keeps the parent's HEAD as an ancestor; an unrelated sha is not
+    (clone / "spec").mkdir()
+    (clone / "spec" / "roadmap.md").write_text("# Roadmap\n")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-q", "-m", "iterate-2: spec")
+    child_bundle = tmp_path / "child.bundle"
+    git(clone, "bundle", "create", str(child_bundle), "main")
+    assert bundle_contains_ancestor(child_bundle, seed["head"], tmp_path)
+    assert not bundle_contains_ancestor(seed["bundle"], git(clone, "rev-parse", "HEAD"), tmp_path)
+
+
+def test_start_fake_github_subprocess_prints_its_url(tmp_path):
+    import httpx
+
+    from e2e_support import start_fake_github
+
+    fake = start_fake_github("ghp_unit_token_" + "x" * 10, tmp_path / "gh")
+    try:
+        assert fake.url.startswith("http://127.0.0.1:")
+        r = httpx.post(fake.url + "/orgs/smallTechOrg/repos", json={"name": "demo", "private": True},
+                       headers={"Authorization": f"Bearer {fake.token}"})
+        assert r.status_code == 201 and r.json()["full_name"] == "smallTechOrg/demo"
+        assert httpx.get(fake.url + "/repos/smallTechOrg/demo").status_code == 401  # no token
+        assert fake.bare_ref("smallTechOrg/demo") is None        # created, nothing pushed yet
+        assert fake.bare_ref("smallTechOrg/nope") is None
+    finally:
+        fake.stop()
+    assert fake.proc.poll() is not None
+
+
+def test_settings_forbidden_page_is_plain():
+    from code0.web.routes import FORBIDDEN_SETTINGS, render_settings_forbidden
+
+    html = render_settings_forbidden()
+    assert FORBIDDEN_SETTINGS == "Only code0 admins can change settings"
+    assert FORBIDDEN_SETTINGS in html and "<script" not in html

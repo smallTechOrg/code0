@@ -180,7 +180,9 @@ class OidcClient:
             iss = doc.get("issuer")  # required (OIDC Discovery §3); never defaulted to ours
             if not isinstance(iss, str) or iss.rstrip("/") != self.issuer:
                 raise ValueError("discovery issuer missing or mismatched")
-        except (httpx.HTTPError, ValueError) as exc:
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError) as exc:
+            # AttributeError/TypeError: a malformed document (a list, null, a string…) — the same
+            # plain "sign-in unavailable" as a missing field, never a 500.
             raise OidcError(UNAVAILABLE, f"discovery_failed:{type(exc).__name__}") from None
         self._discovery = _Cached(doc, time.monotonic())
         return doc

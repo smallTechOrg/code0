@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Settings — code0</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar" id="topbar"></header>
+<p class="banner" data-testid="global-error" id="global-error" role="alert" hidden></p>
+<main class="settings-page">
+  <p class="small"><a href="/">← All builds</a></p>
+  <h1 id="settings-title" data-testid="settings-title">Settings</h1>
+  <section class="card" id="claude-login" data-testid="claude-login" aria-live="polite">
+    <h2>Claude login</h2>
+    <p class="muted" id="claude-login-loading" data-testid="claude-login-loading">Loading…</p>
+    <div id="claude-login-body" hidden>
+      <p><strong>Builds use:</strong> <span id="claude-login-source" data-testid="claude-login-source"></span></p>
+      <p class="muted small" id="claude-login-store" data-testid="claude-login-store"></p>
+      <p class="form-error" id="claude-login-problem" data-testid="claude-login-problem" role="alert" hidden></p>
+      <form id="claude-token-form" data-testid="claude-token-form" autocomplete="off" novalidate>
+        <label class="label" for="claude-token-input">Paste the output of <code>claude setup-token</code></label>
+        <input type="password" id="claude-token-input" data-testid="claude-token-input" autocomplete="off"
+               spellcheck="false" maxlength="1000" placeholder="sk-ant-oat01-…">
+        <p class="muted small">The token is stored encrypted and never shown again after saving.</p>
+        <div class="row wrap">
+          <button type="submit" class="btn btn-primary" id="claude-token-save" data-testid="claude-token-save">Save</button>
+          <span class="ok-line" id="claude-token-saved" data-testid="claude-token-saved" role="status" hidden>Saved</span>
+        </div>
+      </form>
+      <div class="row wrap">
+        <button type="button" class="btn" id="claude-token-test" data-testid="claude-token-test">Test login</button>
+        <span id="claude-token-check" data-testid="claude-token-check" role="status"></span>
+      </div>
+      <div class="row wrap">
+        <button type="button" class="btn btn-danger" id="claude-token-remove" data-testid="claude-token-remove" hidden>Remove</button>
+      </div>
+      <p class="form-error" id="claude-login-error" data-testid="claude-login-error" role="alert" hidden></p>
+    </div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+<script src="/static/settings.js"></script>
+</body>
+</html>

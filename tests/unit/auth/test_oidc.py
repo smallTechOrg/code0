@@ -229,3 +229,48 @@ async def test_malformed_jwk_is_a_plain_refusal(fake_issuer, client):
         await client.verify_id_token(fake_issuer.mint(nonce="n"), "n")
     assert exc.value.decision == "bad_jwk"
     assert "could not be verified" in exc.value.reason
+
+
+@pytest.mark.parametrize("body", [b"[]", b"null", b'"a string"', b"42", b'[{"issuer": "x"}]'])
+async def test_malformed_discovery_document_is_unavailable(settings, monkeypatch, body):
+    """A discovery body that is valid JSON but not an object (4F audit): the same plain
+    "sign-in unavailable" OidcError as a missing field — never an AttributeError/TypeError 500."""
+    import httpx
+
+    from code0.config import get_settings, reset_settings
+
+    monkeypatch.setenv("CODE0_ZER0_ISSUER", "https://issuer.example")
+    reset_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+    client = OidcClient(get_settings(), transport=httpx.MockTransport(handler))
+    with pytest.raises(OidcError) as exc:
+        await client.discovery()
+    assert exc.value.reason == oidc.UNAVAILABLE
+    assert exc.value.decision in ("discovery_failed:AttributeError", "discovery_failed:TypeError")
+
+
+async def test_discovery_type_error_is_unavailable(settings, monkeypatch):
+    """A TypeError while reading the document (e.g. a JSON decoder handed an odd body) degrades the
+    same way."""
+    import httpx
+
+    from code0.config import get_settings, reset_settings
+
+    monkeypatch.setenv("CODE0_ZER0_ISSUER", "https://issuer.example")
+    reset_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"{}")
+
+    def bad_json(self, **kw):
+        raise TypeError("unhashable")
+
+    monkeypatch.setattr(httpx.Response, "json", bad_json)
+    client = OidcClient(get_settings(), transport=httpx.MockTransport(handler))
+    with pytest.raises(OidcError) as exc:
+        await client.discovery()
+    assert exc.value.reason == oidc.UNAVAILABLE
+    assert exc.value.decision == "discovery_failed:TypeError"

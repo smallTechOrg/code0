@@ -7,7 +7,10 @@ attributes on ``<body>``: ``/login`` gets two booleans (Zer0 configured, dev log
 gets the server's default answer timeout in minutes (Phase 3: the idea form's "If I'm away, decide for
 me after" select labels that choice "(default)").
 
-Signed-out requests to ``/`` and ``/b/{id}`` get a 302 to ``/login?next=<path>``.
+Signed-out requests to ``/``, ``/b/{id}`` and ``/settings`` get a 302 to ``/login?next=<path>``.
+
+Phase 4 (slice 4G): ``/settings`` (tenant settings: the team's Claude login) is admin-only — a signed-in
+viewer/editor gets a plain 403 HTML page "Only code0 admins can change settings".
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from starlette.concurrency import run_in_threadpool
 
 from code0.auth.oidc import is_configured
 from code0.auth.sessions import current_user
+from code0.db.models import Role
 from code0.config import get_settings
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -86,6 +90,23 @@ async def home_page(request: Request):
     return HTMLResponse(render_home(), headers=NO_STORE)
 
 
+FORBIDDEN_SETTINGS = "Only code0 admins can change settings"
+
+
+def render_settings_forbidden() -> str:
+    return _page("forbidden.html")
+
+
+@router.get("/settings", response_class=HTMLResponse)
+async def settings_page(request: Request):
+    user = await run_in_threadpool(current_user, request)
+    if user is None:
+        return _to_login("/settings")
+    if not user.has_role(Role.admin):
+        return HTMLResponse(render_settings_forbidden(), status_code=403, headers=NO_STORE)
+    return HTMLResponse(_page("settings.html"), headers=NO_STORE)
+
+
 @router.get("/b/{build_id}", response_class=HTMLResponse)
 async def build_page(build_id: str, request: Request):
     if not await _signed_in(request):
@@ -93,5 +114,6 @@ async def build_page(build_id: str, request: Request):
     return HTMLResponse(_page("build.html"), headers=NO_STORE)
 
 
-__all__ = ["router", "setup", "start", "stop", "render_login", "render_home",
+__all__ = ["router", "setup", "start", "stop", "render_login", "render_home", "render_settings_forbidden",
+           "FORBIDDEN_SETTINGS",
            "answer_timeout_default_label"]

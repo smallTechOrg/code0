@@ -1,0 +1,156 @@
+// Settings (Phase 4, admins only): the team's Claude login — which login builds use, where it is kept,
+// save (password field; never shown again), "Test login" and remove. Every server string is rendered
+// with textContent; the token is never read back from the API (it never returns it).
+(function () {
+  "use strict";
+  var c = window.code0;
+  var TOKEN_MIN = 20, TOKEN_MAX = 1000;
+  var status = null;
+
+  function $(id) { return document.getElementById(id); }
+
+  function fmtDay(iso) {
+    if (!iso) return "";
+    return new Date(iso).toLocaleDateString([], { day: "numeric", month: "short" });
+  }
+
+  function sourceText(st) {
+    if (st.source === "tenant") {
+      var saved = [];
+      if (st.updated_at) saved.push("saved " + fmtDay(st.updated_at));
+      if (st.updated_by && st.updated_by.name) saved.push("by " + st.updated_by.name);
+      return "This team's own Claude login" + (saved.length ? " (" + saved.join(" ") + ")" : "");
+    }
+    if (st.source === "owner") return "smallTech owner's Claude Pro (fallback)";
+    return "No Claude login — builds can't start";
+  }
+
+  function storeText(store) {
+    if (store === "secretmanager") return "Saved in Secret Manager";
+    if (store === "db") return "Saved encrypted in the database";
+    return "Per-team logins are switched off on this code0 (CODE0_CREDENTIALS_STORE=env): builds use the owner's login.";
+  }
+
+  function checkLine(check) {
+    var line = $("claude-token-check");
+    line.className = "";
+    if (!check) { line.textContent = ""; return; }
+    line.className = check.ok ? "ok-line" : "bad-line";
+    line.dataset.ok = check.ok ? "1" : "0";
+    line.textContent = (check.message || (check.ok ? "Claude login works" : "Claude didn't answer")) +
+      (check.at ? " · " + c.fmtAgo(check.at) : "");
+  }
+
+  function showError(message) {
+    var box = $("claude-login-error");
+    box.textContent = message || "";
+    box.hidden = !message;
+  }
+
+  function render(st) {
+    status = st;
+    $("claude-login-loading").hidden = true;
+    $("claude-login-body").hidden = false;
+    $("claude-login-source").textContent = sourceText(st);
+    $("claude-login-source").dataset.source = st.source;
+    $("claude-login-store").textContent = storeText(st.store);
+    var problem = $("claude-login-problem");
+    problem.textContent = st.problem || "";
+    problem.hidden = !st.problem;
+    var perTeam = st.store !== "env";
+    $("claude-token-form").hidden = !perTeam;
+    $("claude-token-remove").hidden = !(perTeam && st.source === "tenant");
+    $("claude-token-test").disabled = st.source === "none";
+    checkLine(st.check);
+  }
+
+  async function load() {
+    try {
+      render(await c.api("GET", "/api/tenant/claude"));
+    } catch (e) {
+      if (e.status === 401) return;
+      $("claude-login-loading").textContent = e.status === 403
+        ? "Only code0 admins can change settings" : "Couldn't load the Claude login: " + e.message;
+    }
+  }
+
+  function setup() {
+    var form = $("claude-token-form");
+    var input = $("claude-token-input");
+    var save = $("claude-token-save");
+    var saved = $("claude-token-saved");
+    input.addEventListener("input", function () { saved.hidden = true; });
+    form.addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      showError("");
+      saved.hidden = true;
+      var token = input.value.trim();
+      if (token.length < TOKEN_MIN || token.length > TOKEN_MAX || /\s/.test(token)) {
+        showError("Paste the whole token: " + TOKEN_MIN + "–" + TOKEN_MAX + " characters with no spaces or line breaks.");
+        input.focus();
+        return;
+      }
+      save.disabled = true;
+      save.textContent = "Saving…";
+      try {
+        var st = await c.api("PUT", "/api/tenant/claude", { token: token });
+        input.value = "";      // never kept on the page after saving
+        render(st);
+        saved.hidden = false;
+      } catch (e) {
+        showError(e.message);
+      }
+      save.disabled = false;
+      save.textContent = "Save";
+    });
+
+    var test = $("claude-token-test");
+    test.addEventListener("click", async function () {
+      showError("");
+      test.disabled = true;
+      test.textContent = "Testing…";
+      var line = $("claude-token-check");
+      line.className = "muted";
+      line.textContent = "Asking Claude…";
+      try {
+        var res = await c.api("POST", "/api/tenant/claude/check");
+        checkLine({ ok: !!res.ok, message: res.message, at: new Date().toISOString() });
+      } catch (e) {
+        checkLine(status ? status.check : null);
+        showError(e.message);   // e.g. "Try again in a minute."
+      }
+      test.textContent = "Test login";
+      test.disabled = !!status && status.source === "none";
+    });
+
+    var remove = $("claude-token-remove");
+    remove.addEventListener("click", async function () {
+      if (!window.confirm("Remove this team's Claude login? Builds fall back to the owner's login, or can't start without one.")) return;
+      showError("");
+      remove.disabled = true;
+      try {
+        render(await c.api("DELETE", "/api/tenant/claude"));
+        $("claude-token-saved").hidden = true;
+      } catch (e) {
+        showError(e.message);
+      }
+      remove.disabled = false;
+    });
+  }
+
+  async function main() {
+    var me;
+    try {
+      me = await c.boot();
+    } catch (e) {
+      if (e.status !== 401) c.showError("Couldn't load your account: " + e.message);
+      return;
+    }
+    $("settings-title").textContent = "Settings — " + (me.tenant || "");
+    document.title = "Settings — " + (me.tenant || "code0");
+    setup();
+    load();
+  }
+
+  main();
+})();

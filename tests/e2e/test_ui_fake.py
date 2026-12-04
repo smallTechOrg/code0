@@ -4,6 +4,12 @@ pointed at ``tests/fixtures/fake_zer0_notify.py``, own database ``code0_3e_e2e_t
 ``--resume`` answered by ``retry_success.jsonl``; the second build swaps the scenario's ``build.jsonl`` for
 ``build_partial_fail.jsonl``).
 
+Slice 4G (Phase 4 gate step 3) adds port 8015: own database ``code0_4g_e2e_test``, ``fake_github.py`` as a
+subprocess (``CODE0_GITHUB_TOKEN`` + ``CODE0_GITHUB_API_URL``), ``CODE0_CREDENTIALS_STORE=db`` with a fresh
+``CODE0_CREDENTIALS_KEY``, and every worker started through ``worker_env_probe.py`` (B3: no DB env,
+``CODE0_STORAGE=service``). The revision's build swaps the scenario's ``build.jsonl`` for
+``streams/iterate_happy.jsonl`` (commits ``iterate-2: …``).
+
 Server: ``python -m code0`` with ``CODE0_DEV_LOGIN=1``, its own database ``code0_1f_e2e_test``, a temp
 ``CODE0_DATA_DIR`` and ``FAKE_CLAUDE_SCENARIO`` = a temp copy of ``tests/fixtures/intake/e2e/`` plus a
 ``build.jsonl`` (the happy build stream with an ``ask_user`` "needs you" card spliced in before the
@@ -24,13 +30,21 @@ from playwright.sync_api import Page, expect, sync_playwright
 
 from e2e_support import (
     FIXTURES,
+    b3_violations,
     db_url,
     load_fake_notify,
+    log_has_claude_call,
     notify_bodies,
     prepare_database,
+    read_events,
+    read_worker_probe,
+    start_fake_github,
     start_server,
     stop_server,
     wait_for,
+    worker_probe_env,
+    zip_has,
+    zip_names,
 )
 
 pytestmark = pytest.mark.timeout(900)
@@ -224,11 +238,17 @@ def test_editor_walk_idea_to_demo(server, context):
     # raw transcript never reaches the page
     assert "PRIVATE-NARRATION" not in page.content() and "SECRET-THINKING" not in page.content()
 
-    # result stubs: visible, disabled, labelled
-    for testid in ("stub-export-github", "stub-download-repo"):
-        expect(page.get_by_test_id(testid)).to_be_disabled()
-    expect(page.get_by_test_id("stub-iterate")).to_contain_text(STUB_CHIP)
-    expect(page.get_by_test_id("result-ok")).to_contain_text(STUB_CHIP)
+    # Phase 4: the result's code actions are real (no labelled stubs left); this server has no
+    # CODE0_GITHUB_TOKEN, so the export button says why it is off
+    living = page.get_by_test_id("living")
+    expect(living.get_by_test_id("download-repo")).to_have_attribute("href", f"/api/builds/{build_id}/download.zip")
+    expect(living.get_by_test_id("export-github")).to_be_disabled()
+    expect(living.get_by_test_id("export-github")).to_have_text("GitHub export isn't set up yet")
+    expect(living.get_by_test_id("iterate-input")).to_be_visible()
+    expect(living.get_by_test_id("iterate-history")).to_contain_text(IDEA)
+    expect(page.get_by_test_id("revision-label")).to_be_hidden()  # an original build: no revision line
+    expect(page.locator(".chip-stub")).to_have_count(0)
+    assert STUB_CHIP not in page.content()
 
     link = page.get_by_test_id("demo-link")
     expect(link).to_have_attribute("href", f"/apps/{build_id}/")
@@ -291,19 +311,20 @@ def test_viewer_sees_pages_without_controls(server, context, api_factory):
 # ---- labelled stubs + failure panel ----------------------------------------------------------------
 
 
-def test_stub_labels_and_failure_panel_escape_server_text(server, context, api_factory):
+def test_home_cards_and_failure_panel_escape_server_text(server, context, api_factory):
     from sqlalchemy import create_engine, text
 
     page = context.new_page()
     dev_login(page, server.url, "editor", "stella@smalltech.in", "Stella")
-    stub = page.get_by_test_id("stub-claude-account")
-    expect(stub).to_be_visible()
-    expect(stub).to_have_attribute("aria-disabled", "true")
-    expect(stub).to_contain_text(STUB_CHIP)
-    expect(stub).to_contain_text("smallTech owner's Claude Pro")
-    settings = page.get_by_test_id("stub-settings")
-    expect(settings).to_have_attribute("aria-disabled", "true")
-    expect(settings).to_have_attribute("title", "Claude account: smallTech owner's Claude Pro")
+    # Phase 4: the Claude account card is plain information (no stub); only admins get Settings
+    account = page.get_by_test_id("claude-account")
+    expect(account).to_be_visible()
+    expect(account).to_contain_text("A code0 admin manages it.")
+    expect(account).not_to_contain_text(STUB_CHIP)
+    expect(page.get_by_test_id("stub-claude-account")).to_have_count(0)
+    expect(page.get_by_test_id("stub-settings")).to_have_count(0)
+    expect(page.get_by_test_id("settings-link")).to_have_count(0)
+    expect(page.locator(".chip-stub")).to_have_count(0)
     # Phase 3: "Notify me in Slack" is real — with CODE0_NOTIFIER=none it is off, with the plain reason
     # (a real state, not a "Coming in a later phase" stub)
     expect(page.get_by_test_id("stub-slack")).to_have_count(0)
@@ -363,6 +384,42 @@ def test_stub_labels_and_failure_panel_escape_server_text(server, context, api_f
     expect(page.get_by_test_id("notify-toggle")).to_have_count(0)
     expect(page.get_by_test_id("answer-timeout-info")).to_have_text("Decides after 30 min if nobody answers")
 
+    # no repo.bundle → no Download / Export / Iterate section
+    expect(page.get_by_test_id("living")).to_be_hidden()
+    expect(page.get_by_test_id("download-repo")).to_have_count(0)
+
+    # Phase 4: a revision of this build (row written directly): the revision line, the parent link and the
+    # chat history — the change request rendered as text
+    from sqlalchemy.orm import Session
+
+    from code0.db.models import Build, new_build_id
+
+    child_id = new_build_id()
+    engine = create_engine(db_url(DB_NAME))
+    with Session(engine) as db, db.begin():
+        parent = db.get(Build, build_id)
+        db.add(Build(id=child_id, tenant=parent.tenant, created_by=parent.created_by,
+                     idea=f"Make it pink {evil}", scope=parent.scope, skip_intake=True, status="cancelled",
+                     stage=parent.stage, title="Quiz", root_build_id=build_id, parent_build_id=build_id,
+                     revision=2, change_request=f"Make it pink {evil}", origin="mcp"))
+    engine.dispose()
+    page.goto(f"{server.url}/b/{child_id}")
+    expect(page.get_by_test_id("revision-label")).to_contain_text("Revision 2 of Quiz")
+    expect(page.get_by_test_id("revision-parent-link")).to_have_attribute("href", f"/b/{build_id}")
+    expect(page.get_by_test_id("origin-slack")).to_have_text("Started from Slack")
+    entry = page.locator('[data-testid="iterate-entry"][data-revision="2"]')
+    expect(entry.get_by_test_id("iterate-entry-text")).to_have_text(f"Make it pink {evil}")
+    expect(page.locator('[data-testid="iterate-entry"][data-revision="1"]')).to_contain_text(
+        "a tiny quiz app for the team")
+    expect(page.get_by_test_id("iterate-unavailable")).to_have_text("This build has no code to change yet")
+    assert page.evaluate("window.__pwned") is None
+    assert page.locator("img[src=x]").count() == 0
+    page.goto(f"{server.url}/")
+    row = page.locator(f'[data-testid="build-row"][data-id="{child_id}"]')
+    expect(row.get_by_test_id("row-revision")).to_have_text("rev 2")
+    expect(row.get_by_test_id("row-slack")).to_have_attribute("title", "Started from Slack")
+    page.goto(f"{server.url}/b/{build_id}")
+
     # retries used up → the plain reason and no form
     engine = create_engine(db_url(DB_NAME))
     with engine.begin() as conn:
@@ -387,8 +444,10 @@ def test_pages_and_static_over_http(server, api_factory):
         assert anon.get("/b/b_x").headers["location"] == "/login?next=/b/b_x"
         login = anon.get("/login")
         assert login.status_code == 200 and 'data-dev="1"' in login.text and 'data-zer0="0"' in login.text
+        assert anon.get("/settings").headers["location"] == "/login?next=/settings"
         for asset, ctype in (("app.css", "text/css"), ("app.js", "javascript"), ("home.js", "javascript"),
-                             ("build.js", "javascript"), ("login.js", "javascript")):
+                             ("build.js", "javascript"), ("login.js", "javascript"),
+                             ("settings.js", "javascript")):
             a = anon.get(f"/static/{asset}")
             assert a.status_code == 200 and a.content and ctype in a.headers["content-type"], asset
         assert anon.get("/static/nope.js").status_code == 404
@@ -399,6 +458,18 @@ def test_pages_and_static_over_http(server, api_factory):
     assert 'data-answer-timeout-default="30"' in home.text  # Phase 3: the select's "(default)" choice
     assert home.headers["cache-control"] == "no-store"
     assert 'data-testid="timeline"' in editor.get("/b/b_anything").text
+    # Phase 4: /settings is admins-only — others get the plain 403 page
+    for role in ("editor", "viewer"):
+        who = editor if role == "editor" else api_factory(server.url, "v-gate@smalltech.in", "viewer", "V")
+        r = who.get("/settings")
+        assert r.status_code == 403 and "Only code0 admins can change settings" in r.text
+        assert 'data-testid="claude-login"' not in r.text
+    admin = api_factory(server.url, "admin-gate@smalltech.in", "admin", "Adm")
+    r = admin.get("/settings")
+    assert r.status_code == 200 and 'data-testid="claude-login"' in r.text
+    assert r.headers["cache-control"] == "no-store"
+    for path in ("/", "/b/b_anything", "/settings", "/login"):
+        assert STUB_CHIP not in admin.get(path).text, path
 
 
 # ---- Phase 3 gate step 3: away mode + recovery (own server: CODE0_NOTIFIER=zer0 → fake endpoint) ------
@@ -498,14 +569,12 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
     assert done[0]["demo_url"] and done[0]["demo_url"].endswith(f"/apps/{b1}/")
     assert len(notify_bodies(notify_fake, b1, "needs_you")) == 1  # never twice
 
-    # the labelled stubs that remain: visible, disabled
-    for testid in ("stub-export-github", "stub-download-repo"):
-        expect(page.get_by_test_id(testid)).to_be_visible()
-        expect(page.get_by_test_id(testid)).to_be_disabled()
-    expect(page.get_by_test_id("stub-iterate")).to_contain_text(STUB_CHIP)
-    expect(page.get_by_test_id("stub-iterate").locator("textarea")).to_be_disabled()
-    expect(page.get_by_test_id("stub-settings")).to_have_attribute("aria-disabled", "true")
-    expect(page.get_by_test_id("stub-settings")).to_be_visible()
+    # Phase 4: no labelled stubs remain — Download / Export (off: no token here) / Iterate are real
+    expect(page.get_by_test_id("download-repo")).to_be_visible()
+    expect(page.get_by_test_id("export-github")).to_have_text("GitHub export isn't set up yet")
+    expect(page.get_by_test_id("iterate-input")).to_be_enabled()
+    expect(page.get_by_test_id("settings-link")).to_have_count(0)  # an editor
+    expect(page.locator(".chip-stub")).to_have_count(0)
 
     # ---- build 2: gate pass, commit, broken commit, failure → partial demo → hint & retry ------
     (server3.scenario / "build.jsonl").write_text(
@@ -572,6 +641,11 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
         vpage.goto(f"{base}/b/{b1}")
         expect(vpage.get_by_test_id("result-ok")).to_be_visible()
         expect(vpage.get_by_test_id("notify-toggle")).to_have_count(0)
+        # Phase 4: a viewer may download, but gets no export / iterate controls
+        expect(vpage.get_by_test_id("download-repo")).to_be_visible()
+        expect(vpage.get_by_test_id("iterate-viewer")).to_be_visible()
+        for testid in ("export-github", "iterate-input", "iterate-submit", "settings-link"):
+            expect(vpage.get_by_test_id(testid)).to_have_count(0)
     finally:
         vctx.close()
     viewer_api = api_factory(base, "vic@smalltech.in", "viewer")
@@ -611,3 +685,252 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
     expect(row.get_by_test_id("row-retry")).to_have_text("Retry 1")
     expect(row.get_by_test_id("build-row-status")).to_have_text("Demo ready")
     expect(row.get_by_test_id("row-partial-demo")).to_have_count(0)
+
+
+# ---- Phase 4 gate step 3: download, export, iterate, settings (own server + fake GitHub) -----------------
+
+PORT_P4 = 8015
+DB_NAME_P4 = "code0_4g_e2e_test"
+GITHUB_TOKEN = "ghp_e2e_fake_github_token_4g_" + "Q" * 12
+CLAUDE_TOKEN = "sk-ant-oat01-e2e-4g-" + "K" * 40   # a fake `claude setup-token` value (fake CLI only)
+CHANGE = "add a footer saying hello"
+
+
+@pytest.fixture(scope="module")
+def github4(tmp_path_factory):
+    fake = start_fake_github(GITHUB_TOKEN, tmp_path_factory.mktemp("github4"))
+    yield fake
+    fake.stop()
+
+
+@pytest.fixture(scope="module")
+def server4(tmp_path_factory, github4):
+    from cryptography.fernet import Fernet
+
+    base = tmp_path_factory.mktemp("ui_fake_p4")
+    url = db_url(DB_NAME_P4)
+    prepare_database(url)
+    scenario = base / "scenario"
+    shutil.copytree(FIXTURES / "intake" / "e2e", scenario)
+    shutil.copy(FIXTURES / "streams" / "build_happy.jsonl", scenario / "build.jsonl")
+    probe = base / "worker-probe.jsonl"
+    srv = start_server(PORT_P4, {
+        "CODE0_ENV_FILE": "", "CODE0_DATABASE_URL": url, "CODE0_CLAUDE_BIN": FAKE_CLAUDE_BIN,
+        "FAKE_CLAUDE_SCENARIO": str(scenario), "CODE0_INTAKE_MIN_ROUNDS": "1",
+        "CODE0_INTAKE_MAX_ROUNDS": "2", "CODE0_SESSION_SECRET": "e2e-secret-" + "w" * 40,
+        "CODE0_NOTIFIER": "none",
+        "CODE0_GITHUB_TOKEN": GITHUB_TOKEN, "CODE0_GITHUB_API_URL": github4.url,
+        "CODE0_CREDENTIALS_STORE": "db", "CODE0_CREDENTIALS_KEY": Fernet.generate_key().decode(),
+        **worker_probe_env(probe),
+    }, data_dir=base / "data", log_path=base / "server.log")
+    srv.scenario = scenario
+    srv.probe = probe
+    yield srv
+    stop_server(srv)
+
+
+def _no_stub_chips(page: Page) -> None:
+    expect(page.locator(".chip-stub")).to_have_count(0)
+    expect(page.locator('.stub[aria-disabled="true"]')).to_have_count(0)
+    assert STUB_CHIP not in page.content(), page.url
+
+
+def test_phase4_walk_download_export_iterate_settings(server4, github4, context, browser, api_factory,
+                                                     tmp_path):
+    base = server4.url
+    email, name = "ivy@smalltech.in", "Ivy Iterate"
+    page = context.new_page()
+    dev_login(page, base, "editor", email, name)
+    expect(page.get_by_test_id("settings-link")).to_have_count(0)   # editors get no Settings link
+    _no_stub_chips(page)
+    api = api_factory(base, email, "editor", name)
+
+    # ---- a succeeded build ------------------------------------------------------------------------
+    page.get_by_test_id("skip-intake").check()
+    page.get_by_test_id("idea-input").fill(IDEA)
+    page.get_by_test_id("start-build").click()
+    expect(page).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"))
+    parent = page.url.rsplit("/", 1)[1]
+    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_visible(timeout=240_000)
+    expect(page.get_by_test_id("build-status")).to_have_text("Demo ready", timeout=30_000)
+    living = page.get_by_test_id("living")
+
+    # ---- "Download repo" → a zip with code0.json --------------------------------------------------
+    download = living.get_by_test_id("download-repo")
+    expect(download).to_have_attribute("href", f"/api/builds/{parent}/download.zip")
+    with page.expect_download() as dl_info:
+        download.click()
+    zip_path = tmp_path / "repo.zip"
+    dl_info.value.save_as(zip_path)
+    assert dl_info.value.suggested_filename.endswith("-r1.zip"), dl_info.value.suggested_filename
+    names = zip_names(zip_path.read_bytes())
+    assert zip_has(names, "code0.json"), names
+    assert not any("/.git/" in n for n in names)
+
+    # ---- "Export to GitHub" → "Exported to smallTechOrg/…" with the fake's URL --------------------
+    export = living.get_by_test_id("export-github")
+    expect(export).to_have_text("Export to GitHub")
+    export.click()
+    status = living.get_by_test_id("export-status")
+    expect(status).to_contain_text("Exported to smallTechOrg/", timeout=60_000)
+    link = living.get_by_test_id("export-link")
+    href = link.get_attribute("href")
+    full_name = link.inner_text()
+    assert full_name.startswith("smallTechOrg/") and full_name.endswith("-" + parent.removeprefix("b_")), full_name
+    assert href == f"{github4.url}/{full_name}", href
+    expect(export).to_have_text("Export again")
+    ex = api.get(f"/api/builds/{parent}").json()["exports"][0]
+    assert ex["status"] == "done" and ex["repo_full_name"] == full_name
+    assert github4.bare_ref(full_name) == ex["pushed_sha"]          # the fake's bare repo has HEAD
+    assert github4.bare_ref(full_name, "refs/tags/code0-rev-1") is not None
+    expect(living.get_by_test_id("export-sha")).to_contain_text(ex["pushed_sha"][:7])
+
+    # ---- the chat box: "add a footer saying hello" → a new page for revision 2 --------------------
+    (server4.scenario / "build.jsonl").write_text(
+        (FIXTURES / "streams" / "iterate_happy.jsonl").read_text())
+    expect(living.get_by_test_id("iterate-history")).to_contain_text(IDEA)
+    box = living.get_by_test_id("iterate-input")
+    expect(box).to_have_attribute("placeholder", "Describe a change, e.g. add a CSV export")
+    box.fill("x ")
+    living.get_by_test_id("iterate-submit").click()
+    expect(living.get_by_test_id("iterate-error")).to_have_text("Describe the change in 3 to 4000 characters.")
+    expect(page).to_have_url(f"{base}/b/{parent}")
+    box.fill(CHANGE)
+    living.get_by_test_id("iterate-submit").click()
+    expect(page).not_to_have_url(f"{base}/b/{parent}")
+    expect(page).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"))
+    rev2 = page.url.rsplit("/", 1)[1]
+    assert rev2 != parent
+    expect(page.get_by_test_id("revision-label")).to_contain_text("Revision 2 of RoomBook")
+    expect(page.get_by_test_id("revision-parent-link")).to_have_attribute("href", f"/b/{parent}")
+    history = page.get_by_test_id("iterate-history")
+    entry2 = history.locator('[data-testid="iterate-entry"][data-revision="2"]')
+    expect(entry2.get_by_test_id("iterate-entry-text")).to_have_text(CHANGE)
+    expect(entry2).to_contain_text(name)
+    expect(history.locator('[data-testid="iterate-entry"][data-revision="1"]')).to_contain_text(IDEA)
+    expect(page.locator('[data-testid="timeline-item"]', has_text="Change committed")).to_be_visible(
+        timeout=240_000)
+
+    # ---- "Demo ready" at /apps/<rev2>/ -----------------------------------------------------------
+    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_visible(timeout=240_000)
+    expect(page.get_by_test_id("build-status")).to_have_text("Demo ready", timeout=30_000)
+    demo_link = page.get_by_test_id("demo-link")
+    expect(demo_link).to_have_attribute("href", f"/apps/{rev2}/")
+    with context.expect_page() as popup:
+        demo_link.click()
+    expect(popup.value.get_by_text("Fixture FastAPI MVP says hello")).to_be_visible(timeout=120_000)
+    popup.value.close()
+    expect(page.get_by_test_id("iterate-input")).to_be_visible()      # the latest revision continues
+    expect(page.get_by_test_id("download-repo")).to_have_attribute("href", f"/api/builds/{rev2}/download.zip")
+    _no_stub_chips(page)
+
+    detail = api.get(f"/api/builds/{rev2}").json()
+    assert detail["status"] == "succeeded" and detail["revision"] == 2
+    assert detail["parent_build_id"] == parent and detail["root_build_id"] == parent
+    assert detail["change_request"] == CHANGE
+    assert [e["id"] for e in detail["lineage"]] == [parent, rev2]
+    titles = [e["title"] for e in read_events(api, rev2)]
+    assert any("iterate-2:" in t for t in titles), titles
+    assert log_has_claude_call(server4.log_text(), "iterate"), "no claude_call kind=iterate"
+    # B3: every worker ran without DB env / secrets and on the service storage
+    for build_id in (parent, rev2):
+        probes = read_worker_probe(server4.probe, build_id)
+        assert probes, f"no worker probe for {build_id}"
+        for rec in probes:
+            assert b3_violations(rec) == [], rec
+
+    # ---- the parent page lists revision 2 --------------------------------------------------------
+    page.goto(f"{base}/b/{parent}")
+    entry = page.locator('[data-testid="iterate-entry"][data-revision="2"]')
+    expect(entry.get_by_test_id("iterate-entry-text")).to_have_text(CHANGE)
+    expect(entry.get_by_test_id("iterate-entry-link")).to_have_attribute("href", f"/b/{rev2}")
+    expect(entry.get_by_test_id("iterate-entry-status")).to_have_text("Done")
+    expect(page.get_by_test_id("iterate-continues")).to_have_text("Changes continue on revision 2")
+    expect(page.get_by_test_id("iterate-latest-link")).to_have_attribute("href", f"/b/{rev2}")
+    expect(page.get_by_test_id("iterate-input")).to_have_count(0)
+    _no_stub_chips(page)
+    # the API agrees: only the latest revision can be changed
+    r = api.post(f"/api/builds/{parent}/iterate", json={"request": "another change please"})
+    assert r.status_code == 409 and r.json()["error"]["detail"]["latest_revision_id"] == rev2
+    page.goto(base + "/")
+    row = page.locator(f'[data-testid="build-row"][data-id="{rev2}"]')
+    expect(row.get_by_test_id("row-revision")).to_have_text("rev 2")
+    _no_stub_chips(page)
+
+    # ---- a viewer: may download, no export / iterate / settings ---------------------------------
+    vctx = browser.new_context(viewport={"width": 1280, "height": 900})
+    vctx.set_default_timeout(20_000)
+    try:
+        vpage = vctx.new_page()
+        dev_login(vpage, base, "viewer", "val@smalltech.in", "Val Viewer")
+        expect(vpage.get_by_test_id("settings-link")).to_have_count(0)
+        vpage.goto(f"{base}/b/{rev2}")
+        expect(vpage.get_by_test_id("download-repo")).to_be_visible()
+        expect(vpage.get_by_test_id("export-status")).to_contain_text("Exported to smallTechOrg/")
+        expect(vpage.get_by_test_id("iterate-viewer")).to_be_visible()
+        for testid in ("export-github", "iterate-input", "iterate-submit"):
+            expect(vpage.get_by_test_id(testid)).to_have_count(0)
+        resp = vpage.goto(f"{base}/settings")
+        assert resp.status == 403
+        expect(vpage.get_by_test_id("forbidden-message")).to_have_text("Only code0 admins can change settings")
+    finally:
+        vctx.close()
+
+    # ---- as admin: Settings → Claude login → paste → "Saved" → "Test login" → OK -----------------
+    actx = browser.new_context(viewport={"width": 1280, "height": 900})
+    actx.set_default_timeout(20_000)
+    try:
+        apage = actx.new_page()
+        dev_login(apage, base, "admin", "ada@smalltech.in", "Ada Admin")
+        expect(apage.get_by_test_id("claude-account-settings")).to_be_visible()
+        apage.get_by_test_id("settings-link").click()
+        expect(apage).to_have_url(f"{base}/settings")
+        expect(apage.get_by_test_id("settings-title")).to_have_text("Settings — smalltech")
+        login = apage.get_by_test_id("claude-login")
+        source = login.get_by_test_id("claude-login-source")
+        expect(source).to_have_text("smallTech owner's Claude Pro (fallback)")
+        expect(login.get_by_test_id("claude-login-store")).to_have_text("Saved encrypted in the database")
+        expect(login.get_by_test_id("claude-token-remove")).to_be_hidden()
+        token_input = login.get_by_test_id("claude-token-input")
+        expect(token_input).to_have_attribute("type", "password")
+        # client-side check: a too-short value is never sent
+        token_input.fill("short")
+        login.get_by_test_id("claude-token-save").click()
+        expect(login.get_by_test_id("claude-login-error")).to_contain_text("Paste the whole token")
+        token_input.fill(CLAUDE_TOKEN)
+        login.get_by_test_id("claude-token-save").click()
+        expect(login.get_by_test_id("claude-token-saved")).to_have_text("Saved")
+        expect(token_input).to_have_value("")                         # never kept, never shown again
+        expect(source).to_contain_text("This team's own Claude login (saved ")
+        expect(source).to_contain_text("by Ada Admin")
+        expect(login.get_by_test_id("claude-token-remove")).to_be_visible()
+        assert CLAUDE_TOKEN not in apage.content()
+        login.get_by_test_id("claude-token-test").click()             # one credential_check, fake CLI
+        check = login.get_by_test_id("claude-token-check")
+        expect(check).to_have_text("Claude login works · just now", timeout=60_000)
+        login.get_by_test_id("claude-token-test").click()             # at most one per minute
+        expect(login.get_by_test_id("claude-login-error")).to_have_text("Try again in a minute.")
+        apage.reload()
+        expect(check).to_contain_text("Claude login works")
+        expect(source).to_contain_text("This team's own Claude login")
+        assert CLAUDE_TOKEN not in apage.content()
+        _no_stub_chips(apage)
+        admin_api = api_factory(base, "ada@smalltech.in", "admin", "Ada Admin")
+        status_body = admin_api.get("/api/tenant/claude").text
+        assert CLAUDE_TOKEN not in status_body and '"source":"tenant"' in status_body.replace(" ", "")
+        # Remove (confirm dialog) → back to the owner's login
+        apage.once("dialog", lambda d: d.accept())
+        login.get_by_test_id("claude-token-remove").click()
+        expect(source).to_have_text("smallTech owner's Claude Pro (fallback)")
+        expect(login.get_by_test_id("claude-token-remove")).to_be_hidden()
+    finally:
+        actx.close()
+    assert log_has_claude_call(server4.log_text(), "credential_check"), "Test login ran no CLI call"
+    assert CLAUDE_TOKEN not in server4.log_text()
+    assert GITHUB_TOKEN not in server4.log_text()
+
+    # ---- as editor: /settings → the 403 page -------------------------------------------------------
+    resp = page.goto(f"{base}/settings")
+    assert resp.status == 403
+    expect(page.get_by_test_id("forbidden-message")).to_have_text("Only code0 admins can change settings")
+    expect(page.get_by_test_id("claude-token-input")).to_have_count(0)

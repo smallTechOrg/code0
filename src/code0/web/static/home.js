@@ -1,4 +1,4 @@
-// Home: idea form (editors), builds list polled every 5 s.
+// Home: idea form (editors), builds list polled every 5 s (Phase 4: "rev N" chip, Slack mark).
 (function () {
   "use strict";
   var c = window.code0, el = c.el;
@@ -37,6 +37,10 @@
           ]),
         ]),
         el("div", { class: "build-row-side" }, [
+          (b.revision || 1) > 1 ? el("span", { class: "badge badge-grey", testid: "row-revision",
+                                              text: "rev " + b.revision }) : null,
+          b.origin === "mcp" ? el("span", { class: "badge badge-slack", testid: "row-slack",
+                                            title: "Started from Slack", text: "Slack" }) : null,
           b.retry_count ? el("span", { class: "badge badge-amber", testid: "row-retry",
                                        text: "Retry " + b.retry_count }) : null,
           el("span", { class: "badge badge-" + st.tone, testid: "build-row-status", text: st.text }),
@@ -165,6 +169,9 @@
       if (e.status !== 401) c.showError("Couldn't load your account: " + e.message);
       return;
     }
+    var admin = c.isAdmin();
+    document.getElementById("claude-account-admin").hidden = !admin;
+    document.getElementById("claude-account-other").hidden = admin;
     if (c.isEditor()) {
       document.getElementById("idea-form").hidden = false;
       setupAwayOptions(me);

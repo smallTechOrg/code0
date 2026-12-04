@@ -1,6 +1,8 @@
 // Build page: status + timers, stage rail, needs-you cards, brief, highlights timeline (SSE), Q&A
 // history and the result area; Phase 3: the Slack-notifications switch, the answer-timeout line and
-// recovery on a failed build (partial demo, give a hint & retry, earlier attempts).
+// recovery on a failed build (partial demo, give a hint & retry, earlier attempts); Phase 4: a living
+// project — the revision line, the iterate chat (lineage history + "Send change"), Download repo and
+// Export to GitHub (polled every 2 s).
 // All server text (hints, names, reasons) goes through textContent (code0.el) — never innerHTML.
 (function () {
   "use strict";
@@ -70,6 +72,8 @@
     if (build && c.isTerminal(build.status)) {
       // a failed build can still be retried by another editor: look again now and then
       if (build.status === "failed" && build.can_retry) pollTimer = setTimeout(load, 30000);
+      // another revision of this lineage is still running: keep its status in the chat history fresh
+      else if (lineageBusy()) pollTimer = setTimeout(load, 15000);
       return;
     }
     pollTimer = setTimeout(load, build && build.status === "intake" ? 4000 : 15000);
@@ -105,6 +109,8 @@
     renderBrief();
     renderHistory();
     renderResult();
+    renderRevision();
+    renderLiving();
   }
 
   // ---- Phase 3: Slack notifications switch + answer-timeout line -----------------------------
@@ -485,15 +491,6 @@
           copy,
         ]));
       }
-      panel.appendChild(el("div", { class: "row wrap stubs" }, [
-        c.stubButton("Export to GitHub", "stub-export-github"),
-        c.stubButton("Download repo", "stub-download-repo"),
-      ]));
-      panel.appendChild(el("div", { class: "iterate stub", "aria-disabled": "true", testid: "stub-iterate" }, [
-        el("label", { class: "label" }, ["Iterate on this build ", c.stubChip()]),
-        el("textarea", { rows: "2", disabled: true, placeholder: "e.g. add a dark mode — coming in a later phase" }),
-        el("button", { type: "button", class: "btn stub", disabled: true, "aria-disabled": "true", text: "Send" }),
-      ]));
       var earlier = hintHistory();
       if (earlier) panel.appendChild(earlier);
       box.appendChild(panel);
@@ -628,6 +625,298 @@
       el("summary", { text: "Earlier attempts (" + hints.length + ")" }),
       el("ol", { class: "hint-list" }, items),
     ]);
+  }
+
+  // ---- Phase 4: a living project -------------------------------------------------------------
+  var REQUEST_MIN = 3, REQUEST_MAX = 4000;
+  var livingKeys = { code: null, iterate: null };
+  var rootIdea = null, rootIdeaAsked = false;
+  var exportLocal = null;     // the newest export we started or polled (fresher than build.exports)
+  var exportWatching = null;  // export id being polled every 2 s
+  var exportPoll = null;
+  var exportErr = "";         // the last start-export refusal (plain sentence)
+
+  function enc(v) { return encodeURIComponent(v); }
+
+  function lineageBusy() {
+    return (build.lineage || []).some(function (e) { return e.id !== build.id && !c.isTerminal(e.status); });
+  }
+
+  function safeHttpUrl(url) { return typeof url === "string" && /^https?:\/\//i.test(url) ? url : null; }
+
+  // "Revision 2 of <title>" + a link to the previous revision; "Started from Slack" for MCP builds.
+  function renderRevision() {
+    var line = document.getElementById("revision-line");
+    var label = document.getElementById("revision-label");
+    var rev = build.revision || 1;
+    document.getElementById("origin-slack").hidden = build.origin !== "mcp";
+    c.clear(label);
+    if (rev > 1) {
+      label.appendChild(document.createTextNode("Revision " + rev + " of " + (build.title || "this build")));
+      if (build.parent_build_id) {
+        label.appendChild(document.createTextNode(" · "));
+        label.appendChild(el("a", { href: "/b/" + enc(build.parent_build_id), testid: "revision-parent-link",
+                                    text: "previous revision" }));
+      }
+    }
+    label.hidden = rev <= 1;
+    line.hidden = rev <= 1 && build.origin !== "mcp";
+  }
+
+  function renderLiving() {
+    var terminal = c.isTerminal(build.status);
+    var show = (build.lineage || []).length > 1 || (terminal && !!build.download_url);
+    document.getElementById("living").hidden = !show;
+    if (!show) return;
+    renderCodeActions(terminal);
+    renderIterate(terminal);
+    var ex = latestExport();
+    if (ex && (ex.status === "pending" || ex.status === "running") && exportWatching !== ex.id) watchExport(ex.id);
+    if ((build.revision || 1) > 1 && !rootIdeaAsked) fetchRootIdea();
+  }
+
+  // ---- Download repo + Export to GitHub ----
+  function latestExport() {
+    var fromBuild = (build.exports || [])[0] || null;
+    if (!exportLocal) return fromBuild;
+    if (!fromBuild) return exportLocal;
+    if (fromBuild.id === exportLocal.id) {
+      var fin = function (x) { return x.status === "done" || x.status === "failed"; };
+      return fin(fromBuild) && !fin(exportLocal) ? fromBuild : exportLocal;
+    }
+    return String(exportLocal.created_at || "") >= String(fromBuild.created_at || "") ? exportLocal : fromBuild;
+  }
+
+  function exportBusy(ex) { return !!ex && (ex.status === "pending" || ex.status === "running"); }
+
+  function renderCodeActions(terminal, force) {
+    var area = document.getElementById("living-code");
+    var ex = latestExport();
+    var key = JSON.stringify([terminal, build.download_url, build.github_available, c.isEditor(), ex, exportErr]);
+    if (key === livingKeys.code && !force) return;
+    livingKeys.code = key;
+    c.clear(area);
+    if (!terminal || !build.download_url) return;
+    area.appendChild(el("h2", { text: "Take the code" }));
+    var actions = el("div", { class: "living-actions" }, [
+      el("a", { href: build.download_url, class: "btn", testid: "download-repo", download: "",
+                text: "Download repo" }),
+    ]);
+    if (c.isEditor()) actions.appendChild(exportButton(ex));
+    area.appendChild(actions);
+    var line = exportStatusLine(ex);
+    if (line) area.appendChild(line);
+    if (exportErr) area.appendChild(el("p", { class: "form-error", testid: "export-error", role: "alert", text: exportErr }));
+  }
+
+  function exportButton(ex) {
+    if (!build.github_available) {
+      return el("button", { type: "button", class: "btn", testid: "export-github", disabled: true,
+                            "aria-disabled": "true", text: "GitHub export isn't set up yet" });
+    }
+    var busy = exportBusy(ex);
+    var btn = el("button", { type: "button", class: "btn", testid: "export-github", disabled: busy,
+      text: busy ? "Exporting…" : (ex && ex.status === "done" ? "Export again" : "Export to GitHub") });
+    btn.addEventListener("click", function () { startExport(btn); });
+    return btn;
+  }
+
+  function exportStatusLine(ex) {
+    if (!ex) return null;
+    if (exportBusy(ex)) {
+      return el("p", { class: "muted export-status", testid: "export-status", role: "status",
+                       text: "Exporting to GitHub…" });
+    }
+    if (ex.status === "done") {
+      var url = safeHttpUrl(ex.repo_url);
+      var name = ex.repo_full_name || "GitHub";
+      return el("p", { class: "export-status ok-line", testid: "export-status" }, [
+        "Exported to ",
+        url ? el("a", { href: url, target: "_blank", rel: "noopener", testid: "export-link", text: name })
+            : el("span", { testid: "export-link", text: name }),
+        ex.pushed_sha ? el("span", { class: "muted small", testid: "export-sha",
+                                     text: " · commit " + String(ex.pushed_sha).slice(0, 7) }) : null,
+      ]);
+    }
+    if (ex.status === "failed") {
+      return el("p", { class: "form-error export-status", testid: "export-failed", role: "alert",
+                       text: ex.error || "The export to GitHub failed." });
+    }
+    return null;
+  }
+
+  async function startExport(btn) {
+    btn.disabled = true;
+    btn.textContent = "Exporting…";
+    exportErr = "";
+    try {
+      var res = await c.api("POST", "/api/builds/" + enc(buildId) + "/export/github", {});
+      exportLocal = res && res.export ? res.export : null;
+      if (exportLocal) watchExport(exportLocal.id);
+    } catch (e) {
+      exportErr = e.message;
+      if (e.status === 409) scheduleRefresh();
+    }
+    renderCodeActions(c.isTerminal(build.status), true);
+  }
+
+  function watchExport(id) {
+    clearTimeout(exportPoll);
+    exportWatching = id;
+    async function tickExport() {
+      if (exportWatching !== id) return;
+      try {
+        var ex = await c.api("GET", "/api/builds/" + enc(buildId) + "/exports/" + enc(id));
+        exportLocal = ex;
+        renderCodeActions(c.isTerminal(build.status), true);
+        if (ex.status === "done" || ex.status === "failed") { exportWatching = null; return; }
+      } catch (e) {
+        if (e.status === 401 || e.status === 404) { exportWatching = null; return; }
+        // a network hiccup: keep polling
+      }
+      exportPoll = setTimeout(tickExport, 2000);
+    }
+    exportPoll = setTimeout(tickExport, 2000);
+  }
+
+  // ---- the iterate chat ----
+  function fetchRootIdea() {
+    rootIdeaAsked = true;
+    var root = (build.lineage || [])[0];
+    if (!root || root.id === build.id) return;
+    c.api("GET", "/api/builds/" + enc(root.id)).then(function (d) {
+      rootIdea = d && d.idea ? d.idea : null;
+      livingKeys.iterate = null;
+      renderIterate(c.isTerminal(build.status));
+    }).catch(function () { /* the title stands in for it */ });
+  }
+
+  function originalIdea() {
+    if ((build.revision || 1) === 1) return build.idea || build.title || "";
+    return rootIdea || build.title || "The original build";
+  }
+
+  function entryStatus(status) {
+    if (status === "succeeded") return { text: "Done", tone: "green" };
+    return c.statusInfo({ status: status });
+  }
+
+  function historyList() {
+    var ol = el("ol", { class: "iterate-history", testid: "iterate-history" });
+    (build.lineage || []).forEach(function (entry) {
+      var current = entry.id === build.id;
+      var st = entryStatus(entry.status);
+      var who = entry.created_by && entry.created_by.name ? entry.created_by.name : "someone";
+      var first = (entry.revision || 1) === 1;
+      ol.appendChild(el("li", { class: "iterate-entry" + (current ? " is-current" : ""), testid: "iterate-entry",
+                                dataset: { id: entry.id, revision: String(entry.revision || 1) } }, [
+        el("div", { class: "row between wrap small" }, [
+          el("span", {}, [
+            el("strong", { text: "Revision " + (entry.revision || 1) }),
+            " · " + (first ? "the original idea" : "change") + " · " + who +
+              (entry.created_at ? " · " + new Date(entry.created_at).toLocaleString() : ""),
+          ]),
+          el("span", { class: "row", style: "margin:0" }, [
+            el("span", { class: "badge badge-" + st.tone, testid: "iterate-entry-status", text: st.text }),
+            current ? el("span", { class: "muted small", text: "this page" })
+                    : el("a", { href: "/b/" + enc(entry.id), class: "btn btn-small", testid: "iterate-entry-link",
+                                text: "Open revision " + (entry.revision || 1) }),
+          ]),
+        ]),
+        el("p", { class: "msg", testid: "iterate-entry-text",
+                  text: first ? originalIdea() : (entry.change_request || "") }),
+      ]));
+    });
+    return ol;
+  }
+
+  function renderIterate(terminal) {
+    var box = document.getElementById("iterate");
+    var key = JSON.stringify([build.status, build.lineage, build.latest_revision_id, build.can_iterate,
+                              !!build.download_url, c.isEditor(), rootIdea]);
+    if (key === livingKeys.iterate) return;  // unchanged: keep what the person is typing
+    livingKeys.iterate = key;
+    var old = box.querySelector("#iterate-input");
+    var typed = old ? old.value : "";
+    c.clear(box);
+    box.appendChild(el("h2", { text: "Iterate on this build" }));
+    box.appendChild(historyList());
+    var latestId = build.latest_revision_id || build.id;
+    if (latestId !== build.id) {
+      var latest = (build.lineage || []).filter(function (e) { return e.id === latestId; })[0] || {};
+      box.appendChild(el("p", { class: "muted", testid: "iterate-continues" }, [
+        "Changes continue on ",
+        el("a", { href: "/b/" + enc(latestId), testid: "iterate-latest-link",
+                  text: "revision " + (latest.revision || "") }),
+      ]));
+      return;
+    }
+    if (!terminal) {
+      box.appendChild(el("p", { class: "muted small", testid: "iterate-wait",
+                                text: "You can ask for the next change once this revision has finished." }));
+      return;
+    }
+    if (!c.isEditor()) {
+      box.appendChild(el("p", { class: "muted small", testid: "iterate-viewer",
+                                text: "An editor can change this build by describing what to change." }));
+      return;
+    }
+    if (!build.can_iterate) {
+      box.appendChild(el("p", { class: "muted", testid: "iterate-unavailable",
+        text: build.download_url ? "Another revision of this build is still running."
+                                 : "This build has no code to change yet" }));
+      return;
+    }
+    box.appendChild(iterateForm(typed));
+  }
+
+  function iterateForm(typed) {
+    var wrap = el("div", { class: "iterate-form" });
+    var input = el("textarea", { rows: "3", maxlength: String(REQUEST_MAX), id: "iterate-input",
+                                 testid: "iterate-input", "aria-label": "Describe a change",
+                                 placeholder: "Describe a change, e.g. add a CSV export" });
+    input.value = typed || "";
+    var counter = el("span", { class: "muted small", testid: "iterate-counter",
+                               text: input.value.length + " / " + REQUEST_MAX });
+    input.addEventListener("input", function () { counter.textContent = input.value.length + " / " + REQUEST_MAX; });
+    var err = el("p", { class: "form-error", testid: "iterate-error", role: "alert", hidden: true });
+    var submit = el("button", { type: "button", class: "btn btn-primary", testid: "iterate-submit", text: "Send change" });
+    submit.addEventListener("click", async function () {
+      var request = input.value.trim();
+      c.clear(err);
+      err.hidden = true;
+      if (request.length < REQUEST_MIN || request.length > REQUEST_MAX) {
+        err.textContent = "Describe the change in " + REQUEST_MIN + " to " + REQUEST_MAX + " characters.";
+        err.hidden = false;
+        input.focus();
+        return;
+      }
+      submit.disabled = true;
+      submit.textContent = "Sending…";
+      try {
+        var child = await c.api("POST", "/api/builds/" + enc(buildId) + "/iterate", { request: request });
+        window.location.assign("/b/" + enc(child.id));
+      } catch (e) {
+        err.appendChild(document.createTextNode(e.message));
+        var latest = e.detail && e.detail.latest_revision_id;
+        if (latest) {
+          err.appendChild(document.createTextNode(" "));
+          err.appendChild(el("a", { href: "/b/" + enc(latest), testid: "iterate-error-latest",
+                                    text: "Open the latest revision" }));
+        }
+        err.hidden = false;
+        submit.disabled = false;
+        submit.textContent = "Send change";
+        if (e.status === 409) scheduleRefresh();
+      }
+    });
+    wrap.appendChild(el("label", { class: "label", for: "iterate-input", text: "Describe a change" }));
+    wrap.appendChild(input);
+    wrap.appendChild(el("div", { class: "row between small" }, [
+      el("span", { class: "muted", text: "A new revision with its own demo starts from this one's code." }), counter]));
+    wrap.appendChild(err);
+    wrap.appendChild(el("div", { class: "row" }, [submit]));
+    return wrap;
   }
 
   // ---- timeline ------------------------------------------------------------------------------
