@@ -18,11 +18,22 @@ def get_storage() -> Storage:
         settings = get_settings()
         if settings.storage == "local":
             _storage = LocalBucket(settings.data_path / "bucket")
-        else:
-            raise NotImplementedError("GCS storage arrives in Phase 2 (slice 2A)")
+        elif settings.storage == "gcs":
+            from code0.storage.gcs import GcsBucket  # lazy: google-cloud-storage only when selected
+
+            if not settings.gcs_bucket:
+                raise StorageError("CODE0_GCS_BUCKET is required when CODE0_STORAGE=gcs")
+            _storage = GcsBucket(settings.gcs_bucket)
+        else:  # pragma: no cover - Literal-validated by Settings
+            raise StorageError(f"unknown CODE0_STORAGE {settings.storage!r}")
     return _storage
 
 
 def reset_storage() -> None:
     global _storage
+    if _storage is not None and hasattr(_storage, "close"):
+        try:
+            _storage.close()
+        except OSError:
+            pass
     _storage = None

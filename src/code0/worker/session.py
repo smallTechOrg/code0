@@ -178,6 +178,10 @@ class BuildWorker:
             log.error("worker_internal_error", extra={"build_id": self.build_id}, exc_info=True)
             return self._fail(FailureKind.internal)
         finally:
+            try:  # GCS buffers stream lines into chunks; make the tail durable before we exit
+                self.storage.flush_log(self.build_id)
+            except OSError:
+                log.warning("stream_log_flush_failed", extra={"build_id": self.build_id})
             self._hb_stop.set()
             if self._hb is not None:
                 self._hb.join(timeout=5)

@@ -32,7 +32,7 @@ whether the worker is a local process or a cloud job.
 | DB | `db/engine.py`, `db/models.py`, `db/migrations/` | engine + `session_scope()` (reset seam for tests), ORM models for all tables in spec/data.md, Alembic |
 | Event log | `events.py` | `append(session, build_id, kind, title, detail) -> Event` (row-locks the build, `last_seq+1`), `since(session, build_id, seq, limit)`; logs `event=highlight` when the appending transaction commits |
 | Question cards | `questions.py` | create card, validate answers against options, `answer()`, `assume_defaults()`, `cancel_pending()`; pure validation helpers |
-| Storage | `storage/base.py`, `storage/local.py` | `Storage` protocol + `LocalBucket`; `get_storage()` |
+| Storage | `storage/base.py`, `storage/local.py`, `storage/gcs.py` | `Storage` protocol + `validate_key`; `LocalBucket`; `GcsBucket` (see "Storage on GCS"); `get_storage()` selects by `CODE0_STORAGE` |
 | Claude CLI layer | `claude/cli.py`, `claude/limits.py`, `claude/credentials.py` | the only place that spawns `claude`: argv builders per call kind, env hygiene, `run_json()` (intake), `run_stream()` (build, line callback, cancel hook, process group), `event=claude_call` logging; limit detection + reset parsing; per-tenant credential seam |
 | Auth | `auth/sessions.py` (scaffold), `auth/oidc.py`, `auth/dev_login.py`, `auth/routes.py` (1A) | sessions + `require_role()` dependency + CSRF check; Zer0 OIDC client; dev login |
 | Intake | `intake/service.py`, `intake/schema.py`, `intake/loop.py`, `intake/routes.py` | create build, render prompt, run round, validate/repair, create cards, write brief, queue |
@@ -49,6 +49,8 @@ whether the worker is a local process or a cloud job.
 # storage/base.py
 class Storage(Protocol):
     def append_log(self, build_id: str, line: str) -> None: ...        # raw stream line, newline added
+    def flush_log(self, build_id: str | None = None) -> None: ...       # make buffered lines durable (local: no-op)
+    def read_log(self, build_id: str) -> bytes: ...                    # whole raw log, all chunks in order
     def put_file(self, key: str, src: Path) -> None: ...
     def get_file(self, key: str, dest: Path) -> bool: ...                # False if missing
     def put_bytes(self, key: str, data: bytes) -> None: ...
@@ -163,6 +165,7 @@ src/code0/
     __init__.py           # get_storage()
     base.py
     local.py
+    gcs.py                # GcsBucket (Phase 2)
   claude/
     __init__.py
     cli.py
@@ -271,13 +274,40 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_BUILD_MAX_HOURS` | `6` | active-time cap |
 | `CODE0_TZ` | machine zone | reset-time parsing fallback |
 | `CODE0_DATA_DIR` | `./data` | bucket, workspaces, demos, logs |
-| `CODE0_STORAGE` / `CODE0_GCS_BUCKET` | `local` / unset | Phase 2: `gcs` |
+| `CODE0_STORAGE` / `CODE0_GCS_BUCKET` | `local` / unset | `gcs` → `GcsBucket(CODE0_GCS_BUCKET)` (bucket required; ADC credentials) |
 | `CODE0_RUNNER` | `local` | Phase 2: `cloudrun` |
 | `CODE0_WORKER_CMD` | `<python> -m code0.worker` | tests point it at `tests/fixtures/stub_worker.py` |
 | `CODE0_UV_BIN` | `uv` | used to install/start demos |
 | `CODE0_DEMO_MAX_RUNNING` / `CODE0_DEMO_IDLE_MIN` | `3` / `15` | |
 | `CODE0_LOG_LEVEL` | `INFO` | |
 | `CODE0_REAL_CLAUDE` / `CODE0_REAL_E2E` | `0` / `0` | enable real-CLI tests |
+
+### Storage on GCS (`storage/gcs.py`, slice 2A)
+
+- **Selection:** `CODE0_STORAGE=gcs` + `CODE0_GCS_BUCKET=<name>` (missing bucket → `StorageError` at
+  `get_storage()`). The `google.cloud.storage.Client()` is created lazily with Application Default
+  Credentials (Cloud Run service account; `gcloud auth application-default login` locally) — no key files.
+  The SA needs object create/get/list/delete on the bucket (`roles/storage.objectAdmin`); the client's
+  background bucket-metadata lookup (`storage.buckets.get`) is optional and degrades silently on 403.
+- **Keys:** identical layout and validation (`validate_key`) to `LocalBucket`.
+- **Writes:** single uploads are atomic on GCS. `repo.bundle`/`state.json` have one writer (the build's
+  worker) and are overwritten unconditionally; stream chunks are create-only (`if_generation_match=0`).
+- **Append on immutable objects:** lines buffer in memory per build and flush as numbered chunks
+  `builds/<id>/stream/<n>.jsonl` when the buffer reaches 256 KiB, when its oldest line is 5 s old (on the
+  next append or via a background flusher thread), and on `flush_log()` (the worker calls it when the
+  session ends). A new process lists the prefix once and continues after the highest chunk; a 412 on a
+  chunk means another writer owns that number, so we move on instead of overwriting. `read_log`
+  concatenates chunks in numeric order. Chosen over `compose` (rewrite per append, 32-source cap).
+  A hard kill can lose at most ~5 s of raw log lines (never events, bundles, or state).
+- **Retries/timeouts:** every call passes google-api-core's `DEFAULT_RETRY` (exponential backoff on
+  408/429/5xx/connection errors — also for the unconditional overwrites, which are idempotent) and a
+  per-request timeout (60 s; 600 s for bundle up/download). Failures surface as `StorageError` (an
+  `OSError`), so the worker's existing handling applies (3 checkpoint tries → `storage_error`; a failed
+  log flush is logged and the build continues, the lines stay buffered for the next flush).
+- **Tests:** the Storage contract suite (`tests/unit/storage/test_storage_contract.py`) runs against
+  both backends; GCS runs the real client against `tests/fixtures/fake_gcs.py`, an in-process HTTP fake
+  of the JSON API (multipart + resumable upload, media download, list paging, delete, 412/404, fault
+  injection).
 
 ## Conventions
 

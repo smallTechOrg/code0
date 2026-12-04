@@ -267,3 +267,55 @@ def real_claude_bin(monkeypatch):
                        else "claude")
     reset_settings()
     return os.environ["CODE0_CLAUDE_BIN"]
+
+
+# ---- fake GCS (slice 2A) ------------------------------------------------------------------------------
+GCS_TEST_BUCKET = "code0-test-bucket"
+
+
+def _load_fake_gcs():
+    import importlib.util
+    import sys
+
+    name = "code0_tests_fake_gcs"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / "fixtures" / "fake_gcs.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+@pytest.fixture
+def fake_gcs():
+    """A local GCS JSON-API server (real HTTP) the real google-cloud-storage client talks to."""
+    server = _load_fake_gcs().FakeGcs().start()
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+@pytest.fixture
+def gcs_bucket_factory(fake_gcs):
+    """``make(**kw)`` → a ``GcsBucket`` on the fake server (fast retries); closed at teardown."""
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud import storage as gcs
+
+    from code0.storage.gcs import GcsBucket
+    from google.cloud.storage.retry import DEFAULT_RETRY
+
+    made = []
+
+    def make(**kw):
+        client = gcs.Client(project="test", credentials=AnonymousCredentials(),
+                            client_options={"api_endpoint": fake_gcs.url})
+        kw.setdefault("retry", DEFAULT_RETRY.with_delay(initial=0.01, maximum=0.05).with_timeout(3))
+        kw.setdefault("timeout", 10)
+        b = GcsBucket(GCS_TEST_BUCKET, client=client, **kw)
+        made.append(b)
+        return b
+
+    yield make
+    for b in made:
+        b._stop.set()

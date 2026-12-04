@@ -1,0 +1,216 @@
+"""A tiny in-process GCS JSON-API server for tests (``fake-gcs-server`` is not installed here).
+
+The real ``google-cloud-storage`` client talks to it over HTTP via ``client_options={"api_endpoint":
+url}`` + ``AnonymousCredentials``, so the code under test runs the genuine client code paths (multipart
+and resumable uploads, media downloads, ``exists``, ``list_blobs`` with paging, ``delete``, generation
+preconditions → 412, 404s).
+
+Knobs:
+- ``fail_next(n, status=503, methods=None)`` — the next ``n`` matching requests answer ``status``;
+- ``page_size`` — max items per list page (exercises ``nextPageToken``);
+- ``requests`` — recorded ``(method, path, query)`` tuples;
+- ``objects`` — ``{(bucket, name): (data, generation)}``.
+"""
+
+from __future__ import annotations
+
+import base64
+import struct
+import hashlib
+import json
+import re
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+import google_crc32c
+
+
+class FakeGcs:
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], tuple[bytes, int]] = {}
+        self.requests: list[tuple[str, str, dict]] = []
+        self.page_size = 1000
+        self._gen = 0
+        self._fail: list[tuple[int, set[str] | None]] = []
+        self._uploads: dict[str, dict] = {}
+        self._lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    # ---- lifecycle ------------------------------------------------------------------------------------
+    def start(self) -> "FakeGcs":
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):  # quiet
+                pass
+
+            def _handle(self):
+                fake._dispatch(self)
+
+            do_GET = do_POST = do_PUT = do_DELETE = _handle
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                        kwargs={"poll_interval": 0.05}, daemon=True)
+        self._thread.start()
+        return self
+
+    @property
+    def url(self) -> str:
+        assert self._server is not None
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def fail_next(self, n: int, status: int = 503, methods: set[str] | None = None) -> None:
+        with self._lock:
+            self._fail.extend([(status, methods)] * n)
+
+    # ---- helpers --------------------------------------------------------------------------------------
+    def _resource(self, bucket: str, name: str) -> dict:
+        data, gen = self.objects[(bucket, name)]
+        return {"kind": "storage#object", "bucket": bucket, "name": name, "size": str(len(data)),
+                "generation": str(gen), "metageneration": "1",
+                "md5Hash": base64.b64encode(hashlib.md5(data).digest()).decode(),
+                "crc32c": _crc(data),
+                "id": f"{bucket}/{name}/{gen}"}
+
+    def _store(self, bucket: str, name: str, data: bytes, q: dict) -> tuple[int, dict]:
+        with self._lock:
+            cur = self.objects.get((bucket, name))
+            igm = q.get("ifGenerationMatch")
+            if igm is not None and int(igm) != (cur[1] if cur else 0):
+                return 412, _err(412, "conditionNotMet")
+            self._gen += 1
+            self.objects[(bucket, name)] = (data, self._gen)
+            return 200, self._resource(bucket, name)
+
+    def _dispatch(self, h: BaseHTTPRequestHandler) -> None:
+        u = urlparse(h.path)
+        q = {k: v[-1] for k, v in parse_qs(u.query).items()}
+        length = int(h.headers.get("Content-Length") or 0)
+        body = h.rfile.read(length) if length else b""
+        self.requests.append((h.command, u.path, q))
+        with self._lock:
+            fail = None
+            # the client's background bucket-metadata fetch (GET /storage/v1/b/<bucket>) is not an
+            # object call under test — never let it consume an injected failure
+            bucket_meta = re.fullmatch(r"/storage/v1/b/[^/]+", u.path) is not None
+            for i, (status, methods) in enumerate(self._fail):
+                if not bucket_meta and (methods is None or h.command in methods):
+                    fail = status
+                    del self._fail[i]
+                    break
+        if fail is not None:
+            return _send(h, fail, _err(fail, "backendError"))
+        try:
+            status, payload, headers = self._route(h, u.path, q, body)
+        except KeyError:
+            status, payload, headers = 404, _err(404, "notFound"), {}
+        _send(h, status, payload, headers)
+
+    def _route(self, h, path: str, q: dict, body: bytes):
+        m = re.fullmatch(r"/upload/storage/v1/b/([^/]+)/o", path)
+        if m and h.command == "POST":
+            bucket = m.group(1)
+            kind = q.get("uploadType")
+            if kind == "multipart":
+                meta, data = _parse_multipart(h.headers["Content-Type"], body)
+                return (*self._store(bucket, meta["name"], data, q), {})
+            if kind == "media":
+                return (*self._store(bucket, q["name"], body, q), {})
+            if kind == "resumable":
+                meta = json.loads(body or b"{}")
+                uid = uuid.uuid4().hex
+                self._uploads[uid] = {"bucket": bucket, "name": meta.get("name") or q.get("name"),
+                                      "q": q, "data": bytearray()}
+                loc = f"{self.url}/upload/storage/v1/b/{bucket}/o?uploadType=resumable&upload_id={uid}"
+                return 200, b"", {"Location": loc}
+        if m and h.command == "PUT" and q.get("uploadType") == "resumable":
+            up = self._uploads[q["upload_id"]]
+            up["data"] += body
+            rng = h.headers.get("Content-Range", "")
+            total = rng.rsplit("/", 1)[-1] if "/" in rng else "*"
+            if total != "*" and len(up["data"]) >= int(total):
+                del self._uploads[q["upload_id"]]
+                return (*self._store(up["bucket"], up["name"], bytes(up["data"]), up["q"]), {})
+            return 308, b"", {"Range": f"bytes=0-{len(up['data']) - 1}"}
+        m = re.fullmatch(r"/download/storage/v1/b/([^/]+)/o/(.+)", path)
+        if m and h.command == "GET":
+            bucket, name = m.group(1), unquote(m.group(2))
+            data, gen = self.objects[(bucket, name)]
+            md5 = base64.b64encode(hashlib.md5(data).digest()).decode()
+            return 200, data, {"Content-Type": "application/octet-stream", "x-goog-hash": f"crc32c={_crc(data)},md5={md5}",
+                               "x-goog-generation": str(gen)}
+        m = re.fullmatch(r"/storage/v1/b/([^/]+)/o/(.+)", path)
+        if m:
+            bucket, name = m.group(1), unquote(m.group(2))
+            if h.command == "GET":
+                return 200, self._resource(bucket, name), {}
+            if h.command == "DELETE":
+                with self._lock:
+                    del self.objects[(bucket, name)]
+                return 204, b"", {}
+        m = re.fullmatch(r"/storage/v1/b/([^/]+)/o", path)
+        if m and h.command == "GET":
+            bucket, prefix = m.group(1), q.get("prefix", "")
+            names = sorted(n for (b, n) in self.objects if b == bucket and n.startswith(prefix))
+            start = int(q.get("pageToken") or 0)
+            page = names[start:start + self.page_size]
+            out: dict = {"kind": "storage#objects", "items": [self._resource(bucket, n) for n in page]}
+            if start + self.page_size < len(names):
+                out["nextPageToken"] = str(start + self.page_size)
+            return 200, out, {}
+        m = re.fullmatch(r"/storage/v1/b/([^/]+)", path)
+        if m and h.command == "GET":
+            return 200, {"kind": "storage#bucket", "name": m.group(1), "id": m.group(1),
+                         "projectNumber": "0", "location": "US-CENTRAL1"}, {}
+        return 404, _err(404, f"no route {h.command} {path}"), {}
+
+
+def _crc(data: bytes) -> str:
+    return base64.b64encode(struct.pack(">I", google_crc32c.value(data))).decode()
+
+
+def _err(code: int, reason: str) -> dict:
+    return {"error": {"code": code, "message": reason, "errors": [{"reason": reason, "message": reason}]}}
+
+
+def _send(h: BaseHTTPRequestHandler, status: int, payload, headers: dict | None = None) -> None:
+    data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    h.send_response(status)
+    ctype = "application/json" if not isinstance(payload, bytes) else None
+    for k, v in (headers or {}).items():
+        h.send_header(k, v)
+    if ctype and "Content-Type" not in (headers or {}):
+        h.send_header("Content-Type", ctype)
+    h.send_header("Content-Length", str(len(data)))
+    h.end_headers()
+    if h.command != "HEAD":
+        h.wfile.write(data)
+
+
+def _parse_multipart(content_type: str, body: bytes) -> tuple[dict, bytes]:
+    boundary = re.search(r'boundary="?([^";]+)"?', content_type).group(1).encode()
+    parts = [p for p in body.split(b"--" + boundary) if p.strip() not in (b"", b"--")]
+    def payload(part: bytes) -> bytes:
+        _, _, rest = part.partition(b"\r\n\r\n")
+        return rest[:-2] if rest.endswith(b"\r\n") else rest
+    meta = json.loads(payload(parts[0]))
+    return meta, payload(parts[1])
+
+
+def object_url(fake: FakeGcs, bucket: str, name: str) -> str:
+    return f"{fake.url}/storage/v1/b/{bucket}/o/{quote(name, safe='')}"

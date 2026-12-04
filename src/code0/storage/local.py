@@ -8,7 +8,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from code0.storage.base import StorageError, stream_key
+from code0.storage.base import stream_key, validate_key
 
 
 class LocalBucket:
@@ -18,11 +18,7 @@ class LocalBucket:
         self._lock = threading.Lock()
 
     def _path(self, key: str) -> Path:
-        parts = key.split("/") if key else []
-        if not parts or key.startswith("/") or "\\" in key \
-                or any(part in ("", ".", "..") for part in parts):
-            raise StorageError(f"invalid storage key: {key!r}")
-        return self.root.joinpath(*parts)
+        return self.root.joinpath(*validate_key(key))
 
     def append_log(self, build_id: str, line: str) -> None:
         path = self._path(stream_key(build_id, 0))
@@ -30,6 +26,12 @@ class LocalBucket:
         data = line if line.endswith("\n") else line + "\n"
         with self._lock, open(path, "a", encoding="utf-8") as f:
             f.write(data)
+
+    def flush_log(self, build_id: str | None = None) -> None:
+        """No-op: every ``append_log`` is already written through to ``0.jsonl``."""
+
+    def read_log(self, build_id: str) -> bytes:
+        return self.get_bytes(stream_key(build_id, 0)) or b""
 
     def _atomic_write(self, path: Path, writer) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
