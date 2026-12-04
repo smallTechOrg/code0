@@ -23,9 +23,10 @@ def main(argv: list[str] | None = None) -> int:
     if len(argv) != 2 or argv[0] != "run" or not argv[1]:
         print(USAGE, file=sys.stderr)
         return 2
-    from code0.config import ConfigError, get_settings
+    from code0.config import ConfigError, get_settings, set_process_role
     from code0.logging import setup_logging
 
+    set_process_role("worker")  # no CODE0_SESSION_SECRET in the build job (deploy/deploy.sh)
     try:
         settings = get_settings()
     except (ConfigError, ValueError) as e:

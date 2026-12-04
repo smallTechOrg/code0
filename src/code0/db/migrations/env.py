@@ -6,7 +6,7 @@ from __future__ import annotations
 from alembic import context
 from sqlalchemy import create_engine, pool
 
-from code0.config import get_settings
+from code0.config import as_process_role, get_settings
 from code0.db.models import Base
 
 config = context.config
@@ -14,7 +14,11 @@ target_metadata = Base.metadata
 
 
 def _url() -> str:
-    return config.get_main_option("sqlalchemy.url") or get_settings().database_url
+    url = config.get_main_option("sqlalchemy.url")
+    if url:
+        return url
+    with as_process_role("migrate"):  # the migrate job gets no CODE0_SESSION_SECRET
+        return get_settings().database_url
 
 
 def run_migrations_offline() -> None:

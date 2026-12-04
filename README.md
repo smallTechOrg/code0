@@ -53,6 +53,18 @@ uv run python scripts/spike_cli.py            # scaffold CLI spike: four "SPIKE 
 Tests never read `.env`; they need the `code0_test` database (its name must end in `_test` — the
 suite drops and recreates its `public` schema).
 
+## Deploy (Phase 2, Google Cloud)
+
+One image runs the Cloud Run service and the per-build Cloud Run Job. Runbook, human-only steps
+(Claude token, Zer0 client registration), costs, rollback and teardown:
+[`deploy/README.md`](deploy/README.md).
+
+```sh
+deploy/deploy.sh            # dry run (default): prints every gcloud command, runs none
+deploy/deploy.sh --apply    # really deploy (idempotent)
+uv run pytest tests/unit/deploy -q
+```
+
 ## Layout
 
 `src/code0/` — `main.py` (app factory), `config.py`, `logging.py`, `errors.py`, `events.py`

@@ -8,11 +8,22 @@ Skipped unless ``CODE0_REAL_CLAUDE=1`` and ``CODE0_REAL_E2E=1``:
 The server reads ``.env`` (for the Claude token / harness settings) but uses its own database
 ``code0_1f_real_test``, a temp data dir and ``CODE0_INTAKE_MIN_ROUNDS=1 CODE0_INTAKE_MAX_ROUNDS=2``.
 Every question card (intake and in-build) is answered with "let code0 decide".
+
+Phase 2 gate — the same test against the DEPLOYED service (no local server, no local CLI):
+
+    CODE0_REAL_E2E=1 CODE0_E2E_BASE_URL=https://<service-url> \
+    CODE0_E2E_SESSION_COOKIE=<code0_session cookie of a signed-in editor> \
+        uv run pytest tests/e2e/test_real_build.py -q -s
+
+The deployed service refuses dev login, so the test signs in with a real ``code0_session`` cookie
+(a Zer0 sign-in as a dedicated editor account, copied from the browser; deploy/README.md). The log
+check (Phase 1 step 6) reads the local server log, so it is skipped remotely (Cloud Logging has it).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import uuid
@@ -20,9 +31,14 @@ import uuid
 import httpx
 import pytest
 
-from e2e_support import db_url, prepare_database, start_server, stop_server
+from e2e_support import Api, db_url, prepare_database, start_server, stop_server
 
-pytestmark = [pytest.mark.real_claude, pytest.mark.real_e2e, pytest.mark.timeout(4 * 3600)]
+BASE_URL = os.environ.get("CODE0_E2E_BASE_URL", "").strip().rstrip("/")
+SESSION_COOKIE = os.environ.get("CODE0_E2E_SESSION_COOKIE", "").strip()
+
+# Remote mode drives the deployed service (its own Claude login) → only CODE0_REAL_E2E=1 is needed.
+pytestmark = ([] if BASE_URL else [pytest.mark.real_claude]) + [
+    pytest.mark.real_e2e, pytest.mark.timeout(4 * 3600)]
 
 PORT = 8012
 DB_NAME = "code0_1f_real_test"
@@ -34,8 +50,24 @@ RAW_MARKERS = ('"tool_use"', '"tool_result"', '"parent_tool_use_id"', '"type": "
                '"type":"assistant"', '"thinking"')
 
 
+class RemoteServer:
+    """The deployed service (CODE0_E2E_BASE_URL): nothing to start or stop, no local log."""
+
+    def __init__(self, url: str):
+        self.url = url
+
+    def log_text(self) -> str | None:
+        return None
+
+
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
+    if BASE_URL:
+        if not SESSION_COOKIE:
+            pytest.fail("CODE0_E2E_BASE_URL needs CODE0_E2E_SESSION_COOKIE (a signed-in editor's "
+                        "code0_session cookie; the deployed service has no dev login)")
+        yield RemoteServer(BASE_URL)
+        return
     base = tmp_path_factory.mktemp("real_build")
     url = db_url(DB_NAME)
     prepare_database(url)
@@ -147,7 +179,11 @@ def _round_trip(client: httpx.Client, prefix: str, page_html: str) -> tuple[str,
 
 
 def test_real_todo_build_end_to_end(server, api_factory):
-    api = api_factory(server.url, "gate@smalltech.in", "editor", "Gate")
+    if BASE_URL:
+        api = Api(server.url, "", "editor", session_cookie=SESSION_COOKIE)
+        assert api.me["role"] in ("editor", "admin"), api.me
+    else:
+        api = api_factory(server.url, "gate@smalltech.in", "editor", "Gate")
     r = api.post("/api/builds", json={"idea": IDEA, "scope": "phase1"})
     assert r.status_code == 201, r.text
     build_id = r.json()["id"]
@@ -179,7 +215,11 @@ def test_real_todo_build_end_to_end(server, api_factory):
         url, marker = _round_trip(client, prefix, page.text)
         print(f"  MVP round-trip via {url}: {marker!r} listed back")
 
-    # Phase 1 gate step 6: structured logs for the run
+    # Phase 1 gate step 6: structured logs for the run (local server only)
     log = server.log_text()
+    if log is None:
+        print("  remote run: structured logs are in Cloud Logging (not checked here)")
+        api.close()
+        return
     for event in ("request", "claude_call", "highlight"):
         assert re.search(rf'"event":\s*"{event}"', log), f"no event={event} log line"

@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 import secrets
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -23,6 +25,39 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class ConfigError(ValueError):
     """Raised when the configuration is invalid; the app refuses to start."""
+
+
+ProcessRole = Literal["service", "worker", "migrate"]
+_PROCESS_ROLES = ("service", "worker", "migrate")
+# Which code0 process this is. Set in code (never from the environment), so a deployment can't talk
+# the web service out of requiring CODE0_SESSION_SECRET. Only the service signs session cookies /
+# OIDC state; the build worker (`python -m code0 worker …`) and the migrate job (`alembic upgrade`)
+# never need the secret, so in production it is withheld from them (deploy/deploy.sh).
+_process_role: ProcessRole = "service"
+
+
+def process_role() -> ProcessRole:
+    return _process_role
+
+
+def set_process_role(role: ProcessRole) -> None:
+    """Declare this process's role (worker / migrate entrypoints) and drop cached settings."""
+    global _process_role
+    if role not in _PROCESS_ROLES:
+        raise ValueError(f"unknown process role: {role!r}")
+    _process_role = role
+    get_settings.cache_clear()
+
+
+@contextmanager
+def as_process_role(role: ProcessRole) -> Iterator[None]:
+    """Temporarily run as ``role`` (in-process alembic runs under tests restore the caller's role)."""
+    previous = _process_role
+    set_process_role(role)
+    try:
+        yield
+    finally:
+        set_process_role(previous)
 
 
 def _default_worker_cmd() -> str:
@@ -114,6 +149,8 @@ class Settings(BaseSettings):
             raise ConfigError("CODE0_SESSION_SECRET must be at least 32 characters")
         if self.session_secret is None:
             if self.env != "local":
+                if _process_role != "service":
+                    return self  # worker / migrate: no cookies to sign → secret not provisioned
                 raise ConfigError("CODE0_SESSION_SECRET is required outside CODE0_ENV=local")
             # Assumed: locally an unset secret gets a random per-process value (login cookies
             # simply don't survive a restart). Production must set it.

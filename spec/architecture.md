@@ -147,6 +147,8 @@ README.md
 spec/                     # this spec
 scripts/
   spike_cli.py            # scaffold-gate CLI spike (spec/roadmap.md)
+deploy/                   # 2D: Dockerfile (one image), deploy.sh (dry-run default), cloudbuild.yaml, README.md (runbook)
+.dockerignore  .gcloudignore   # 2D: keep .env, data/, .venv/, .claude/ out of the image and the Cloud Build upload
 src/code0/
   __init__.py
   __main__.py             # uvicorn.run("code0.main:app", host=CODE0_HOST, port=CODE0_PORT)
@@ -236,7 +238,7 @@ tests/
   integration/<area>/
   e2e/
     test_ui_fake.py       # 1F
-    test_real_build.py    # 1F (real CLI; CODE0_REAL_E2E=1)
+    test_real_build.py    # 1F (real CLI; CODE0_REAL_E2E=1); 2D: CODE0_E2E_BASE_URL → the deployed service
 data/                     # gitignored: bucket/, workspaces/, demos/, logs/, tmp/
 ```
 
@@ -263,7 +265,7 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_INTERNAL_URL` | `http://127.0.0.1:${CODE0_PORT}` | what the ask bridge and the worker's finished nudge call (cloud job: the service URL) |
 | `CODE0_DATABASE_URL` | `postgresql+psycopg://sai@/code0?host=/tmp` | |
 | `CODE0_TEST_DATABASE_URL` | `postgresql+psycopg://sai@/code0_test?host=/tmp` | tests only |
-| `CODE0_SESSION_SECRET` | required in production (≥ 32 chars); local generates an ephemeral per-process secret with a warning | signs `code0_login` cookie |
+| `CODE0_SESSION_SECRET` | required in production (≥ 32 chars) **for the web service only** — the build worker (`python -m code0 worker …`) and the migrate job (`alembic …`) declare their process role in code (`code0.config.set_process_role` / `as_process_role`, never from env) and run without it; local generates an ephemeral per-process secret with a warning | signs `code0_login` cookie |
 | `CODE0_ZER0_ISSUER` | unset (Zer0 sign-in off) | e.g. `http://localhost:8090` |
 | `CODE0_ZER0_CLIENT_ID` | `code0` | |
 | `CODE0_ZER0_CLIENT_SECRET` | — | secret |
@@ -348,7 +350,9 @@ spec capability files listed in `spec/capabilities/index.md`.
   override (exposed), a Secret Manager secret per build (extra infra + IAM per build).
 - **is_alive:** `ExecutionsClient.get_execution`: alive while `completion_time` is unset (pending/running);
   completed/failed/cancelled or `NotFound` → dead; transient failure after retries → alive (unknown; the
-  heartbeat watchdog still fails a dead build after 3 min). Cached 10 s (finished: 5 min) in an LRU
+  heartbeat watchdog still fails a dead build after 3 min); `PermissionDenied`/`Unauthenticated` (a
+  missing `run.executions.get` grant) → also unknown, but logged `cloudrun_liveness_denied` at ERROR once
+  per execution so the misconfiguration is visible, never masked. Cached 10 s (finished: 5 min) in an LRU
   bounded at 256 executions.
   **stop:** `cancel_execution` (not awaited); not-found/already-finished ignored, other errors logged.
   Recovery at service start and the watchdog use exactly these calls with cloudrun refs.
@@ -390,11 +394,36 @@ spec capability files listed in `spec/capabilities/index.md`.
   > **Assumed:** in Phase 2 they run inside the code0 service container with the same scrubbing; moving
   them to a separate sandboxed service is a later hardening item.
 - The bridge token is per build, random 32 bytes, stored hashed, valid only while the build is non-terminal.
+- **What a Cloud Run build session can reach (Phase 2).** The Claude session runs `bypassPermissions` as
+  the same uid as the worker in the `code0-worker` container. Scrubbing `CODE0_*` from the CLI's env does
+  **not** contain it there: it can read the worker's `/proc/<pid>/environ`, and it can call the metadata
+  server for the job SA's access token and read whatever that SA can. Precisely:
+  - `CLAUDE_CODE_OAUTH_TOKEN` — inherent: the CLI itself needs it. (The tenant's own Claude login.)
+  - `code0-database-url` → **full read/write on the `code0` database** (every tenant's builds, users,
+    questions, events, bridge-token hashes) — via the worker's env or via Secret Manager with the job SA.
+  - **All objects in the GCS bucket** (`roles/storage.objectAdmin` on the bucket): every build's raw
+    stream logs, repo bundles, Claude session snapshots and demo snapshots — read, overwrite, delete.
+  - The **job SA's token** (metadata server) — limited to the above: the two secrets and the bucket. It
+    holds no `run.*`, no Cloud SQL IAM and no project-wide role; `CODE0_SESSION_SECRET` and the Zer0
+    client secret are not mounted in the job and not readable by its SA, so a session cannot forge logins.
+  - Network: the service's public URL and the VPC's private ranges (incl. the Cloud SQL private IP).
+  > **ACCEPTED RISK — PENDING explicit owner acceptance:** for the single-tenant smallTech deployment
+  > (every build is started by a smallTech member, with smallTech's own Claude login, on code the team
+  > asked for), a build session's access to the database and the whole bucket is accepted. It is **not**
+  > acceptable once tenants are separate parties.
+  >
+  > **Planned structural fix — prerequisite for per-tenant Claude logins (Phase 4):** the worker holds
+  > **no DB credentials** (no `CODE0_DATABASE_URL`, no DB secret on the job SA) and talks only to the
+  > service's internal API with its per-build bridge token (heartbeat, events, questions, status,
+  > checkpoint registration — the token mint moves into the service at dispatch); bucket access is scoped
+  > per build (service-issued signed URLs for that build's prefix, or short-lived per-build-prefix
+  > credentials), and the job SA keeps no bucket-wide role. Until then the job may only run one tenant's
+  > builds.
 - Demo responses are served on the same origin as code0: the proxy never forwards `code0_session`, and
   code0's cookies are `Path=/` but `HttpOnly`; state-changing code0 APIs require the CSRF header, so a demo
   page's scripts cannot act as the user. > **Assumed:** same-origin demos are acceptable for an internal tool.
 
-## Phase 2 deployment notes (design seams only)
+## Phase 2 deployment notes
 
 - One image (Python + uv, Node + `@anthropic-ai/claude-code`, git, harness plugin baked in) serves both
   the service (`python -m code0`) and the job (`python -m code0 worker run <id>` via the execution's args
@@ -403,3 +432,54 @@ spec capability files listed in `spec/capabilities/index.md`.
   `POST /internal/builds/<id>/finished` on finish (slice 2B) and the service dispatches on every API hit; intake/answer deadlines
   are also checked on each request to `/api/builds*`.
 - The job reaches the service at `CODE0_INTERNAL_URL` (the service URL) for the ask bridge.
+
+### Deploy (`deploy/`, slice 2D) — runbook and costs in `deploy/README.md`
+
+- **Image (`deploy/Dockerfile`, context = repo root):** pinned `python:3.12.16-slim-bookworm`; Node 22 LTS
+  copied from pinned `node:22.23.5-bookworm-slim`; `@anthropic-ai/claude-code@2.1.331`; uv `0.13.7`; git,
+  ca-certificates, tini. `uv sync --frozen --no-dev` into `/app/.venv` (on `PATH`). Non-root user `code0`
+  (uid 10001, `HOME=/home/code0`, writable: `~/.claude`, `~/.cache/uv`, global git identity for the
+  harness's commits); data dir `/data`. Harness baked in as that user: `claude plugin marketplace add
+  https://github.com/smallTechOrg/zero-shot-harness.git#<pinned sha>` + `claude plugin install
+  zero-shot-harness@zero-shot-harness` (needs no Claude login), symlinked to
+  `/home/code0/zero-shot-harness` = `CODE0_HARNESS_DIR`. Baked env: `CODE0_HOST=0.0.0.0`, `CODE0_PORT=8080`
+  (Cloud Run is deployed with `--port 8080`, so `PORT` needs no handling), `CODE0_DATA_DIR=/data`,
+  `DISABLE_AUTOUPDATER=1`. `ENTRYPOINT ["/usr/bin/tini","--","python","-m","code0"]`, no `CMD`. No secrets
+  and no `CODE0_ENV` in the image.
+- **`deploy/deploy.sh`:** dry-run unless `--apply`; `--only <steps>`; steps `apis registry bucket accounts
+  secrets database iam image migrate job service verify`; every name overridable by env. Builds with
+  Cloud Build (`deploy/cloudbuild.yaml`). Service `code0`: `min-instances 0`, `max-instances 1`,
+  concurrency 80, timeout 3600 s, `--allow-unauthenticated`. Job `code0-worker`: tasks 1, `max-retries 0`,
+  task timeout 86400 s, 2 vCPU / 4 GiB. Both: Direct VPC egress (`network default`, `subnet default`,
+  `private-ranges-only`) to Cloud SQL `ai-agent-db` private IP; env `CODE0_ENV=production`,
+  `CODE0_RUNNER=cloudrun`, `CODE0_STORAGE=gcs`, `CODE0_GCS_BUCKET`, `CODE0_GCP_PROJECT/REGION`,
+  `CODE0_JOB_NAME`, `CODE0_PUBLIC_URL` = `CODE0_INTERNAL_URL` = the deterministic service URL
+  `https://code0-<project-number>.<region>.run.app`, Zer0 issuer/client/tenant; secrets
+  `code0-claude-oauth-token` → `CLAUDE_CODE_OAUTH_TOKEN` (service + job), `code0-database-url` →
+  `CODE0_DATABASE_URL` (service + job + migrate; composed from `code0-db-password`, `sslmode=require`), and
+  service only: `code0-session-secret` → `CODE0_SESSION_SECRET`, `code0-zer0-client-secret` →
+  `CODE0_ZER0_CLIENT_SECRET`. Migrations: job `code0-migrate` (`alembic upgrade head`), executed with
+  `--wait` before the service deploy.
+- **Secret handling in `deploy.sh`:** xtrace is forced off (`{ set +x; } 2>/dev/null`, also inside every
+  secret-handling function). Secret values only ever travel on pipes/stdin — never on any argv and never
+  in a shell variable: the Cloud SQL user is created with the SQL Admin API `users.insert` (`curl
+  --data-binary @-`, JSON body streamed `secrets versions access | sed`; bearer from `gcloud auth
+  print-access-token` as a header file `-H @<(…)`), not `gcloud sql users create --password=…`; the
+  `code0-database-url` value is composed by `sed` in a pipe. If the `code0` SQL user exists but
+  `code0-db-password` has no enabled version, the script refuses (a fresh password would not match).
+  Tested: `--apply` under `bash -x` against recording `gcloud`/`curl` stubs (sentinel password/token
+  never in stdout/stderr/argv).
+- **IAM (least privilege):** both SAs: `roles/storage.objectAdmin` on the bucket and
+  `roles/secretmanager.secretAccessor` per secret they mount (`code0-worker`: only the Claude token and
+  the DB URL). **No `roles/cloudsql.client`:** both connect to the private IP over direct TCP with a
+  password (no Cloud SQL connector / Auth Proxy / IAM DB auth), which needs no Cloud SQL IAM permission.
+  `code0-run` additionally, **on the `code0-worker` job resource only:** `roles/run.jobsExecutorWithOverrides`
+  (`run.jobs.run`, `run.jobs.runWithOverrides`, `run.executions.cancel`) **and `roles/run.viewer`**
+  (`run.executions.get` — `CloudRunJobRunner.is_alive`; jobsExecutorWithOverrides lacks it), plus
+  `roles/iam.serviceAccountUser` on `code0-worker`. If `executions.get` is ever denied anyway,
+  `is_alive` logs `cloudrun_liveness_denied` at ERROR once per execution and reports "unknown" (alive) —
+  the stale-heartbeat watchdog (3 min) then interrupts/resumes the build.
+- **Human-only:** the Claude token (`claude setup-token` → `gcloud secrets versions add
+  code0-claude-oauth-token`) and the Zer0 client registration (`code0=<PUBLIC_URL>/auth/zer0/callback`).
+- **Tests:** `tests/unit/deploy/test_deploy_static.py` (bash -n, shellcheck, dry-run plan with a recording
+  `gcloud` stub that must see zero calls, Dockerfile/ignore-file checks).

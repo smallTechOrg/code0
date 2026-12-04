@@ -169,14 +169,23 @@ def stop_server(server: Server) -> None:
 
 
 class Api:
-    """A signed-in HTTP client (dev login) with the CSRF header set."""
+    """A signed-in HTTP client (dev login) with the CSRF header set.
 
-    def __init__(self, base: str, email: str, role: str, name: str | None = None):
+    ``session_cookie``: sign in with an existing ``code0_session`` value instead (a deployed service,
+    which refuses dev login — tests/e2e/test_real_build.py with ``CODE0_E2E_BASE_URL``)."""
+
+    def __init__(self, base: str, email: str, role: str, name: str | None = None,
+                 session_cookie: str | None = None):
         self.client = httpx.Client(base_url=base, timeout=30, follow_redirects=False)
-        r = self.client.post("/auth/dev", data={"email": email, "name": name or role.title(),
-                                                "role": role, "next": "/"})
-        assert r.status_code == 302, r.text
-        me = self.client.get("/api/me").json()
+        if session_cookie:
+            self.client.cookies.set("code0_session", session_cookie)
+        else:
+            r = self.client.post("/auth/dev", data={"email": email, "name": name or role.title(),
+                                                    "role": role, "next": "/"})
+            assert r.status_code == 302, r.text
+        r = self.client.get("/api/me")
+        assert r.status_code == 200, f"/api/me → {r.status_code} (not signed in)"
+        me = r.json()
         self.client.headers["X-CSRF-Token"] = me["csrf_token"]
         self.me = me
 

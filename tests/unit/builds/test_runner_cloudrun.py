@@ -182,6 +182,50 @@ def test_is_alive_not_found_is_dead_and_transient_is_unknown_alive():
     assert r.is_alive(f"cloudrun:{EXEC}") is True  # unknown → leave it to the heartbeat watchdog
 
 
+@pytest.mark.parametrize("error", [gexc.PermissionDenied("run.executions.get denied"),
+                                   gexc.Unauthenticated("no creds")])
+def test_is_alive_permission_denied_is_unknown_and_logged_once_at_error(error, caplog):
+    """A missing IAM grant must not be masked: one ERROR line per execution (not one per 2 s
+    tick), and liveness is "unknown" (True) so the stale-heartbeat watchdog decides."""
+    ex = FakeExecutions(get=error)
+    r = CloudRunJobRunner(settings(), executions_client=ex, alive_ttl_s=0)
+    other = f"cloudrun:{EXEC.rsplit('/', 1)[0]}/code0-worker-other"
+    with caplog.at_level("WARNING", logger="code0.runner.cloudrun"):
+        assert all(r.is_alive(f"cloudrun:{EXEC}") is True for _ in range(5))
+        assert r.is_alive(other) is True
+    denied = [rec for rec in caplog.records if rec.getMessage() == "cloudrun_liveness_denied"]
+    assert [rec.levelname for rec in denied] == ["ERROR", "ERROR"]
+    assert [rec.execution for rec in denied] == [EXEC, other[len("cloudrun:"):]]
+    assert "run.viewer" in denied[0].hint
+    assert not [rec for rec in caplog.records if rec.getMessage() == "cloudrun_liveness_unknown"]
+    assert len(ex.gets) == 6                         # not cached as alive: re-asked every tick
+    assert EXEC not in r._alive
+
+
+def test_permission_denied_liveness_still_lets_stale_heartbeat_interrupt(make_build):
+    """End to end through the dispatcher: liveness denied → the stale heartbeat still frees the
+    slot (failed interrupted, no checkpoint) and the execution is cancelled."""
+    from datetime import timedelta
+
+    from code0.builds import queue
+    from code0.db.engine import session_scope
+    from code0.db.models import Build, utcnow
+
+    ex = FakeExecutions(get=gexc.PermissionDenied("run.executions.get denied"))
+    r = CloudRunJobRunner(settings(), executions_client=ex, alive_ttl_s=0)
+    fresh = make_build(status="running", runner_ref=f"cloudrun:{EXEC}", heartbeat_at=utcnow())
+    d = queue.Dispatcher(r)
+    d.watchdog()
+    with session_scope() as s:
+        assert s.get(Build, fresh.id).status == "running"   # unknown + fresh beat → kept
+        s.get(Build, fresh.id).heartbeat_at = utcnow() - timedelta(minutes=4)
+    d.watchdog()
+    with session_scope() as s:
+        got = s.get(Build, fresh.id)
+        assert (got.status, got.failure_kind) == ("failed", "interrupted")
+    assert [c["name"] for c in ex.cancels] == [EXEC]
+
+
 def test_is_alive_caches_running_for_ttl_and_finished_for_finished_ttl():
     ex = FakeExecutions(get=running())
     r = CloudRunJobRunner(settings(), executions_client=ex, alive_ttl_s=60, finished_ttl_s=60)

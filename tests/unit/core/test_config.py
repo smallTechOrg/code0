@@ -111,3 +111,74 @@ def test_session_secret_ephemeral_cannot_be_set_from_env(monkeypatch):
     assert make(session_secret="s" * 40).session_secret_ephemeral is False
     monkeypatch.delenv("CODE0_SESSION_SECRET", raising=False)
     assert make().session_secret_ephemeral is True  # only code0 decides: local + unset secret
+
+
+# ---- process role: only the web service needs CODE0_SESSION_SECRET --------------------------------
+
+@pytest.mark.parametrize("role", ["worker", "migrate"])
+def test_worker_and_migrate_run_in_production_without_session_secret(monkeypatch, role):
+    from code0.config import as_process_role, process_role
+
+    monkeypatch.delenv("CODE0_SESSION_SECRET", raising=False)
+    with as_process_role(role):
+        s = make(env="production")
+        assert s.session_secret is None and s.session_secret_ephemeral is False
+    assert process_role() == "service"
+    with pytest.raises(ValueError, match="SESSION_SECRET"):  # the service still refuses
+        make(env="production")
+
+
+def test_worker_role_still_validates_a_given_session_secret():
+    from code0.config import as_process_role
+
+    with as_process_role("worker"), pytest.raises(ValueError, match="32"):
+        make(env="production", session_secret="short")
+
+
+def test_process_role_is_code_only(monkeypatch):
+    from code0.config import process_role, set_process_role
+
+    monkeypatch.setenv("CODE0_PROCESS_ROLE", "worker")
+    monkeypatch.setenv("CODE0_ROLE", "worker")
+    monkeypatch.delenv("CODE0_SESSION_SECRET", raising=False)
+    assert process_role() == "service"
+    with pytest.raises(ValueError, match="SESSION_SECRET"):
+        make(env="production")
+    with pytest.raises(ValueError, match="unknown process role"):
+        set_process_role("admin")  # type: ignore[arg-type]
+
+
+def test_worker_entrypoint_starts_in_production_without_session_secret(tmp_path):
+    """`python -m code0 worker run <id>` gets past config with no CODE0_SESSION_SECRET in
+    production (it then exits 1 at the token mint: no such build), while the server refuses."""
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k != "CODE0_SESSION_SECRET"}
+    env.update({"CODE0_ENV": "production", "CODE0_ENV_FILE": "", "CODE0_BUILD_TOKEN": "",
+                "CODE0_BUILD_TOKEN_SOURCE": "", "CODE0_DATA_DIR": str(tmp_path)})
+    worker = subprocess.run([sys.executable, "-m", "code0", "worker", "run", "b_doesnotexist"],
+                            env=env, capture_output=True, text=True, timeout=60)
+    assert "SESSION_SECRET" not in worker.stderr, worker.stderr
+    assert "refusing to start" not in worker.stderr, worker.stderr
+    server = subprocess.run([sys.executable, "-m", "code0"], env=env, capture_output=True,
+                            text=True, timeout=60)
+    assert server.returncode == 2 and "CODE0_SESSION_SECRET" in server.stderr
+
+
+def test_alembic_env_runs_in_production_without_session_secret():
+    """The migrate job's `alembic …` (env.py → settings as role "migrate") needs no session secret.
+    `alembic current` is read-only against the test database."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    env = {k: v for k, v in os.environ.items() if k != "CODE0_SESSION_SECRET"}
+    env.update({"CODE0_ENV": "production", "CODE0_ENV_FILE": ""})
+    res = subprocess.run([sys.executable, "-m", "alembic", "current"], cwd=root, env=env,
+                         capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    assert "SESSION_SECRET" not in res.stderr

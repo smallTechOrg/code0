@@ -98,7 +98,7 @@ def _isolated(tmp_path, monkeypatch, _database) -> Iterator[None]:
     """Fresh settings/engine/storage, temp data dir, clean tables for every test."""
     from sqlalchemy import text
 
-    from code0.config import reset_settings
+    from code0.config import reset_settings, set_process_role
     from code0.db.engine import get_engine, reset_engine
     from code0.db.models import ALL_TABLES
     from code0.storage import reset_storage
@@ -113,6 +113,7 @@ def _isolated(tmp_path, monkeypatch, _database) -> Iterator[None]:
     with get_engine().begin() as conn:
         conn.execute(text(f"TRUNCATE {', '.join(ALL_TABLES)} RESTART IDENTITY CASCADE"))
     yield
+    set_process_role("service")  # an in-process worker main() declares "worker"; don't leak it
     reset_engine()
     reset_settings()
     reset_storage()

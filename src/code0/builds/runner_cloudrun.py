@@ -21,7 +21,11 @@ Same protocol as ``LocalRunner`` (``start`` / ``is_alive`` / ``stop``); selected
 * **is_alive(ref)** → ``executions.get``: alive while the execution has no ``completion_time``
   (pending/running); completed / failed / cancelled → False; ``NotFound`` (deleted) or a non-cloudrun
   ref → False. A transient API failure that outlasts the retries → **True** (unknown ≠ dead; the
-  heartbeat watchdog still fails a truly dead build after 3 min). Results are cached for
+  heartbeat watchdog still fails a truly dead build after 3 min). ``PermissionDenied`` /
+  ``Unauthenticated`` is a misconfiguration (the service SA needs ``run.executions.get`` —
+  ``roles/run.viewer`` on the job, see deploy/deploy.sh): logged at **error** level once per execution
+  (``cloudrun_liveness_denied``) and treated as unknown, so the stale-heartbeat path decides.
+  Results are cached for
   ``alive_ttl_s`` (running) / ``finished_ttl_s`` (finished, 5 min) so the 2 s dispatcher tick doesn't
   hammer the API; the cache is an LRU bounded at ``ALIVE_CACHE_MAX`` executions.
 * **stop(ref)** → ``executions.cancel`` (not awaited). Already finished / not found → no-op; other
@@ -132,6 +136,7 @@ class CloudRunJobRunner:
         self.finished_ttl_s = finished_ttl_s
         self.cache_max = max(1, cache_max)
         self._alive: OrderedDict[str, tuple[bool, float]] = OrderedDict()
+        self._denied: OrderedDict[str, None] = OrderedDict()  # executions already logged as denied
         self._lock = threading.Lock()
 
     @property
@@ -207,6 +212,22 @@ class CloudRunJobRunner:
                 timeout=self.request_timeout_s)
         except e.NotFound:
             alive = False
+        except (e.PermissionDenied, e.Unauthenticated) as exc:
+            # A misconfiguration (e.g. the service SA lacks run.executions.get), not a blip: say so
+            # loudly — once per execution, not every 2 s tick — and report "unknown" (True). The
+            # stale-heartbeat check (queue.watchdog, before is_alive) still fails/resumes a dead
+            # build; liveness just can't speed that up until the IAM grant is fixed.
+            with self._lock:
+                first = name not in self._denied
+                if first:
+                    self._denied[name] = None
+                    while len(self._denied) > self.cache_max:
+                        self._denied.popitem(last=False)
+            if first:
+                log.error("cloudrun_liveness_denied", extra={
+                    "execution": name, "error": _describe(exc),
+                    "hint": "grant roles/run.viewer on the job to the service account"})
+            return True
         except _api_errors() as exc:
             log.warning("cloudrun_liveness_unknown", extra={"execution": name,
                                                             "error": _describe(exc)})
