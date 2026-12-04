@@ -211,3 +211,21 @@ async def test_exchange_code_failure_is_refused(fake_issuer, client):
         await client.exchange_code("c", "v")
     assert exc.value.decision == "code_exchange_400"
     assert exc.value.reason == oidc.EXPIRED
+
+
+@pytest.mark.parametrize("issuer_value", [None, "https://evil.example"])
+async def test_discovery_issuer_is_required_and_must_match(fake_issuer, client, issuer_value):
+    """A discovery doc without ``issuer`` used to be accepted (it defaulted to ours)."""
+    fake_issuer.discovery_overrides = {"issuer": issuer_value}
+    with pytest.raises(OidcError) as exc:
+        await client.discovery()
+    assert exc.value.reason == oidc.UNAVAILABLE and exc.value.decision.startswith("discovery_failed")
+
+
+async def test_malformed_jwk_is_a_plain_refusal(fake_issuer, client):
+    """A JWK with our kid but broken key material: OidcError("bad_jwk"), not a 500."""
+    fake_issuer.jwks_override = {"keys": [{"kid": fake_issuer.kid, "kty": "RSA", "n": "!!", "e": "AQAB"}]}
+    with pytest.raises(OidcError) as exc:
+        await client.verify_id_token(fake_issuer.mint(nonce="n"), "n")
+    assert exc.value.decision == "bad_jwk"
+    assert "could not be verified" in exc.value.reason

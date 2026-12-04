@@ -177,8 +177,9 @@ class OidcClient:
             for key in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
                 if not isinstance(doc.get(key), str):
                     raise ValueError(f"discovery lacks {key}")
-            if doc.get("issuer", self.issuer).rstrip("/") != self.issuer:
-                raise ValueError("discovery issuer mismatch")
+            iss = doc.get("issuer")  # required (OIDC Discovery §3); never defaulted to ours
+            if not isinstance(iss, str) or iss.rstrip("/") != self.issuer:
+                raise ValueError("discovery issuer missing or mismatched")
         except (httpx.HTTPError, ValueError) as exc:
             raise OidcError(UNAVAILABLE, f"discovery_failed:{type(exc).__name__}") from None
         self._discovery = _Cached(doc, time.monotonic())
@@ -202,7 +203,10 @@ class OidcClient:
             keys = await self._fetch_jwks()  # exactly one refetch on an unknown kid
         if kid not in keys:
             raise OidcError("This sign-in could not be verified. Try again.", "unknown_kid")
-        return RSAAlgorithm.from_jwk(keys[kid])
+        try:
+            return RSAAlgorithm.from_jwk(keys[kid])
+        except Exception:  # noqa: BLE001 — any malformed JWK (InvalidKeyError, KeyError, ValueError…)
+            raise OidcError("This sign-in could not be verified. Try again.", "bad_jwk") from None
 
     async def authorize_url(self, ls: LoginState) -> str:
         doc = await self.discovery()

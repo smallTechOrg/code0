@@ -38,6 +38,8 @@ async def test_dev_login_twice_reuses_user(dev_on, client):
     await client.post("/auth/dev", data=GATE | {"email": "GATE@smalltech.in ", "role": "viewer"})
     with session_scope() as db:
         assert len(db.execute(select(User)).scalars().all()) == 1
+        # the browser's first session row was deleted, not left behind
+        assert db.execute(select(WebSession.role)).scalars().all() == ["viewer"]
     assert (await client.get("/api/me")).json()["role"] == "viewer"
 
 

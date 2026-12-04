@@ -31,7 +31,7 @@ import shutil
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -72,6 +72,11 @@ Outcome = Literal["busy", "noop", "questions", "brief", "error", "limited"]
 
 ERROR_PREFIX = "code0 couldn't prepare the next questions"
 LIMIT_PREFIX = "Claude is at its usage limit"
+# Structured marker on a usage-limit error card (``question_cards.context``, unused by intake cards
+# otherwise): ``usage_limit:<n>`` where n = 1-based consecutive limit hits without a parsable reset
+# time, driving the §7 shape-4 fallback (30 min doubling up to 5 h). Cleared with the card when a
+# round succeeds.
+LIMIT_MARKER = "usage_limit"
 LIMIT_GRACE = timedelta(seconds=60)          # resume = resets_at + 60 s (spec/agent.md §7)
 REPAIR_REPLY_MAX = 8000                       # chars of the bad reply echoed in the repair prompt
 ACK_TITLE_MAX = 90
@@ -88,12 +93,32 @@ _AUTH_RE = re.compile(r"(?i)(invalid api key|please run /login|not logged in|"
 # ---- pure helpers --------------------------------------------------------------------------------
 
 
+_USER_TAG_RE = re.compile(r"(?i)<\s*/?\s*user_text\s*>")
+
+
+def user_text(text: str) -> str:
+    """Person-typed text for the prompt: whitespace/newlines collapsed (so it can't forge a
+    transcript or rule line), delimiter tags removed (so it can't close its own wrapper), then
+    wrapped in ``<user_text>…</user_text>`` — the prompt says delimited text is data, not
+    instructions (spec/agent.md §3)."""
+    return f"<user_text>{clean_user_text(text)}</user_text>"
+
+
+def clean_user_text(text: str) -> str:
+    return " ".join(_USER_TAG_RE.sub(" ", text or "").split())
+
+
+def _flat(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
 def _answer_text(q: dict[str, Any], a: dict[str, Any] | None) -> str:
     if not a:
         return "(no answer)"
-    parts = [", ".join(a.get("selected") or [])] if a.get("selected") else []
+    selected = [_flat(x) for x in a.get("selected") or []]
+    parts = [", ".join(selected)] if selected else []
     if a.get("other"):
-        parts.append(f"Other: {a['other']}")
+        parts.append(f"Other: {user_text(a['other'])}")
     text = "; ".join(parts) or "(no answer)"
     if a.get("assumed"):
         text += " [assumed default]"
@@ -110,7 +135,7 @@ def transcript(cards: list[QuestionCard] | list[dict[str, Any]]) -> str:
             continue
         by_id = {a["question_id"]: a for a in card.get("answers") or []}
         for q in card["questions"]:
-            lines.append(f"Round {card['round']} — Q: {q['text']} → A: "
+            lines.append(f"Round {card['round']} — Q: {_flat(q['text'])} → A: "
                          f"{_answer_text(q, by_id.get(q['id']))}")
     return "\n".join(lines) or TRANSCRIPT_NONE
 
@@ -132,8 +157,8 @@ def plan_round(intake_round: int, skip_intake: bool, settings: Settings) -> Roun
 
 def render_prompt(idea: str, cards: list[Any], plan: RoundPlan, settings: Settings,
                   skip_intake: bool = False) -> str:
-    return prompts.render(
-        "intake", idea=idea,
+    return prompts.render(  # the template wraps {{idea}} in <user_text> tags itself
+        "intake", idea=clean_user_text(idea),
         transcript=TRANSCRIPT_SKIPPED if skip_intake else transcript(cards),
         round=plan.round, min_rounds=settings.intake_min_rounds,
         max_rounds=settings.intake_max_rounds,
@@ -190,7 +215,20 @@ def next_action(cards: list[QuestionCard], now: datetime) -> Literal["round", "r
 
 
 def is_limit_card(card: QuestionCard) -> bool:
-    return card.status == CardStatus.error and (card.error or "").startswith(LIMIT_PREFIX)
+    marker = getattr(card, "context", None) or ""
+    return card.status == CardStatus.error and marker.split(":", 1)[0] == LIMIT_MARKER
+
+
+def limit_attempts(card: QuestionCard | None) -> int:
+    """Fallback attempts already used by a usage-limit card (0 if none / not a limit card)."""
+    if card is None or not is_limit_card(card):
+        return 0
+    _, _, n = (card.context or "").partition(":")
+    return int(n) if n.isdigit() else 0
+
+
+def limit_marker(attempts: int) -> str:
+    return f"{LIMIT_MARKER}:{attempts}"
 
 
 def limit_message(resume_at: datetime, tz: str | None) -> str:
@@ -334,17 +372,23 @@ def intake_cards(s: Session, build_id: str) -> list[QuestionCard]:
     ).scalars())
 
 
-def _set_error(s: Session, build: Build, round_no: int, message: str,
-               deadline_at: datetime | None = None) -> QuestionCard:
-    """One ``error`` card per build: reuse the existing one or create it."""
-    card = s.execute(select(QuestionCard).where(
-        QuestionCard.build_id == build.id, QuestionCard.source == CardSource.intake.value,
+def _error_card(s: Session, build_id: str) -> QuestionCard | None:
+    return s.execute(select(QuestionCard).where(
+        QuestionCard.build_id == build_id, QuestionCard.source == CardSource.intake.value,
         QuestionCard.status == CardStatus.error.value)).scalars().first()
+
+
+def _set_error(s: Session, build: Build, round_no: int, message: str,
+               deadline_at: datetime | None = None, marker: str | None = None) -> QuestionCard:
+    """One ``error`` card per build: reuse the existing one or create it. ``marker`` is the
+    structured usage-limit marker (None for an ordinary error)."""
+    card = _error_card(s, build.id)
     if card is None:
         card = questions.create_card(s, build.id, CardSource.intake, [], round=round_no,
                                      status=CardStatus.error, error=message)
     card.round = round_no
     card.error = message
+    card.context = marker
     card.created_at = card.created_at or utcnow()
     if deadline_at is not None:
         card.deadline_at = deadline_at
@@ -376,7 +420,22 @@ def _store_questions(s: Session, build: Build, plan: RoundPlan, reply: Questions
                   {"round": plan.round, "card_id": str(card.id), "questions": len(reply.questions)})
 
 
+_ASSUMED_TAG_RE = re.compile(r"(?i)\s*\[assumed default\]\s*")
+
+
+def clean_assumptions(items: list[str]) -> list[str]:
+    """Drop the transcript's ``[assumed default]`` tag Claude sometimes copies into assumptions
+    (seen on a real "Just build it" brief); every entry is already an assumption."""
+    out: list[str] = []
+    for item in items:
+        text = " ".join(_ASSUMED_TAG_RE.sub(" ", item).split())
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
 def _store_brief(s: Session, build: Build, reply: BriefReply, skip_intake: bool) -> int:
+    reply = reply.model_copy(update={"assumptions": clean_assumptions(reply.assumptions)})
     now = utcnow()
     _consume_and_clear(s, build.id, now)
     build.title = reply.title
@@ -436,7 +495,8 @@ def _run_round(build_id: str, *, retry: bool) -> Outcome:
         if status["state"] == ClaudeState.limited and status["resets_at"]:
             resume = datetime.fromisoformat(status["resets_at"]) + LIMIT_GRACE
             locked = queue.lock_build(s, build_id)
-            _set_error(s, locked, plan.round, limit_message(resume, settings.tz), resume)
+            _set_error(s, locked, plan.round, limit_message(resume, settings.tz), resume,
+                       marker=limit_marker(limit_attempts(_error_card(s, build_id))))
             return "limited"
 
     log.info("intake_round", extra={"build_id": build_id, "round": plan.round,
@@ -449,11 +509,15 @@ def _run_round(build_id: str, *, retry: bool) -> Outcome:
             return "noop"   # cancelled while Claude was thinking — drop the reply
         if isinstance(reply, CallFailure):
             if reply.limit is not None:
-                limits.apply_signal(s, tenant, reply.limit, settings.tz)
-                resets = reply.limit.resets_at or (utcnow() + limits.fallback_delay(0))
-                resume = resets + LIMIT_GRACE
+                sig, attempts = reply.limit, limit_attempts(_error_card(s, build_id))
+                if sig.resets_at is None:
+                    # §7 shape 4: no parsable reset time → 30 min, doubling per attempt, ≤ 5 h.
+                    sig = replace(sig, resets_at=utcnow() + limits.fallback_delay(attempts))
+                    attempts += 1
+                limits.apply_signal(s, tenant, sig, settings.tz)
+                resume = sig.resets_at + LIMIT_GRACE
                 message = limit_message(resume, settings.tz)
-                _set_error(s, build, plan.round, message, resume)
+                _set_error(s, build, plan.round, message, resume, marker=limit_marker(attempts))
                 events.append(s, build_id, EventKind.note, message, {"resumes_at": resume.isoformat()})
                 return "limited"
             _set_error(s, build, plan.round, f"{ERROR_PREFIX}: {reply.reason}")

@@ -49,6 +49,8 @@ class FakeIssuer:
         self.token_status: int | None = None
         self.sign_with_other_key = False
         self.discovery_down = False
+        self.discovery_overrides: dict[str, Any] = {}   # merged into discovery; None drops a key
+        self.jwks_override: dict[str, Any] | None = None  # served instead of the real JWKS
         self.jwks_fetches = 0
         self.discovery_fetches = 0
         self.authorize_params: list[dict[str, str]] = []
@@ -129,7 +131,7 @@ class FakeIssuer:
                     issuer.discovery_fetches += 1
                     if issuer.discovery_down:
                         return self._json(500, {"error": "down"})
-                    return self._json(200, {
+                    doc = {
                         "issuer": issuer.url,
                         "authorization_endpoint": f"{issuer.url}/oauth2/authorize",
                         "token_endpoint": f"{issuer.url}/oauth2/token",
@@ -138,10 +140,12 @@ class FakeIssuer:
                         "code_challenge_methods_supported": ["S256"],
                         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
                         "id_token_signing_alg_values_supported": ["RS256"],
-                    })
+                    }
+                    doc.update(issuer.discovery_overrides)
+                    return self._json(200, {k: v for k, v in doc.items() if v is not None})
                 if parts.path == "/.well-known/jwks.json":
                     issuer.jwks_fetches += 1
-                    return self._json(200, issuer.jwks())
+                    return self._json(200, issuer.jwks_override or issuer.jwks())
                 if parts.path == "/oauth2/authorize":
                     params = {k: v[0] for k, v in parse_qs(parts.query).items()}
                     issuer.authorize_params.append(params)

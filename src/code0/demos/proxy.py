@@ -29,7 +29,8 @@ _HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriz
 _REQUEST_STRIP = _HOP_BY_HOP | {"authorization", "x-csrf-token", "forwarded", "x-forwarded-for",
                                 "x-forwarded-proto", "x-forwarded-host", "x-forwarded-prefix",
                                 "x-forwarded-port", "x-real-ip"}
-_RESPONSE_STRIP = _HOP_BY_HOP | {"clear-site-data", "service-worker-allowed"}
+# date/server: uvicorn adds its own, so passing the MVP's would send each header twice.
+_RESPONSE_STRIP = _HOP_BY_HOP | {"clear-site-data", "service-worker-allowed", "date", "server"}
 CODE0_COOKIE_PREFIX = "code0_"
 
 

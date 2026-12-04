@@ -99,3 +99,91 @@ def test_extract_rejects_garbage_bundle(tmp_path):
     with pytest.raises(launcher.PrepareError) as exc:
         launcher.extract(BID, get_storage(), tmp_path / "d")
     assert "could not be unpacked" in exc.value.reason
+
+
+# ---- process groups: stop + startup sweep ---------------------------------------------------------
+
+
+def _group_alive(pgid: int) -> bool:
+    """A non-zombie process is in the group (macOS answers killpg(…, 0) with EPERM for a group of
+    zombies, so ask ps)."""
+    import subprocess
+
+    out = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True).stdout
+    return any(line.split()[0] == str(pgid) and not line.split()[1].startswith("Z")
+               for line in out.splitlines() if line.strip())
+
+
+def _wait_gone(pgid: int, timeout: float = 5.0) -> bool:
+    import time as _t
+
+    end = _t.monotonic() + timeout
+    while _t.monotonic() < end:
+        if not _group_alive(pgid):
+            return True
+        _t.sleep(0.05)
+    return False
+
+
+def test_stop_kills_group_after_leader_exited(tmp_path):
+    """uv (the group leader) can exit while the server it ran is still in the group; the old
+    os.getpgid(popen.pid) raised then and the server was never killed."""
+    import subprocess
+    import sys
+
+    popen = subprocess.Popen(["/bin/sh", "-c", f"{sys.executable} -c 'import time; time.sleep(60)' &"
+                              " exit 0"], start_new_session=True)
+    popen.wait(timeout=5)  # leader gone (and reaped); its child still holds the group
+    assert _group_alive(popen.pid)
+    proc = launcher.DemoProcess(build_id="b_aaaaaaaaaa", port=1, popen=popen, dir=tmp_path)
+    launcher.stop(proc, grace_s=0.5)
+    assert _wait_gone(popen.pid)
+    launcher.stop(proc, grace_s=0.1)  # safe twice
+
+
+def _sleeper(port: int):
+    import subprocess
+    import sys
+
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "--port", str(port)],
+                            start_new_session=True)
+
+
+def test_startup_sweep_kills_recorded_demo_and_removes_leftovers(tmp_path):
+    from code0.demos.manager import DemoManager
+
+    demos = tmp_path / "demos"
+    stale, unrelated = demos / "b_aaaaaaaaaa", demos / "b_bbbbbbbbbb"
+    for d in (stale, unrelated):
+        (d / "data").mkdir(parents=True)
+        launcher.log_path(d).write_text("old log\n")
+    live = _sleeper(48123)
+    other = _sleeper(48999)  # pid recorded with a port it doesn't have: a recycled pid, never killed
+    try:
+        launcher.pid_path(stale).write_text(f"{live.pid} 48123\n")
+        launcher.pid_path(unrelated).write_text(f"{other.pid} 48124\n")
+        (demos / "b_cccccccccc.log").write_text("orphan log\n")
+        m = DemoManager(demos_dir=demos, storage=None, max_running=2, idle_s=60,
+                        is_ready=lambda _b: True)
+        assert m.sweep_stale() == ["b_aaaaaaaaaa", "b_bbbbbbbbbb", "b_cccccccccc"]
+        assert live.wait(timeout=5) is not None
+        assert other.poll() is None
+        assert list(demos.iterdir()) == []
+    finally:
+        for p in (live, other):
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+
+def test_start_records_pid_file(tmp_path, monkeypatch):
+    from code0.demos.manifest import Manifest
+
+    monkeypatch.setattr(launcher, "launch_argv", lambda *_a: [
+        "/bin/sh", "-c", "sleep 30"])
+    d = tmp_path / "b_aaaaaaaaaa"
+    proc = launcher.start("b_aaaaaaaaaa", d, Manifest(version=1, kind="asgi", app="a:b"), 40001)
+    try:
+        assert launcher.pid_path(d).read_text().split() == [str(proc.popen.pid), "40001"]
+    finally:
+        launcher.stop(proc, grace_s=0.5)

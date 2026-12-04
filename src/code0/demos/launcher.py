@@ -104,6 +104,47 @@ def log_path(dir: Path) -> Path:
     return dir.parent / f"{dir.name}.log"
 
 
+def pid_path(dir: Path) -> Path:
+    """``<dir>.pid`` = "<pgid> <port>" of the running demo, for the startup sweep."""
+    dir = Path(dir)
+    return dir.parent / f"{dir.name}.pid"
+
+
+def _group_matches(pgid: int, port: int) -> bool:
+    """True if a live process in group ``pgid`` has the demo's port in its command line — so a
+    recycled pid after a reboot is never killed."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pgid=,command="], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    mark = re.compile(rf"(--port {port}|127\.0\.0\.1:{port})(?!\d)")
+    for line in out.splitlines():
+        head, _, cmd = line.strip().partition(" ")
+        if head == str(pgid) and mark.search(cmd):
+            return True
+    return False
+
+
+def kill_recorded(dir: Path) -> bool:
+    """Kill the process group recorded in ``<dir>.pid`` (a previous code0 run's demo) if it is
+    still that demo. Returns True if a group was signalled."""
+    try:
+        pgid_s, port_s = pid_path(dir).read_text().split()
+        pgid, port = int(pgid_s), int(port_s)
+    except (OSError, ValueError):
+        return False
+    if pgid <= 1 or not _group_matches(pgid, port):
+        return False
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return False
+    log.info("demo", extra={"build_id": Path(dir).name, "action": "stale_killed", "port": port,
+                            "ms": 0})
+    return True
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -262,6 +303,7 @@ def start(build_id: str, dir: Path, manifest: Manifest, port: int) -> DemoProces
         popen = subprocess.Popen(argv, cwd=dir, env=demo_env(build_id, dir, port, manifest.kind),
                                  stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
                                  start_new_session=True)
+    pid_path(dir).write_text(f"{popen.pid} {port}\n")
     log.info("demo", extra={"build_id": build_id, "action": "spawned", "port": port, "ms": 0})
     return DemoProcess(build_id=build_id, port=port, popen=popen, dir=dir, kind=manifest.kind)
 
@@ -294,24 +336,21 @@ def log_tail(proc: DemoProcess, lines: int = 20) -> str:
 def stop(proc: DemoProcess, grace_s: float = 5.0) -> None:
     """SIGTERM the process group, SIGKILL after ``grace_s``. Safe to call twice."""
     popen = proc.popen
+    # start_new_session=True made the child a group leader: its pid IS the group id, even after uv
+    # itself exited (os.getpgid would raise then and the server left in the group would survive).
+    pgid = popen.pid
     try:
-        pgid = os.getpgid(popen.pid)
+        os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
-        pgid = None
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        pass
     try:
         popen.wait(timeout=grace_s)
     except subprocess.TimeoutExpired:
         pass
-    if pgid is not None:
-        try:  # the group may still hold the server even after uv itself exited
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    try:  # the group may still hold the server even after uv itself exited
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     try:
         popen.wait(timeout=grace_s)
     except subprocess.TimeoutExpired:  # pragma: no cover

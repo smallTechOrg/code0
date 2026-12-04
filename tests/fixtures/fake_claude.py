@@ -76,7 +76,11 @@ def _record(argv: list[str], prompt: str) -> int:
     return count + 1
 
 
-_LAST_ROUND = "reply with the brief now"  # code0.intake.schema.MUST_BRIEF_LAST
+# Match only the intake prompt's own fixed RULES lines (line-anchored), never person-typed text: the
+# idea / "Other" answers are whitespace-collapsed inside <user_text> tags on a line of their own.
+_LAST_ROUND_RE = re.compile(  # "- " + code0.intake.schema.MUST_BRIEF_LAST
+    r"^- This is the last allowed round: reply with the brief now\.$", re.M)
+_ROUND_RE = re.compile(r"^- This is round (\d+)\. Ask at least", re.M)
 
 
 def _pick_from_dir(d: Path, call_no: int, prompt: str, fmt: str = "json") -> Path | None:
@@ -84,9 +88,9 @@ def _pick_from_dir(d: Path, call_no: int, prompt: str, fmt: str = "json") -> Pat
     if fmt == "stream-json":  # build sessions in a mixed intake+build scenario dir (slice 1C/1F)
         candidates.append(d / "build.jsonl")
         return next((c for c in candidates if c.is_file()), None)
-    if _LAST_ROUND in prompt:  # last allowed round / "Just build it": the brief, if the dir has one
+    if _LAST_ROUND_RE.search(prompt):  # last allowed round / "Just build it": the brief, if the dir has one
         candidates.append(d / "brief.json")
-    m = re.search(r"This is round (\d+)", prompt)
+    m = _ROUND_RE.search(prompt)
     if m:
         candidates.append(d / f"round_{m.group(1)}.json")
     candidates.append(d / "brief.json")

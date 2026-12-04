@@ -224,8 +224,28 @@ class DemoManager:
 
     def _cleanup_dir(self, dest: Path, keep_log: bool = False) -> None:
         shutil.rmtree(dest, ignore_errors=True)
+        launcher.pid_path(dest).unlink(missing_ok=True)
         if not keep_log:
             launcher.log_path(dest).unlink(missing_ok=True)
+
+    def sweep_stale(self) -> list[str]:
+        """Startup: a previous code0 process may have died without stopping its demos. Kill any
+        recorded demo process group still alive, then delete every leftover demo dir/log/pid.
+        Only called before this manager has started anything. Returns the swept build ids."""
+        if self.states or not self.demos_dir.is_dir():
+            return []
+        swept = set()
+        for entry in self.demos_dir.iterdir():
+            name = entry.name.removesuffix(".log").removesuffix(".pid")
+            dest = self.demos_dir / name
+            if name not in swept:
+                launcher.kill_recorded(dest)
+                swept.add(name)
+        for name in swept:
+            self._cleanup_dir(self.demos_dir / name)
+        if swept:
+            log.info("demo_sweep", extra={"count": len(swept)})
+        return sorted(swept)
 
     async def _stop(self, st: DemoState) -> None:
         """Kill the process, delete its directory, then forget the state. While this runs the

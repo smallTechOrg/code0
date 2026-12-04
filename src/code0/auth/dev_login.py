@@ -17,7 +17,9 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from code0.auth.oidc import safe_next
-from code0.auth.sessions import create_session, set_session_cookie, upsert_user
+from code0.auth.sessions import (
+    COOKIE_NAME, create_session, delete_session, set_session_cookie, upsert_user,
+)
 from code0.config import get_settings
 from code0.db.engine import session_scope
 from code0.db.models import Role
@@ -83,6 +85,7 @@ async def dev_submit(request: Request, email: str = Form(""), name: str = Form("
 
     def _create() -> str:
         with session_scope() as db:
+            delete_session(db, request.cookies.get(COOKIE_NAME))  # this browser's previous session
             user = upsert_user(db, tenant=settings.zer0_tenant, sub=f"dev:{email}", email=email,
                                name=display)
             cookie, _ = create_session(db, user.id, chosen)

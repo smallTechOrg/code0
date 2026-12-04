@@ -111,6 +111,15 @@ def test_login_page_dev_box_and_unconfigured_zer0(server, context):
     expect(page.get_by_test_id("build-not-found")).to_be_visible()
 
 
+def test_login_error_shows_only_known_codes(server, context):
+    page = context.new_page()
+    page.goto(server.url + "/login?error=signin_failed")
+    expect(page.get_by_test_id("login-error")).to_have_text("Sign-in didn't complete. Please try again.")
+    page.goto(server.url + "/login?error=Your+account+is+locked.+Call+555-0100")
+    expect(page.get_by_test_id("login-error")).to_be_hidden()
+    assert "555-0100" not in page.content()
+
+
 # ---- the editor journey ----------------------------------------------------------------------------
 
 
@@ -174,6 +183,8 @@ def test_editor_walk_idea_to_demo(server, context):
     expect(bcard.get_by_test_id("card-context")).to_have_text("Need to know who can delete todos")
     expect(page.get_by_test_id("build-status")).to_have_text("Needs you")
     expect(timeline_item(page, "needs_you", "The build needs you")).to_be_visible()
+    # paired rows fold: the "Waiting for your answer" status row is not shown beside needs_you
+    expect(timeline_item(page, "status", "Waiting for your answer")).to_have_count(0)
     expect(page.get_by_test_id("cancel-build")).to_be_visible()
     bcard.locator('[data-testid="option-chip"][data-label="Only its creator"]').click()
     bcard.get_by_test_id("answer-submit").click()
@@ -190,6 +201,9 @@ def test_editor_walk_idea_to_demo(server, context):
     expect(page.get_by_test_id("stage-phase")).to_have_attribute("data-state", "done")  # slices ran
     expect(page.get_by_test_id("result-ok")).not_to_contain_text("CODE0_DONE")
     expect(page.get_by_test_id("qa-history")).to_contain_text("Only its creator")
+    # "Build finished" + "Done" fold into one row
+    expect(timeline_item(page, "done", "Build finished")).to_have_count(1)
+    expect(timeline_item(page, "status", "Build finished")).to_have_count(0)
     # no duplicated rows after the stream closed/reconnected
     seqs = page.locator('[data-testid="timeline-item"]').evaluate_all("els => els.map(e => e.dataset.seq)")
     assert len(seqs) == len(set(seqs)) and seqs == sorted(seqs, key=int)
@@ -256,6 +270,8 @@ def test_viewer_sees_pages_without_controls(server, context, api_factory):
     # the editor's "let code0 decide" + cancel tidy up this build
     assert editor.post(f"/api/builds/{build_id}/cancel").status_code in (200, 202)
     expect(page.get_by_test_id("cancelled")).to_have_text("Cancelled by Erin", timeout=30_000)
+    expect(timeline_item(page, "cancelled", "Cancelled by Erin")).to_have_count(1)
+    expect(timeline_item(page, "status", "Build cancelled")).to_have_count(0)
 
 
 # ---- labelled stubs + failure panel ----------------------------------------------------------------
@@ -300,6 +316,8 @@ def test_stub_labels_and_failure_panel_escape_server_text(server, context, api_f
     expect(failure).to_contain_text(STUB_CHIP)
     assert page.evaluate("window.__pwned") is None
     assert page.locator("img[src=x]").count() == 0
+    # finished without ever starting: "Not started" (not "Not started yet")
+    expect(page.get_by_test_id("timer-total")).to_have_text("Not started")
 
 
 # ---- plain HTTP (Phase 1 gate step 2 shape) --------------------------------------------------------

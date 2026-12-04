@@ -58,7 +58,7 @@ async def test_create_build_rounds_then_brief_queued(client, sign_in, scenario, 
     assert cs[0].consumed_at is not None and len(cs[1].questions) == 3
     prompt2 = fake_claude.calls()[1]["stdin"]
     assert "This is round 2" in prompt2 and "a booking page for our meeting rooms" in prompt2
-    assert "Round 1 — Q: What can people book? → A: Desks; Other: phone booths" in prompt2
+    assert "Round 1 — Q: What can people book? → A: Desks; Other: <user_text>phone booths</user_text>" in prompt2
     assert "Round 1 — Q: How long is a booking? → A: Whole day" in prompt2
 
     # Nothing to do while the card is pending.
@@ -67,7 +67,7 @@ async def test_create_build_rounds_then_brief_queued(client, sign_in, scenario, 
     h.answer(bid, e.user_id)
     assert loop.tick() == [bid]
     b = h.load(bid)
-    assert b.status == "queued" and b.title == "RoomBook" and b.brief.startswith("# RoomBook")
+    assert b.status == "queued" and b.title == "RoomBook" and b.brief.startswith("What: a booking page")
     assert b.phase1_path.startswith("Open the page") and b.stage == "queued"
     assert "No email notifications in Phase 1" in b.assumptions
     prompt3 = fake_claude.calls()[2]["stdin"]
@@ -82,7 +82,7 @@ async def test_create_build_rounds_then_brief_queued(client, sign_in, scenario, 
         assert call["argv"][call["argv"].index("--output-format") + 1] == "json"
         assert "--tools" in call["argv"]
     detail = (await client.get(f"/api/builds/{bid}", headers=e.cookie_header)).json()
-    assert detail["queue_position"] == 1 and detail["brief"].startswith("# RoomBook")
+    assert detail["queue_position"] == 1 and detail["brief"].startswith("What: a booking page")
     assert loop.tick() == []
 
 

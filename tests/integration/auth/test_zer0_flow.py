@@ -81,7 +81,7 @@ async def test_second_sign_in_refreshes_role_and_keeps_one_user(fake_issuer, cli
     assert resp.status_code == 302
     users, roles = _rows()
     assert len(users) == 1 and users[0][2] == "ana.new@smalltech.in"  # keyed on (tenant, sub)
-    assert sorted(roles) == ["editor", "viewer"]
+    assert roles == ["viewer"]  # signing in again replaced this browser's previous session row
     assert (await client.get("/api/me")).json()["role"] == "viewer"
 
 
@@ -160,6 +160,14 @@ async def test_discovery_down_shows_unavailable_with_retry(fake_issuer, client):
     assert resp.status_code == 503
     assert "Zer0 sign-in is unavailable right now." in resp.text
     assert 'href="/auth/zer0/start?next=/b/1"' in resp.text
+
+
+async def test_retry_link_url_encodes_next(fake_issuer, client):
+    fake_issuer.discovery_down = True
+    resp = await client.get("/auth/zer0/start", params={"next": "/b/1?x=1&tab=q a"},
+                            headers={"accept": "text/html"})
+    assert resp.status_code == 503
+    assert 'href="/auth/zer0/start?next=/b/1%3Fx%3D1%26tab%3Dq%20a"' in resp.text
 
 
 async def test_not_configured_says_so(client):

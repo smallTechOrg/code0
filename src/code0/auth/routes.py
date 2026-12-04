@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import hmac
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -65,6 +66,10 @@ def oidc_client(request: Request, settings: Settings) -> OidcClient:
     return client
 
 
+def _retry_url(next_path: str) -> str:
+    return "/auth/zer0/start?next=" + quote(next_path, safe="/")
+
+
 def _refused(reason: str, status: int = 403, retry: str | None = None) -> HTMLResponse:
     resp = error_page(status, reason)
     if retry:
@@ -86,7 +91,7 @@ async def zer0_start(request: Request, next: str = "/"):  # noqa: A002
         url = await oidc_client(request, settings).authorize_url(ls)
     except OidcError as exc:
         log.warning("auth", extra={"sub": None, "tenant": settings.zer0_tenant, "decision": exc.decision})
-        return _refused(exc.reason, status=503, retry=f"/auth/zer0/start?next={ls.next}")
+        return _refused(exc.reason, status=503, retry=_retry_url(ls.next))
     resp = RedirectResponse(url, status_code=302)
     resp.set_cookie(LOGIN_COOKIE, dump_login_state(settings, ls), max_age=LOGIN_MAX_AGE,
                     httponly=True, samesite="lax", secure=not settings.is_local, path="/auth/zer0")
@@ -102,7 +107,7 @@ async def zer0_callback(request: Request, code: str = "", state: str = "", error
     retry = "/auth/zer0/start"
     try:
         ls = load_login_state(settings, request.cookies.get(LOGIN_COOKIE))
-        retry = f"/auth/zer0/start?next={ls.next}"
+        retry = _retry_url(ls.next)
         check_state(ls, state)
         if error or not code:
             raise OidcError("Zer0 did not complete the sign-in. Try again.",
@@ -116,6 +121,7 @@ async def zer0_callback(request: Request, code: str = "", state: str = "", error
 
     def _create() -> str:
         with session_scope() as db:
+            delete_session(db, request.cookies.get(COOKIE_NAME))  # this browser's previous session
             user = upsert_user(db, tenant=ident.tenant, sub=ident.sub, email=ident.email,
                                name=ident.name, picture=ident.picture)
             cookie, _ = create_session(db, user.id, ident.role)

@@ -83,3 +83,26 @@ def test_response_headers_keep_multiple_cookies_and_drop_dangerous():
     names = {k for k, _ in out}
     assert not names & {"clear-site-data", "service-worker-allowed", "transfer-encoding"}
     assert ("location", f"{BASE}/x") in out and ("content-length", "5") in out
+
+
+def test_response_headers_drop_upstream_date_and_server():
+    """uvicorn adds its own date/server headers; passing the MVP's would duplicate them."""
+    out = response_headers(httpx.Headers([("Date", "Mon, 01 Jan 2024 00:00:00 GMT"),
+                                          ("Server", "uvicorn"), ("Content-Type", "text/html")]),
+                           build_id=BID, port=5000)
+    assert out == [(b"content-type", b"text/html")]
+
+
+@pytest.mark.parametrize("raw,path,expected", [
+    (f"{BASE}/".encode(), "", "/"),
+    (f"{BASE}/static/a%20b.css".encode(), "static/a b.css", "/static/a%20b.css"),
+    (f"{BASE}/x%2Fy".encode(), "x/y", "/x%2Fy"),          # raw kept as the browser sent it
+    # encoded prefix: the old decoded-length cut would land mid-path ("/static/app.js" → "tatic/…")
+    (b"/apps/b%5Fabcdefghij/static/app.js", "static/app.js", "/static/app.js"),
+    (b"/%61pps/" + BID.encode() + b"/a%20b", "a b", "/a%20b"),
+    (None, "q/r", "/q/r"),
+])
+def test_upstream_rel(raw, path, expected):
+    from code0.demos.routes import upstream_rel
+
+    assert upstream_rel(raw, BID, path) == expected

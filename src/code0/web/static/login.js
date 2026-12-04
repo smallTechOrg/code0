@@ -16,10 +16,17 @@
     document.getElementById("dev-next").value = next;
     document.getElementById("dev-login-form").hidden = false;
   }
+  // Only known codes show text (fixed wording); anything else in ?error= is ignored, so a crafted
+  // link can't put arbitrary words on the sign-in page.
+  var ERRORS = {
+    signin_failed: "Sign-in didn't complete. Please try again.",
+    session_expired: "Your session ended. Please sign in again.",
+    not_allowed: "This account can't use code0."
+  };
   var err = params.get("error");
-  if (err) {
+  if (err && Object.prototype.hasOwnProperty.call(ERRORS, err)) {
     var box = document.querySelector('[data-testid="login-error"]');
-    box.textContent = err.slice(0, 300);
+    box.textContent = ERRORS[err];
     box.hidden = false;
   }
 })();

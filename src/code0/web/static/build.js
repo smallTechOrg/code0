@@ -102,7 +102,7 @@
     var total = document.getElementById("timer-total");
     var split = document.getElementById("timer-split");
     if (!build.started_at) {
-      total.textContent = build.status === "cancelled" ? "Not started" : "Not started yet";
+      total.textContent = c.isTerminal(build.status) ? "Not started" : "Not started yet";
       split.textContent = c.isTerminal(build.status) ? "" : "The clock starts when the build begins";
       return;
     }
@@ -454,6 +454,19 @@
     return row;
   }
 
+  // A status change written together with its own highlight (same transaction, next seq) shows as
+  // ONE row: the highlight, which carries the detail ("Cancelled by Asha", "The build needs you: …").
+  var FOLD = { cancelled: "cancelled", succeeded: "done", waiting: "needs_you", failed: "failed" };
+  var FOLD_TITLES = { done: "Build finished" };
+  function eventAt(seq) {
+    for (var i = events.length - 1; i >= 0; i--) if (events[i].seq === seq) return events[i];
+    return null;
+  }
+  function folds(statusEv, pairEv) {
+    return !!(statusEv && pairEv && statusEv.kind === "status" && statusEv.detail &&
+              pairEv.seq === statusEv.seq + 1 && FOLD[statusEv.detail.status] === pairEv.kind);
+  }
+
   function addEvent(ev) {
     if (!ev || typeof ev.seq !== "number" || seen[ev.seq]) return;
     seen[ev.seq] = true;
@@ -461,7 +474,17 @@
     events.push(ev);
     var list = document.getElementById("timeline");
     var stick = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+    if (folds(ev, eventAt(ev.seq + 1))) {  // its pair already shown (late arrival): no second row
+      if (!QUIET_KINDS[ev.kind]) scheduleRefresh();
+      return;
+    }
+    var prev = eventAt(ev.seq - 1);
+    if (folds(prev, ev)) {
+      var old = list.querySelector('[data-testid="timeline-item"][data-seq="' + prev.seq + '"]');
+      if (old) old.remove();
+    }
     var row = timelineRow(ev);
+    if (FOLD_TITLES[ev.kind] && folds(prev, ev)) row.querySelector(".t-title").textContent = FOLD_TITLES[ev.kind];
     // keep seq order even if an older event arrives late
     var after = null;
     for (var n = list.lastElementChild; n; n = n.previousElementSibling) {

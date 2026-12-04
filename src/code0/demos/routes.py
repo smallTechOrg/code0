@@ -9,6 +9,7 @@ a plain HTML page ("This demo isn't available: …" + log tail).
 from __future__ import annotations
 
 import html
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, FastAPI, Request
@@ -43,6 +44,7 @@ def get_manager(app: FastAPI) -> DemoManager:
 
 def start(app: FastAPI) -> None:
     manager = get_manager(app)
+    manager.sweep_stale()   # leftovers of a previous run (spec: demos dir is a cache)
     manager.start_reaper()
 
 
@@ -95,6 +97,19 @@ def _error(look: Lookup) -> Response:
     return error_page(look.status, look.reason, look.log_tail)
 
 
+def upstream_rel(raw_path: bytes | None, build_id: str, path: str) -> str:
+    """The MVP-relative path (still percent-encoded as the browser sent it) after ``/apps/<id>``.
+
+    The raw path is used only when it really starts with the literal prefix; an encoded prefix
+    (``/apps/b%5Fx/…``) would make a decoded-length cut land mid-path, so then the matched (decoded)
+    ``path`` param is re-encoded instead."""
+    prefix = launcher.base_path(build_id) + "/"
+    raw = raw_path.decode("latin-1") if raw_path else ""
+    if raw.startswith(prefix):
+        return raw[len(prefix) - 1:]
+    return "/" + quote(path, safe="/:@!$&'()*+,;=-._~")
+
+
 # ---- routes --------------------------------------------------------------------------------------
 
 
@@ -119,8 +134,7 @@ async def demo_proxy(request: Request, build_id: str, path: str) -> Response:
     if look.kind == "error" or look.state is None or look.state.proc is None:
         return _error(look)
     st = look.state
-    raw = request.scope.get("raw_path") or request.scope["path"].encode("utf-8")
-    rel = raw.decode("latin-1")[len(launcher.base_path(build_id)):] or "/"
+    rel = upstream_rel(request.scope.get("raw_path"), build_id, path)
     try:
         return await proxy.forward(request, manager.client, build_id=build_id, port=st.proc.port,
                                    kind=st.proc.kind, rel_path=rel)
