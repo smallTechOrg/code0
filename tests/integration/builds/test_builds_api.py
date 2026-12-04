@@ -105,7 +105,8 @@ async def test_list_newest_first_tenant_scoped_with_positions_and_needs_you(clie
     assert set(by_id[older.id]) == {
         "id", "title", "idea_excerpt", "status", "stage", "scope", "created_by", "created_at",
         "queued_at", "started_at", "finished_at", "paused_seconds", "paused_until",
-        "queue_position", "needs_you", "demo_url"}
+        "queue_position", "needs_you", "demo_url",
+        "notify", "retry_count", "partial_demo_url"}  # Phase 3 (3A)
     r = await client.get("/api/builds?status=queued&limit=1", headers=v.cookie_header)
     assert [b["id"] for b in r.json()["builds"]] == [newer.id]
     r = await client.get("/api/builds?status=nope", headers=v.cookie_header)

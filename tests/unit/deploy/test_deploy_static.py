@@ -404,3 +404,19 @@ def test_apply_refuses_password_unsafe_for_url_or_json(tmp_path):
     res, stub = _run_apply(tmp_path, "--only", "database", STUB_PW='bad"pw@with/odd chars')
     assert res.returncode == 1 and "must be 16+ characters" in res.stderr
     assert "bad" not in res.stderr and not (stub / "curl_body").exists()
+
+
+def test_apply_refuses_multi_line_password(tmp_path):
+    """Regression (audit R1): ``grep -Eqx`` passed when ANY line matched, so a two-line password
+    whose first line is valid got through (and would break the JSON body / URL). Exactly one line,
+    matching the pattern, is required."""
+    two_lines = f"{SENTINEL_PW}\n{SENTINEL_PW}"
+    res, stub = _run_apply(tmp_path, "--only", "database", STUB_PW=two_lines)
+    assert res.returncode == 1 and "must be 16+ characters" in res.stderr
+    assert "SENTINEL" not in res.stdout + res.stderr
+    assert not (stub / "curl_body").exists()
+    # a single valid line (with or without the trailing newline) still passes the check
+    for i, value in enumerate((SENTINEL_PW, SENTINEL_PW + "\n")):
+        (tmp_path / f"ok{i}").mkdir()
+        ok, _ = _run_apply(tmp_path / f"ok{i}", "--only", "database", STUB_PW=value)
+        assert ok.returncode == 0, ok.stderr

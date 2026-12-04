@@ -1,4 +1,4 @@
-"""ORM models for every Phase-1 table (spec/data.md) + the shared enums.
+"""ORM models for every table (spec/data.md; Phase 3 fields from ``0003_away_mode``) + shared enums.
 
 Enums are ``StrEnum``s stored as plain text columns. Time comes only from ``utcnow()``
 (monkeypatchable).
@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import (
     Boolean,
     DateTime,
+    Double,
     ForeignKey,
     Index,
     Integer,
@@ -98,6 +99,7 @@ class EventKind(StrEnum):
     failed = "failed"
     done = "done"
     cancelled = "cancelled"
+    retry = "retry"  # Phase 3: "Retry 1 — hint from <name>", detail {attempt, hint_excerpt}
 
 
 class Stage(StrEnum):
@@ -121,6 +123,21 @@ class ClaudeState(StrEnum):
 class DemoStatus(StrEnum):
     none = "none"
     ready = "ready"
+
+
+class NotificationKind(StrEnum):
+    """Phase 3 outbox kinds (spec/agent.md §11)."""
+
+    needs_you = "needs_you"
+    succeeded = "succeeded"
+    failed = "failed"
+
+
+class NotificationStatus(StrEnum):
+    pending = "pending"
+    sent = "sent"
+    failed = "failed"
+    skipped = "skipped"
 
 
 class FailureKind(StrEnum):
@@ -159,6 +176,9 @@ class User(Base):
     picture: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow)
     last_login_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow)
+    # (0003) the person's last "Notify me in Slack" choice; pre-ticks the idea form
+    notify_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False,
+                                                 server_default=text("false"))
 
 
 class WebSession(Base):
@@ -215,6 +235,22 @@ class Build(Base):
     started_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow, onupdate=utcnow)
+    # ---- Phase 3 (0003_away_mode) ----
+    # per-build needs-you timeout in minutes (one of ANSWER_TIMEOUT_CHOICES); None = the setting
+    answer_timeout_min: Mapped[float | None] = mapped_column(Double, nullable=True)
+    notify: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False,
+                                         server_default=text("false"))
+    notify_cursor: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                               server_default=text("0"))
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                             server_default=text("0"))
+    retry_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False,
+                                                server_default=text("false"))
+    # one entry per retry: {hint, by, by_name, at, failure_kind, failure_reason}
+    hints: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    attempt_started_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
 
 
 class QuestionCard(Base):
@@ -266,4 +302,33 @@ class ClaudeStatus(Base):
     updated_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow)
 
 
-ALL_TABLES = ("users", "web_sessions", "builds", "question_cards", "events", "claude_status")
+class NotificationRow(Base):
+    """The notifications outbox (0003; spec/data.md). Named ``…Row`` so it never shadows the
+    ``code0.notify.base.Notification`` value object the notifiers send."""
+
+    __tablename__ = "notifications"
+    __table_args__ = (
+        UniqueConstraint("build_id", "event_seq", name="uq_notifications_build_id_event_seq"),
+        Index("ix_notifications_status_next_attempt_at", "status", "next_attempt_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    build_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("builds.id", ondelete="CASCADE"), nullable=False
+    )
+    event_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    tenant: Mapped[str] = mapped_column(Text, nullable=False)
+    recipient_sub: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default=NotificationStatus.pending.value,
+                                        server_default=text("'pending'"))
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                          server_default=text("0"))
+    next_attempt_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+
+
+ALL_TABLES = ("users", "web_sessions", "builds", "question_cards", "events", "claude_status",
+              "notifications")

@@ -156,8 +156,12 @@ def test_worker_entrypoint_starts_in_production_without_session_secret(tmp_path)
     import sys
 
     env = {k: v for k, v in os.environ.items() if k != "CODE0_SESSION_SECRET"}
+    # An unused high port: should a regression let the server start, it can never bind the
+    # developer's live code0 on 8001 (audit R4).
     env.update({"CODE0_ENV": "production", "CODE0_ENV_FILE": "", "CODE0_BUILD_TOKEN": "",
-                "CODE0_BUILD_TOKEN_SOURCE": "", "CODE0_DATA_DIR": str(tmp_path)})
+                "CODE0_BUILD_TOKEN_SOURCE": "", "CODE0_DATA_DIR": str(tmp_path),
+                "CODE0_PORT": str(unused_high_port())})
+    assert env["CODE0_PORT"] != "8001"
     worker = subprocess.run([sys.executable, "-m", "code0", "worker", "run", "b_doesnotexist"],
                             env=env, capture_output=True, text=True, timeout=60)
     assert "SESSION_SECRET" not in worker.stderr, worker.stderr
@@ -165,6 +169,15 @@ def test_worker_entrypoint_starts_in_production_without_session_secret(tmp_path)
     server = subprocess.run([sys.executable, "-m", "code0"], env=env, capture_output=True,
                             text=True, timeout=60)
     assert server.returncode == 2 and "CODE0_SESSION_SECRET" in server.stderr
+
+
+def unused_high_port() -> int:
+    """A free ephemeral port (never 8001) for subprocesses that might start the service."""
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def test_alembic_env_runs_in_production_without_session_secret():

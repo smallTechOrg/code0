@@ -1,6 +1,8 @@
 """Slice 1C routes + lifespan (spec/api.md → Builds).
 
-- ``POST /api/builds`` itself lives in ``code0.builds.routes`` (1D); it runs every callable in
+- ``POST /api/builds`` (spec/api.md: slice "1C (3A, 4C)"; moved here from ``code0.builds.routes`` in
+  3A) creates the build through ``queue.create_build``, applies the Phase-3 options (``notify``,
+  ``answer_timeout_min``; ``intake.service.apply_create_options``) and runs every callable in
   ``code0.builds.queue.ON_BUILD_CREATED`` as a background task. ``start(app)`` registers
   ``on_build_created`` there (and ``stop`` removes it), so the live app asks round 1 (or, for
   "Just build it", the brief) right after the build is created.
@@ -11,13 +13,18 @@
 
 from __future__ import annotations
 
+from typing import Any, Literal
+
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from code0.auth.routes import require_editor
 from code0.auth.sessions import CurrentUser
 from code0.builds import queue
+from code0.builds import routes as builds_routes
 from code0.db.engine import session_scope
+from code0.db.models import Scope
 from code0.errors import AppError
 
 from . import service
@@ -40,6 +47,41 @@ def register_hook() -> None:
 def unregister_hook() -> None:
     while on_build_created in queue.ON_BUILD_CREATED:
         queue.ON_BUILD_CREATED.remove(on_build_created)
+
+
+class CreateBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    idea: str
+    scope: Literal["phase1", "full"] = "phase1"
+    skip_intake: bool = False
+    notify: bool | None = None                 # None → the person's notify_default (Phase 3)
+    answer_timeout_min: float | None = None    # one of ANSWER_TIMEOUT_CHOICES or null (Phase 3)
+
+    @field_validator("notify", mode="before")
+    @classmethod
+    def _strict_notify(cls, v: Any) -> Any:
+        if v is not None and not isinstance(v, bool):
+            raise ValueError("notify must be true or false")
+        return v
+
+    @field_validator("answer_timeout_min", mode="before")
+    @classmethod
+    def _timeout_choice(cls, v: Any) -> Any:
+        return service.validate_answer_timeout(v)
+
+
+@router.post("/api/builds", status_code=201)
+def create_build(body: CreateBody, background: BackgroundTasks,
+                 user: CurrentUser = Depends(require_editor)):
+    with session_scope() as s:
+        build = queue.create_build(s, user, body.idea, Scope(body.scope).value, body.skip_intake)
+        service.apply_create_options(s, build, user.user_id, notify=body.notify,
+                                     answer_timeout_min=body.answer_timeout_min)
+        s.flush()
+        out = builds_routes.detail_dict(s, build)
+    for hook in list(queue.ON_BUILD_CREATED):
+        background.add_task(hook, out["id"])
+    return out
 
 
 @router.post("/api/builds/{build_id}/intake/retry", status_code=202)

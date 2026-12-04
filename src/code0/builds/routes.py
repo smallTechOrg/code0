@@ -1,5 +1,10 @@
 """Slice 1D routes — builds API, SSE timeline, answers, cancel, Claude status (spec/api.md).
 
+``POST /api/builds`` is served by ``code0.intake.routes`` (spec/api.md lists it as slice "1C (3A, 4C)");
+it serialises its 201 body with ``detail_dict`` from here. Phase 3 (3A) adds the BuildSummary /
+BuildDetail fields ``notify``, ``retry_count``, ``partial_demo_url`` / ``answer_timeout_min``,
+``answer_timeout_custom``, ``max_retries``, ``can_retry``, ``hints``, ``partial_demo``.
+
 The ``/internal/...`` ask-bridge endpoints live in ``internal_routes.py`` and are included here.
 Lifespan: ``start(app)`` creates the dispatcher (recovery of orphaned builds, then a tick every
 ``queue.DISPATCH_INTERVAL_S``); ``stop(app)`` stops the loop — running workers are left alone (they
@@ -15,9 +20,9 @@ import asyncio
 import json
 import time
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
@@ -27,6 +32,7 @@ from code0 import events, questions
 from code0.auth.routes import require_editor, require_viewer
 from code0.auth.sessions import CurrentUser
 from code0.claude import limits
+from code0.config import Settings, effective_answer_timeout_min, get_settings
 from code0.db.engine import session_scope
 from code0.db.models import (
     TERMINAL_STATUSES,
@@ -37,10 +43,10 @@ from code0.db.models import (
     Event,
     EventKind,
     QuestionCard,
-    Scope,
     User,
     utcnow,
 )
+from code0.demos import partial
 from code0.errors import AppError
 from code0.logging import get_logger
 
@@ -100,7 +106,7 @@ def card_dict(card: QuestionCard, names: dict[Any, str]) -> dict[str, Any]:
 
 
 def summary_dict(build: Build, creator: User | None, position: int | None,
-                 needs_you: bool) -> dict[str, Any]:
+                 needs_you: bool, partial_demo: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "id": build.id, "title": build.title, "idea_excerpt": _excerpt(build.idea),
         "status": build.status, "stage": build.stage, "scope": build.scope,
@@ -110,6 +116,31 @@ def summary_dict(build: Build, creator: User | None, position: int | None,
         "paused_seconds": build.paused_seconds or 0, "paused_until": _iso(build.paused_until),
         "queue_position": position, "needs_you": needs_you,
         "demo_url": f"/apps/{build.id}/" if build.demo_status == DemoStatus.ready else None,
+        # Phase 3
+        "notify": bool(build.notify), "retry_count": build.retry_count or 0,
+        "partial_demo_url": (partial_demo or {}).get("url"),
+    }
+
+
+def hint_dict(entry: dict[str, Any]) -> dict[str, Any]:
+    """A ``builds.hints`` entry for clients: the editor's uuid (``by``) is internal."""
+    return {"hint": entry.get("hint"), "by_name": entry.get("by_name"), "at": entry.get("at"),
+            "failure_kind": entry.get("failure_kind"), "failure_reason": entry.get("failure_reason")}
+
+
+def phase3_detail(build: Build, partial_demo: dict[str, Any] | None,
+                  settings: Settings | None = None) -> dict[str, Any]:
+    """The BuildDetail fields Phase 3 adds (spec/api.md → Builds → "Phase 3 additions")."""
+    settings = settings or get_settings()
+    retry_count = build.retry_count or 0
+    return {
+        "answer_timeout_min": effective_answer_timeout_min(build.answer_timeout_min, settings),
+        "answer_timeout_custom": build.answer_timeout_min is not None,
+        "notify": bool(build.notify), "retry_count": retry_count,
+        "max_retries": settings.max_retries,
+        "can_retry": build.status == BuildStatus.failed and retry_count < settings.max_retries,
+        "hints": [hint_dict(h) for h in build.hints or [] if isinstance(h, dict)],
+        "partial_demo": partial_demo,
     }
 
 
@@ -130,7 +161,9 @@ def detail_dict(s, build: Build) -> dict[str, Any]:
         Event.build_id == build.id,
         Event.kind.in_([EventKind.stage.value, EventKind.status.value, EventKind.paused.value,
                         EventKind.resumed.value])).order_by(Event.seq)).scalars())
-    out = summary_dict(build, creator, queue.queue_position(s, build), needs_you)
+    partial_demo = partial.describe(s, build)
+    out = summary_dict(build, creator, queue.queue_position(s, build), needs_you, partial_demo)
+    out.update(phase3_detail(build, partial_demo))
     out.update({
         "idea": build.idea, "brief": build.brief, "phase1_path": build.phase1_path,
         "assumptions": list(build.assumptions or []), "failure_kind": build.failure_kind,
@@ -150,26 +183,7 @@ def _load(s, user: CurrentUser, build_id: str, *, for_update: bool = False) -> B
     return build
 
 
-# ---- create / list / detail ------------------------------------------------------------------------
-
-
-class CreateBody(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    idea: str
-    scope: Literal["phase1", "full"] = "phase1"
-    skip_intake: bool = False
-
-
-@router.post("/api/builds", status_code=201)
-def create_build(body: CreateBody, background: BackgroundTasks,
-                 user: CurrentUser = Depends(require_editor)):
-    with session_scope() as s:
-        build = queue.create_build(s, user, body.idea, Scope(body.scope).value, body.skip_intake)
-        s.flush()
-        out = detail_dict(s, build)
-    for hook in list(queue.ON_BUILD_CREATED):
-        background.add_task(hook, out["id"])
-    return out
+# ---- list / detail (``POST /api/builds`` lives in ``code0.intake.routes`` since 3A) ----------------
 
 
 @router.get("/api/builds")
@@ -194,7 +208,8 @@ def list_builds(status: str | None = None, limit: int = Query(50, ge=1, le=200),
             QuestionCard.build_id.in_(ids), QuestionCard.status == CardStatus.pending.value)
         ).scalars()) if ids else set()
         positions = queue.queue_positions(s, user.tenant)
-        return {"builds": [summary_dict(b, u, positions.get(b.id), b.id in pending)
+        return {"builds": [summary_dict(b, u, positions.get(b.id), b.id in pending,
+                                        partial.describe(s, b))
                            for b, u in rows]}
 
 

@@ -24,6 +24,8 @@ SLICE_MODULES = (
     "code0.auth.routes",
     "code0.intake.routes",
     "code0.builds.routes",
+    "code0.builds.retry",      # Phase 3 (3D): POST /api/builds/{id}/retry
+    "code0.notify.routes",     # Phase 3 (3B): prefs + notify toggle; start/stop run notify.loop
     "code0.demos.routes",
     "code0.web.routes",
 )

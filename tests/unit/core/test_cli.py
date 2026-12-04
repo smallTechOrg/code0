@@ -95,7 +95,8 @@ def test_child_env_strips_api_keys_and_sets_timeouts():
                         extra={"ANTHROPIC_API_KEY": "sneaky"})
     assert not {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY"} & set(env)
     assert env["KEEP"] == "1" and env["PATH"] == "/bin"
-    assert env["MCP_TOOL_TIMEOUT"] == str(40 * 60_000)
+    # Phase 3: (max(480, CODE0_ANSWER_TIMEOUT_MIN) + 10) * 60000 — outlasts any per-build timeout
+    assert env["MCP_TOOL_TIMEOUT"] == str((480 + 10) * 60_000)
     assert env["DISABLE_AUTOUPDATER"] == "1"
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in env

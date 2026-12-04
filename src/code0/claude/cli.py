@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from code0.claude.credentials import ClaudeCredentialProvider, OwnerLoginProvider
-from code0.config import Settings, get_settings
+from code0.config import Settings, effective_answer_timeout_min, get_settings
 from code0.logging import get_logger
 
 log = get_logger("code0.claude")
@@ -46,6 +46,8 @@ CANCEL_POLL_S = 2.0
 GROUP_POLL_S = 0.05
 HARNESS_PLUGIN = "zero-shot-harness"
 HARNESS_SLASH = "/zero-shot-harness:zero-shot-build"
+# ``event=claude_call`` kinds (spec/agent.md §10). Phase 3 adds ``retry`` (hint & retry, §4.7).
+CALL_KINDS = frozenset({"intake", "intake_repair", "build", "resume", "repair", "spike", "retry"})
 INTAKE_DISALLOWED = ("Bash Edit Write Read Glob Grep NotebookEdit WebFetch WebSearch Task "
                      "TodoWrite AskUserQuestion")
 
@@ -75,8 +77,10 @@ def claude_available(settings: Settings | None = None) -> bool:
 
 
 def mcp_tool_timeout_ms(settings: Settings | None = None) -> int:
+    """``(max(480, CODE0_ANSWER_TIMEOUT_MIN) + 10) * 60000`` — outlasts the longest per-build
+    timeout (Phase 3); the bridge itself still ends every wait at the card's own ``deadline_at``."""
     settings = settings or get_settings()
-    return int((settings.answer_timeout_min + 10) * 60_000)
+    return int((settings.max_answer_timeout_min + 10) * 60_000)
 
 
 def _scrubbed(env: dict[str, str]) -> dict[str, str]:
@@ -182,14 +186,16 @@ def build_argv(mcp_config: str | Path, settings: Settings | None = None, *,
 
 
 def mcp_config(build_id: str, token: str, settings: Settings | None = None,
-               *, python: str | None = None, extra_env: Mapping[str, str] | None = None
-               ) -> dict[str, Any]:
-    """The ``.code0/mcp.json`` document (spec/agent.md §5)."""
+               *, python: str | None = None, extra_env: Mapping[str, str] | None = None,
+               answer_timeout_min: float | None = None) -> dict[str, Any]:
+    """The ``.code0/mcp.json`` document (spec/agent.md §5). ``answer_timeout_min`` is the build's
+    effective needs-you timeout (Phase 3); None → ``CODE0_ANSWER_TIMEOUT_MIN``."""
     import sys
 
     settings = settings or get_settings()
+    timeout = effective_answer_timeout_min(answer_timeout_min, settings)
     env = {"CODE0_API_URL": settings.effective_internal_url, "CODE0_BUILD_ID": build_id,
-           "CODE0_BUILD_TOKEN": token, "CODE0_ANSWER_TIMEOUT_MIN": str(settings.answer_timeout_min)}
+           "CODE0_BUILD_TOKEN": token, "CODE0_ANSWER_TIMEOUT_MIN": str(timeout)}
     if extra_env:
         env.update(extra_env)
     return {"mcpServers": {"code0": {"command": python or sys.executable,

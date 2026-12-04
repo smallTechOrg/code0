@@ -4,7 +4,8 @@
 
 - ``git init -b main`` (no remote) with a local commit identity, so the session can always commit;
 - ``.code0/brief.md`` — title, brief, Phase-1 path, assumptions, scope;
-- ``.code0/mcp.json`` — the ask bridge (spec/agent.md §5), mode 0600: it holds the per-build token;
+- ``.code0/mcp.json`` — the ask bridge (spec/agent.md §5), mode 0600: it holds the per-build token
+  and the build's effective needs-you timeout (Phase 3: ``answer_timeout_min`` or the setting);
 - ``.gitignore`` containing ``.code0/`` and ``.env`` (existing lines kept).
 """
 
@@ -83,7 +84,9 @@ def prepare(build: Any, token: str, settings: Settings | None = None) -> Path:
     (meta / "brief.md").write_text(brief_markdown(build), encoding="utf-8")
     mcp_path = mcp_config_path(ws)
     tuning = {k: os.environ[k] for k in BRIDGE_TUNING if os.environ.get(k)}
-    data = json.dumps(cli.mcp_config(build.id, token, settings, extra_env=tuning), indent=2)
+    data = json.dumps(cli.mcp_config(build.id, token, settings, extra_env=tuning,
+                                     answer_timeout_min=getattr(build, "answer_timeout_min", None)),
+                      indent=2)
     fd = os.open(mcp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(data)

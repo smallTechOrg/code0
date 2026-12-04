@@ -1,4 +1,5 @@
-"""0002_resume_attempts (slice 2C) is the head and matches the ORM models exactly (no drift)."""
+"""The migration chain is applied to head and matches the ORM models exactly (no drift).
+Phase-3 specifics (0003_away_mode) are in test_migration_0003.py."""
 
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
@@ -8,9 +9,16 @@ from code0.db.engine import get_engine
 from code0.db.models import ALL_TABLES, Base
 
 
-def test_head_is_0002_resume_attempts():
+def test_0002_resume_attempts_is_in_the_applied_chain():
+    from pathlib import Path
+
+    from alembic.script import ScriptDirectory
+
+    root = Path(__file__).resolve().parents[3] / "src" / "code0" / "db" / "migrations"
+    revisions = [r.revision for r in ScriptDirectory(str(root)).walk_revisions()]  # head first
+    assert "0002_resume_attempts" in revisions
     with get_engine().connect() as conn:
-        assert MigrationContext.configure(conn).get_current_revision() == "0002_resume_attempts"
+        assert MigrationContext.configure(conn).get_current_revision() == revisions[0]
 
 
 def test_resume_attempts_defaults_to_zero_server_side():

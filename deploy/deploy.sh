@@ -148,10 +148,14 @@ random_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 # that reaches argv.
 secret_value() { gcloud secrets versions access latest --secret "$1" --project "$PROJECT"; }
 
-# The DB password must be safe verbatim in JSON and in a URL's userinfo (generated: hex).
+# The DB password must be safe verbatim in JSON and in a URL's userinfo (generated: hex): exactly
+# ONE line (a trailing newline is fine) of 16+ [A-Za-z0-9._~-]. `grep -x` alone would accept a
+# multi-line value as soon as any line matched. The value only flows through the pipe.
 db_password_ok() {
   { set +x; } 2>/dev/null
-  secret_value "$SECRET_DB_PASSWORD" | grep -Eqx '[A-Za-z0-9._~-]{16,}'
+  secret_value "$SECRET_DB_PASSWORD" | awk '
+    NR == 1 { ok = ($0 ~ /^[A-Za-z0-9._~-]+$/ && length($0) >= 16) }
+    END { exit !(NR == 1 && ok) }'
 }
 
 # sql_user_exists: APPLY only — true if the Cloud SQL user already exists on the instance.

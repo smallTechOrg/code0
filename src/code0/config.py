@@ -60,6 +60,12 @@ def as_process_role(role: ProcessRole) -> Iterator[None]:
         set_process_role(previous)
 
 
+# Phase 3: the per-build "If I'm away, decide for me after" choices (minutes, spec/api.md).
+ANSWER_TIMEOUT_CHOICES: tuple[int, ...] = (5, 15, 30, 60, 120, 240, 480)
+MAX_ANSWER_TIMEOUT_MIN = max(ANSWER_TIMEOUT_CHOICES)
+NotifierName = Literal["none", "log", "zer0"]
+
+
 def _default_worker_cmd() -> str:
     return f"{sys.executable} -m code0.worker"
 
@@ -120,8 +126,13 @@ class Settings(BaseSettings):
     real_claude: bool = False
     real_e2e: bool = False
 
+    # Phase 3 (spec/architecture.md → Configuration, "Notifications")
+    notifier: NotifierName = "none"
+    zer0_notify_url: str | None = None  # default {CODE0_ZER0_ISSUER}/api/agents/notify
+    max_retries: int = Field(default=3, ge=0)
+
     @field_validator("harness_dir", "tz", "zer0_issuer", "gcs_bucket", "internal_url",
-                     "gcp_project", mode="before")
+                     "gcp_project", "zer0_notify_url", mode="before")
     @classmethod
     def _empty_is_none(cls, v):
         return None if isinstance(v, str) and v.strip() == "" else v
@@ -145,6 +156,11 @@ class Settings(BaseSettings):
                               "CODE0_JOB_NAME")
         if self.intake_min_rounds > self.intake_max_rounds:
             raise ConfigError("CODE0_INTAKE_MIN_ROUNDS must be <= CODE0_INTAKE_MAX_ROUNDS")
+        if self.notifier == "zer0" and _process_role == "service":
+            # Only the web service sends notifications; the worker / migrate job never need them.
+            if self.zer0_client_secret is None or not self.effective_zer0_notify_url:
+                raise ConfigError("CODE0_NOTIFIER=zer0 needs CODE0_ZER0_CLIENT_SECRET and a notify URL "
+                                  "(CODE0_ZER0_NOTIFY_URL, or CODE0_ZER0_ISSUER to derive it)")
         if self.session_secret is not None and len(self.session_secret.get_secret_value()) < 32:
             raise ConfigError("CODE0_SESSION_SECRET must be at least 32 characters")
         if self.session_secret is None:
@@ -181,6 +197,28 @@ class Settings(BaseSettings):
     @property
     def data_path(self) -> Path:
         return self.data_dir.expanduser().resolve()
+
+    @property
+    def effective_zer0_notify_url(self) -> str | None:
+        """``CODE0_ZER0_NOTIFY_URL``, else ``{CODE0_ZER0_ISSUER}/api/agents/notify``, else None."""
+        if self.zer0_notify_url:
+            return self.zer0_notify_url
+        if self.zer0_issuer:
+            return self.zer0_issuer.rstrip("/") + "/api/agents/notify"
+        return None
+
+    @property
+    def max_answer_timeout_min(self) -> float:
+        """The longest needs-you wait any build can have: ``max(480, CODE0_ANSWER_TIMEOUT_MIN)``."""
+        return max(float(MAX_ANSWER_TIMEOUT_MIN), self.answer_timeout_min)
+
+
+def effective_answer_timeout_min(build_timeout_min: float | None,
+                                 settings: Settings | None = None) -> float:
+    """A build's needs-you timeout: its own ``answer_timeout_min``, else ``CODE0_ANSWER_TIMEOUT_MIN``."""
+    if build_timeout_min is not None:
+        return float(build_timeout_min)
+    return (settings or get_settings()).answer_timeout_min
 
 
 def _env_file() -> str | None:

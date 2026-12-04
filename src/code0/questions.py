@@ -19,8 +19,8 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from code0.config import get_settings
-from code0.db.models import CardSource, CardStatus, QuestionCard, utcnow
+from code0.config import effective_answer_timeout_min
+from code0.db.models import Build, CardSource, CardStatus, QuestionCard, utcnow
 from code0.errors import AppError
 
 OTHER_MAX = 500
@@ -209,8 +209,13 @@ def create_card(session: Session, build_id: str, source: CardSource | str,
                 ack: str | None = None, context: str | None = None,
                 status: CardStatus | str = CardStatus.pending, error: str | None = None,
                 timeout_min: float | None = None) -> QuestionCard:
+    """New card; ``deadline_at = created_at + timeout`` where timeout is ``timeout_min`` if given,
+    else the build's own ``answer_timeout_min`` (Phase 3), else ``CODE0_ANSWER_TIMEOUT_MIN``."""
     now = utcnow()
-    timeout = timeout_min if timeout_min is not None else get_settings().answer_timeout_min
+    if timeout_min is None:
+        build = session.get(Build, build_id)
+        timeout_min = build.answer_timeout_min if build is not None else None
+    timeout = effective_answer_timeout_min(timeout_min)
     card = QuestionCard(
         id=uuid.uuid4(), build_id=build_id, source=CardSource(source).value, round=round, ack=ack,
         context=context, questions=questions, status=CardStatus(status).value, error=error,

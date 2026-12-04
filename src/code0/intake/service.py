@@ -41,7 +41,7 @@ from sqlalchemy.orm import Session
 from code0 import events, prompts, questions
 from code0.builds import queue
 from code0.claude import cli, limits
-from code0.config import Settings, get_settings
+from code0.config import ANSWER_TIMEOUT_CHOICES, Settings, get_settings
 from code0.db.engine import get_engine, session_scope
 from code0.db.models import (
     Build,
@@ -541,6 +541,45 @@ def request_retry(s: Session, build: Build) -> None:
         QuestionCard.status == CardStatus.error.value)).scalar_one()
     if not has_error:
         raise AppError("conflict", "There is no failed question round to retry.")
+
+
+# ---- creation options (Phase 3, slice 3A) -----------------------------------------------------------
+
+
+def validate_answer_timeout(value: Any) -> float | None:
+    """``answer_timeout_min`` must be null or one of ``ANSWER_TIMEOUT_CHOICES`` (minutes)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or float(value) not in {float(c) for c in ANSWER_TIMEOUT_CHOICES}:
+        raise ValueError("answer_timeout_min must be one of "
+                         + ", ".join(str(c) for c in ANSWER_TIMEOUT_CHOICES) + " (minutes) or null")
+    return float(value)
+
+
+def apply_create_options(s: Session, build: Build, user_id: Any, *, notify: bool | None,
+                         answer_timeout_min: float | None) -> Build:
+    """Set the Phase-3 creation options on the row ``queue.create_build`` just returned.
+
+    ``notify`` omitted → the person's ``users.notify_default``; the value used is stored back as
+    their new default (the idea form remembers the last choice). ``answer_timeout_min`` is set at
+    creation only (null → ``CODE0_ANSWER_TIMEOUT_MIN`` applies)."""
+    from code0.db.models import User
+    from code0.errors import AppError
+
+    try:
+        timeout = validate_answer_timeout(answer_timeout_min)
+    except ValueError as e:
+        raise AppError("validation", str(e), detail={"field": "answer_timeout_min"}) from None
+    user = s.get(User, user_id, with_for_update=True)
+    chosen = bool(user.notify_default) if notify is None and user is not None else bool(notify)
+    if user is not None:
+        user.notify_default = chosen
+    build.notify = chosen
+    build.notify_cursor = build.last_seq or 0  # nothing before creation ever notifies
+    build.answer_timeout_min = timeout
+    s.flush()
+    return build
 
 
 # ---- timeouts ----------------------------------------------------------------------------------------
