@@ -5,7 +5,9 @@
   ``answer_timeout_min``; ``intake.service.apply_create_options``) and runs every callable in
   ``code0.builds.queue.ON_BUILD_CREATED`` as a background task. ``start(app)`` registers
   ``on_build_created`` there (and ``stop`` removes it), so the live app asks round 1 (or, for
-  "Just build it", the brief) right after the build is created.
+  "Just build it", the brief) right after the build is created. Phase 4 (4C): a tenant without a
+  Claude login gets 409 ``conflict`` "No Claude login for this team yet…" before any row is written
+  (``code0.tenants.service.require_claude_login``).
 - ``POST /api/builds/{id}/intake/retry`` (editor) re-runs the round whose card is in ``error`` → 202.
 - Answers to intake cards go through 1D's public answer endpoint; the intake loop (``loop.py``,
   started here) notices them and runs the next round.
@@ -73,6 +75,7 @@ class CreateBody(BaseModel):
 @router.post("/api/builds", status_code=201)
 def create_build(body: CreateBody, background: BackgroundTasks,
                  user: CurrentUser = Depends(require_editor)):
+    service.require_claude_login(user.tenant)   # 4C: 409 before anything is stored
     with session_scope() as s:
         build = queue.create_build(s, user, body.idea, Scope(body.scope).value, body.skip_intake)
         service.apply_create_options(s, build, user.user_id, notify=body.notify,

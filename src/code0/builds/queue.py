@@ -341,6 +341,9 @@ def retry(session: Session, build: Build, hint: str, *, user_id: Any, user_name:
     build.attempt_started_at = None
     build.heartbeat_at = None
     build.paused_until = None
+    # The failed attempt's (retired) bridge token dies here, as on requeue: until the next claim mints
+    # a fresh one, no bridge token is valid for this build (4B audit).
+    build.bridge_token_hash = None
     build.stage = Stage.queued.value
     events.append(session, build.id, EventKind.retry, f"Retry {attempt} — hint from {user_name}",
                   {"attempt": attempt, "hint_excerpt": hint_excerpt(hint)})

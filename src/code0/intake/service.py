@@ -325,12 +325,42 @@ def _limit_of(res: cli.JsonResult) -> limits.LimitSignal | None:
     return None
 
 
+def claude_env_for(tenant: str, settings: Settings) -> dict[str, str] | CallFailure:
+    """The tenant's Claude credential env (slice 4C: ``claude.credentials.get_credential_provider``).
+    A tenant without a login (source ``none``) gets no CLI call at all — locally an empty env would
+    otherwise fall through to the developer's own logged-in CLI."""
+    from code0.claude.credentials import get_credential_provider
+    from code0.tenants.service import NO_LOGIN_MESSAGE
+    from code0.tenants.store import CredentialStoreError
+
+    try:
+        provider = get_credential_provider(settings)
+        if provider.source(tenant) == "none":
+            return CallFailure(NO_LOGIN_MESSAGE)
+        return provider.env_for(tenant)
+    except CredentialStoreError as e:
+        return CallFailure(e.message)
+
+
+def require_claude_login(tenant: str) -> None:
+    """``POST /api/builds`` (spec/api.md, 4C): 409 ``conflict`` "No Claude login for this team yet…"
+    before the build row exists or any CLI call is made."""
+    from code0.tenants.service import require_claude_login as _require
+
+    _require(tenant)
+
+
 def _call(prompt: str, *, kind: str, build_id: str, tenant: str) -> str | CallFailure:
     settings = get_settings()
+    cred_env = claude_env_for(tenant, settings)
+    if isinstance(cred_env, CallFailure):
+        log.info("intake_no_claude_login", extra={"build_id": build_id, "tenant": tenant})
+        return cred_env
     cwd = settings.data_path / "tmp" / f"intake-{build_id}"
     try:
         res = cli.run_json(prompt, argv=cli.intake_argv(settings), cwd=cwd,
-                           env=cli.child_env(tenant, settings), kind=kind, build_id=build_id)
+                           env=cli.child_env(tenant, settings, credential_env=cred_env),
+                           kind=kind, build_id=build_id)
     finally:
         shutil.rmtree(cwd, ignore_errors=True)
     if res.ok:
