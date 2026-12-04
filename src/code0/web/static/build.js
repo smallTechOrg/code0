@@ -1,5 +1,7 @@
 // Build page: status + timers, stage rail, needs-you cards, brief, highlights timeline (SSE), Q&A
-// history and the result area. All server text goes through textContent (code0.el).
+// history and the result area; Phase 3: the Slack-notifications switch, the answer-timeout line and
+// recovery on a failed build (partial demo, give a hint & retry, earlier attempts).
+// All server text (hints, names, reasons) goes through textContent (code0.el) — never innerHTML.
 (function () {
   "use strict";
   var c = window.code0, el = c.el;
@@ -19,7 +21,9 @@
     stage: "●", status: "○", progress: "▸", subagent: "◆", gate_pass: "✓", gate_fail: "✗",
     commit: "⎇", note: "i", intake_round: "?", brief_ready: "≡", needs_you: "!", answered: "✓",
     assumed: "~", paused: "◷", resumed: "↻", demo_ready: "★", failed: "✗", done: "✓", cancelled: "■",
+    retry: "↺",
   };
+  var HINT_MIN = 3, HINT_MAX = 2000;
   var QUIET_KINDS = { progress: true, subagent: true, commit: true, gate_pass: true, gate_fail: true };
 
   var build = null;          // last BuildDetail
@@ -31,14 +35,18 @@
   var refreshTimer = null;
   var pollTimer = null;
   var cardNodes = {};        // card id → {status, node, deadline}
+  var resultKey = null;      // what the result area was last rendered from (keeps a typed hint)
+  var notifyBusy = false;    // a notify switch request is in flight
 
   // ---- data ----------------------------------------------------------------------------------
   async function load() {
     try {
       var b = await c.api("GET", "/api/builds/" + encodeURIComponent(buildId));
+      var reopened = build && c.isTerminal(build.status) && !c.isTerminal(b.status);
       build = b;
       fetchedAt = Date.now();
       render();
+      if (reopened) connect();  // retried (maybe by someone else): the timeline continues
       c.showError("");
     } catch (e) {
       if (e.status === 404) {
@@ -59,7 +67,11 @@
 
   function schedulePoll() {
     clearTimeout(pollTimer);
-    if (build && c.isTerminal(build.status)) return;
+    if (build && c.isTerminal(build.status)) {
+      // a failed build can still be retried by another editor: look again now and then
+      if (build.status === "failed" && build.can_retry) pollTimer = setTimeout(load, 30000);
+      return;
+    }
     pollTimer = setTimeout(load, build && build.status === "intake" ? 4000 : 15000);
   }
 
@@ -86,12 +98,76 @@
     badge.dataset.status = build.status;
     var cancel = document.getElementById("cancel-build");
     cancel.hidden = !(c.isEditor() && !c.isTerminal(build.status));
+    renderPrefs();
     renderTimers();
     renderRail();
     renderCards();
     renderBrief();
     renderHistory();
     renderResult();
+  }
+
+  // ---- Phase 3: Slack notifications switch + answer-timeout line -----------------------------
+  function isCreator() {
+    var me = c.state.me, by = build.created_by || {};
+    return !!(me && me.user && me.user.email && by.email &&
+              me.user.email.toLowerCase() === String(by.email).toLowerCase());
+  }
+
+  function canToggleNotify() { return c.isAdmin() || (c.isEditor() && isCreator()); }
+
+  function renderPrefs() {
+    var info = document.getElementById("answer-timeout-info");
+    info.textContent = build.answer_timeout_min
+      ? "Decides after " + c.fmtMinutes(build.answer_timeout_min) + " if nobody answers" : "";
+    var area = document.getElementById("notify-area");
+    var me = c.state.me || {};
+    var creator = (build.created_by && (build.created_by.name || build.created_by.email)) || "the creator";
+    if (!me.notify_available) {
+      if (area.dataset.mode !== "off") {
+        c.clear(area);
+        area.dataset.mode = "off";
+        area.appendChild(el("span", { class: "muted", testid: "notify-unavailable",
+                                      text: "Slack notifications aren't switched on for code0 yet" }));
+      }
+      return;
+    }
+    if (!canToggleNotify()) {
+      c.clear(area);
+      area.dataset.mode = "owner";
+      area.appendChild(el("span", { class: "muted", testid: "notify-owner",
+                                    text: "Notifications go to " + creator }));
+      return;
+    }
+    var box = area.querySelector('[data-testid="notify-toggle"]');
+    if (area.dataset.mode !== "toggle" || !box) {
+      c.clear(area);
+      area.dataset.mode = "toggle";
+      box = el("input", { type: "checkbox", role: "switch", class: "switch", id: "notify-toggle",
+                          testid: "notify-toggle" });
+      var err = el("span", { class: "form-error inline-error", testid: "notify-error", role: "alert", hidden: true });
+      box.addEventListener("change", async function () {
+        var want = box.checked;
+        notifyBusy = true;
+        box.disabled = true;
+        err.hidden = true;
+        try {
+          var res = await c.api("POST", "/api/builds/" + encodeURIComponent(buildId) + "/notify", { enabled: want });
+          build.notify = !!(res && res.notify);
+          box.checked = build.notify;
+        } catch (e) {
+          box.checked = !want;
+          err.textContent = e.status === 403 ? "Only " + creator + " or an admin can change this." : e.message;
+          err.hidden = false;
+        }
+        notifyBusy = false;
+        box.disabled = false;
+      });
+      area.appendChild(el("label", { class: "switch-label", for: "notify-toggle" }, [box, " Slack notifications"]));
+      area.appendChild(err);
+    }
+    if (!notifyBusy) box.checked = !!build.notify;
+    box.setAttribute("aria-checked", box.checked ? "true" : "false");
   }
 
   function live() { return build && !c.isTerminal(build.status); }
@@ -376,7 +452,18 @@
     return build.stage;
   }
 
+  function resultSignature() {
+    var pd = build.partial_demo;
+    return JSON.stringify([build.status, build.demo_url, build.result_summary, build.failure_reason,
+      build.output_tail, build.stage, build.can_retry, build.retry_count, build.max_retries,
+      pd ? [pd.url, pd.sha, pd.subject] : null, (build.hints || []).length, c.isEditor(),
+      build.status === "cancelled" ? cancelledBy() : ""]);
+  }
+
   function renderResult() {
+    var key = resultSignature();
+    if (key === resultKey) return;  // unchanged: keep what the person is typing
+    resultKey = key;
     var box = document.getElementById("result");
     c.clear(box);
     if (build.status === "succeeded") {
@@ -407,6 +494,8 @@
         el("textarea", { rows: "2", disabled: true, placeholder: "e.g. add a dark mode — coming in a later phase" }),
         el("button", { type: "button", class: "btn stub", disabled: true, "aria-disabled": "true", text: "Send" }),
       ]));
+      var earlier = hintHistory();
+      if (earlier) panel.appendChild(earlier);
       box.appendChild(panel);
     } else if (build.status === "failed") {
       var tail = (build.output_tail || "").split("\n").slice(-40).join("\n");
@@ -419,13 +508,126 @@
         f.appendChild(el("h3", { text: "Last output" }));
         f.appendChild(el("pre", { class: "tail", testid: "output-tail", text: tail }));
       }
-      f.appendChild(el("div", { class: "row wrap stubs" }, [c.stubButton("Give a hint & retry", "stub-hint-retry")]));
+      var pd = partialDemo();
+      if (pd) f.appendChild(pd);
+      f.appendChild(hintRetry());
+      var hist = hintHistory();
+      if (hist) f.appendChild(hist);
       box.appendChild(f);
     } else if (build.status === "cancelled") {
       box.appendChild(el("section", { class: "card result-cancelled", testid: "cancelled" }, [
         el("h2", { text: cancelledBy() }),
       ]));
+      var cancelledHist = hintHistory();
+      if (cancelledHist) box.lastChild.appendChild(cancelledHist);
+    } else if (build.partial_demo || (build.hints || []).length) {
+      // being retried: the last version that passed its checks stays available
+      var r = el("section", { class: "card result-retrying", testid: "retrying" }, [
+        el("h2", { text: build.retry_count ? "Retry " + build.retry_count + " in progress" : "Working on it" }),
+      ]);
+      var pd2 = partialDemo();
+      if (pd2) r.appendChild(pd2);
+      var hist2 = hintHistory();
+      if (hist2) r.appendChild(hist2);
+      box.appendChild(r);
     }
+  }
+
+  // "Open partial demo" (spec/ui.md → Phase 3) — null without a partial demo.
+  function partialDemo() {
+    var pd = build.partial_demo;
+    if (!pd || !pd.url) return null;
+    var url = /^\/apps\/[A-Za-z0-9_-]+\/$/.test(pd.url) ? pd.url : "/apps/" + encodeURIComponent(buildId) + "/";
+    var sha = String(pd.sha || "").slice(0, 7);
+    return el("div", { class: "partial-demo", testid: "partial-demo" }, [
+      el("p", { text: "The last version that passed its checks is still available." }),
+      el("div", { class: "row wrap" }, [
+        el("a", { href: url, target: "_blank", rel: "noopener", class: "btn btn-primary",
+                  testid: "partial-demo-link", text: "Open partial demo" }),
+      ]),
+      el("p", { class: "muted small", testid: "partial-demo-commit",
+                text: "commit " + sha + (pd.subject ? " — " + pd.subject : "") + ". Later work is missing from it." }),
+    ]);
+  }
+
+  // "Give a hint & retry" for editors; the plain reason when it isn't possible.
+  function hintRetry() {
+    var max = build.max_retries || 0, used = build.retry_count || 0;
+    var wrap = el("div", { class: "hint-retry", testid: "hint-retry" }, [el("h3", { text: "Give a hint & retry" })]);
+    if (!c.isEditor()) {
+      wrap.remove();
+      return el("p", { class: "muted small", testid: "hint-retry-viewer",
+                       text: "An editor can retry this build with a hint." });
+    }
+    if (!build.can_retry) {
+      wrap.appendChild(el("p", { class: "muted", testid: "hint-retry-unavailable",
+        text: used >= max ? "This build has used its " + max + " retries — start a new build"
+                          : "This build can't be retried right now." }));
+      return wrap;
+    }
+    wrap.appendChild(el("p", { class: "muted small", text:
+      "Tell code0 how to get unstuck. The same build continues from its last checkpoint; its earlier work is kept." }));
+    var input = el("textarea", { rows: "3", maxlength: String(HINT_MAX), id: "hint-input", testid: "hint-input",
+                                 "aria-label": "Your hint",
+                                 placeholder: "e.g. Don't use a login — anyone with the link can edit" });
+    var counter = el("span", { class: "muted small", testid: "hint-counter", text: "0 / " + HINT_MAX });
+    input.addEventListener("input", function () { counter.textContent = input.value.length + " / " + HINT_MAX; });
+    var err = el("p", { class: "form-error", testid: "hint-error", role: "alert", hidden: true });
+    var submit = el("button", { type: "button", class: "btn btn-primary", testid: "hint-submit",
+                                text: "Retry with this hint" });
+    submit.addEventListener("click", async function () {
+      var hint = input.value.trim();
+      err.hidden = true;
+      if (hint.length < HINT_MIN || hint.length > HINT_MAX) {
+        err.textContent = "Write a hint of " + HINT_MIN + " to " + HINT_MAX + " characters.";
+        err.hidden = false;
+        input.focus();
+        return;
+      }
+      submit.disabled = true;
+      submit.textContent = "Retrying…";
+      try {
+        var b = await c.api("POST", "/api/builds/" + encodeURIComponent(buildId) + "/retry", { hint: hint });
+        build = b;
+        fetchedAt = Date.now();
+        render();
+        connect();      // the timeline continues on this page
+        schedulePoll();
+      } catch (e) {
+        err.textContent = e.message;
+        err.hidden = false;
+        submit.disabled = false;
+        submit.textContent = "Retry with this hint";
+        if (e.status === 409) scheduleRefresh();
+      }
+    });
+    wrap.appendChild(input);
+    wrap.appendChild(el("div", { class: "row between small" }, [
+      el("span", { class: "muted", testid: "hint-attempt", text: "Retry " + (used + 1) + " of " + max }), counter]));
+    wrap.appendChild(err);
+    wrap.appendChild(el("div", { class: "row" }, [submit]));
+    return wrap;
+  }
+
+  // "Earlier attempts": every hint with who/when and the failure it answered.
+  function hintHistory() {
+    var hints = build.hints || [];
+    if (!hints.length) return null;
+    var items = hints.map(function (h, i) {
+      return el("li", { class: "hint-entry", testid: "hint-entry" }, [
+        el("p", { class: "small muted" }, [
+          el("strong", { text: "Retry " + (i + 1) }),
+          " · " + (h.by_name || "someone") + (h.at ? " · " + new Date(h.at).toLocaleString() : ""),
+        ]),
+        el("p", { class: "hint-text", testid: "hint-text", text: h.hint || "" }),
+        h.failure_reason ? el("p", { class: "small muted", testid: "hint-failure",
+                                     text: "Failed: " + h.failure_reason }) : null,
+      ]);
+    });
+    return el("details", { class: "hint-history", testid: "hint-history", open: true }, [
+      el("summary", { text: "Earlier attempts (" + hints.length + ")" }),
+      el("ol", { class: "hint-list" }, items),
+    ]);
   }
 
   // ---- timeline ------------------------------------------------------------------------------

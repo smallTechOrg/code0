@@ -154,6 +154,26 @@ details > summary { cursor: pointer; }
 .qa-card { border-top: 1px solid var(--line); padding: .4rem 0; }
 .qa-card ul { margin: .2rem 0; padding-left: 1.2rem; }
 
+/* Phase 3 — away mode + recovery */
+.spaced { margin-top: .8rem; }
+.note { margin: .1rem 0 .4rem 1.6rem; }
+.check.is-off { color: var(--muted); cursor: not-allowed; }
+.build-prefs { display: flex; flex-wrap: wrap; gap: .4rem 1rem; align-items: center; margin-top: .2rem; }
+.switch-label { display: inline-flex; gap: .4rem; align-items: center; cursor: pointer; }
+.switch { width: 1.1rem; height: 1.1rem; accent-color: var(--accent); }
+.inline-error { margin: 0 0 0 .5rem; }
+.k-retry { background: var(--amber-bg); }
+.k-retry .t-icon, .k-retry .t-title { color: var(--amber); font-weight: 600; }
+.partial-demo { margin-top: 1rem; padding: .8rem 1rem; border-radius: 8px; background: var(--green-bg); }
+.partial-demo p { margin: .2rem 0; }
+.hint-retry { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .8rem; }
+.hint-history { margin-top: 1rem; }
+.hint-list { padding-left: 1.2rem; margin: .4rem 0; }
+.hint-entry { margin-bottom: .6rem; }
+.hint-entry p { margin: .1rem 0; }
+.hint-text { white-space: pre-wrap; background: var(--grey-bg); border-radius: 6px; padding: .4rem .6rem; }
+.result-retrying { border: 2px solid #f1c57a; }
+
 /* sign-in */
 .login-page { display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: 1rem; }
 .login-card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 2rem; width: 100%;

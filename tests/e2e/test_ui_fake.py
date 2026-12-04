@@ -1,4 +1,8 @@
-"""Slice 1F gate — headless-browser walks against a live server on port 8011 driven by the fake CLI.
+"""Slice 1F gate (+ slice 3E: Phase 3 gate step 3) — headless-browser walks against live servers driven by
+the fake CLI: port 8011 (Phases 1–2, ``CODE0_NOTIFIER=none``) and port 8014 (Phase 3: ``CODE0_NOTIFIER=zer0``
+pointed at ``tests/fixtures/fake_zer0_notify.py``, own database ``code0_3e_e2e_test``, the retry's
+``--resume`` answered by ``retry_success.jsonl``; the second build swaps the scenario's ``build.jsonl`` for
+``build_partial_fail.jsonl``).
 
 Server: ``python -m code0`` with ``CODE0_DEV_LOGIN=1``, its own database ``code0_1f_e2e_test``, a temp
 ``CODE0_DATA_DIR`` and ``FAKE_CLAUDE_SCENARIO`` = a temp copy of ``tests/fixtures/intake/e2e/`` plus a
@@ -18,7 +22,16 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Page, expect, sync_playwright
 
-from e2e_support import FIXTURES, db_url, prepare_database, start_server, stop_server, wait_for
+from e2e_support import (
+    FIXTURES,
+    db_url,
+    load_fake_notify,
+    notify_bodies,
+    prepare_database,
+    start_server,
+    stop_server,
+    wait_for,
+)
 
 pytestmark = pytest.mark.timeout(900)
 
@@ -55,6 +68,7 @@ def server(tmp_path_factory):
         "CODE0_ENV_FILE": "", "CODE0_DATABASE_URL": url, "CODE0_CLAUDE_BIN": FAKE_CLAUDE_BIN,
         "FAKE_CLAUDE_SCENARIO": str(scenario), "CODE0_INTAKE_MIN_ROUNDS": "1",
         "CODE0_INTAKE_MAX_ROUNDS": "2", "CODE0_SESSION_SECRET": "e2e-secret-" + "y" * 40,
+        "CODE0_NOTIFIER": "none",  # Slack notifications off: the idea form explains why
     }, data_dir=base / "data", log_path=base / "server.log")
     yield srv
     stop_server(srv)
@@ -282,28 +296,42 @@ def test_stub_labels_and_failure_panel_escape_server_text(server, context, api_f
 
     page = context.new_page()
     dev_login(page, server.url, "editor", "stella@smalltech.in", "Stella")
-    for testid in ("stub-slack", "stub-claude-account"):
-        stub = page.get_by_test_id(testid)
-        expect(stub).to_be_visible()
-        expect(stub).to_have_attribute("aria-disabled", "true")
-        expect(stub).to_contain_text(STUB_CHIP)
-    expect(page.get_by_test_id("stub-claude-account")).to_contain_text("smallTech owner's Claude Pro")
-    expect(page.get_by_test_id("stub-slack").locator("input")).to_be_disabled()
+    stub = page.get_by_test_id("stub-claude-account")
+    expect(stub).to_be_visible()
+    expect(stub).to_have_attribute("aria-disabled", "true")
+    expect(stub).to_contain_text(STUB_CHIP)
+    expect(stub).to_contain_text("smallTech owner's Claude Pro")
     settings = page.get_by_test_id("stub-settings")
     expect(settings).to_have_attribute("aria-disabled", "true")
     expect(settings).to_have_attribute("title", "Claude account: smallTech owner's Claude Pro")
+    # Phase 3: "Notify me in Slack" is real — with CODE0_NOTIFIER=none it is off, with the plain reason
+    # (a real state, not a "Coming in a later phase" stub)
+    expect(page.get_by_test_id("stub-slack")).to_have_count(0)
+    expect(page.get_by_test_id("notify-slack")).to_be_disabled()
+    expect(page.get_by_test_id("notify-slack")).not_to_be_checked()
+    expect(page.get_by_test_id("notify-unavailable")).to_have_text(
+        "Slack notifications aren't switched on for code0 yet")
+    expect(page.get_by_test_id("notify-slack-label")).not_to_contain_text(STUB_CHIP)
+    timeout = page.get_by_test_id("answer-timeout")
+    expect(timeout.locator("option")).to_have_text(
+        ["5 min", "15 min", "30 min (default)", "1 h", "2 h", "4 h", "8 h"])
+    expect(timeout).to_have_value("")
 
-    # a failed build (state set directly in the DB): reason, stage, output tail, hint stub — all as text
+    # a failed build (state set directly in the DB): reason, stage, output tail, hint history — all text
     editor = api_factory(server.url, "stella@smalltech.in", "editor", "Stella")
     build_id = editor.post("/api/builds", json={"idea": "a tiny quiz app for the team"}).json()["id"]
     assert editor.post(f"/api/builds/{build_id}/cancel").status_code == 200  # never reaches a worker
     evil = '<img src=x onerror="window.__pwned=1">'
     tail = "\n".join(f"line {i}" for i in range(1, 61)) + "\n" + evil
+    hints = [{"hint": f"Try again {evil}", "by": None, "by_name": f"Mallory {evil}",
+              "at": "2026-12-01T10:00:00+00:00", "failure_kind": "agent_blocked",
+              "failure_reason": f"Stuck on {evil}"}]
     engine = create_engine(db_url(DB_NAME))
     with engine.begin() as conn:
         conn.execute(text("UPDATE builds SET status='failed', failure_kind='agent_blocked', "
-                          "failure_reason=:r, output_tail=:t, stage='phase' WHERE id=:id"),
-                     {"r": "The agent got stuck. " + evil, "t": tail, "id": build_id})
+                          "failure_reason=:r, output_tail=:t, stage='phase', retry_count=1, "
+                          "hints=CAST(:h AS jsonb) WHERE id=:id"),
+                     {"r": "The agent got stuck. " + evil, "t": tail, "h": json.dumps(hints), "id": build_id})
     engine.dispose()
     page.goto(f"{server.url}/b/{build_id}")
     failure = page.get_by_test_id("failure")
@@ -311,13 +339,40 @@ def test_stub_labels_and_failure_panel_escape_server_text(server, context, api_f
     expect(failure.get_by_test_id("output-tail")).to_contain_text(evil)
     tail_text = failure.get_by_test_id("output-tail").inner_text()
     assert "line 20" not in tail_text.split("\n") and "line 60" in tail_text  # ≤ 40 lines
-    hint = page.get_by_test_id("stub-hint-retry")
-    expect(hint).to_be_disabled()
-    expect(failure).to_contain_text(STUB_CHIP)
+    # the hint stub became the real form (editor, retries left); no partial demo without a gated commit
+    expect(page.get_by_test_id("stub-hint-retry")).to_have_count(0)
+    expect(failure.get_by_test_id("partial-demo")).to_have_count(0)
+    expect(failure.get_by_test_id("hint-attempt")).to_have_text("Retry 2 of 3")
+    expect(failure.get_by_test_id("hint-input")).to_be_visible()
+    # client-side length check: nothing is sent
+    failure.get_by_test_id("hint-input").fill("  x ")
+    failure.get_by_test_id("hint-submit").click()
+    expect(failure.get_by_test_id("hint-error")).to_have_text("Write a hint of 3 to 2000 characters.")
+    # hint history: user text rendered as text
+    entry = failure.get_by_test_id("hint-entry")
+    expect(entry.get_by_test_id("hint-text")).to_have_text(f"Try again {evil}")
+    expect(entry).to_contain_text(f"Mallory {evil}")
+    expect(entry.get_by_test_id("hint-failure")).to_have_text(f"Failed: Stuck on {evil}")
     assert page.evaluate("window.__pwned") is None
     assert page.locator("img[src=x]").count() == 0
     # finished without ever starting: "Not started" (not "Not started yet")
     expect(page.get_by_test_id("timer-total")).to_have_text("Not started")
+    # the build page's notification line explains notifications are off
+    expect(page.get_by_test_id("notify-unavailable")).to_have_text(
+        "Slack notifications aren't switched on for code0 yet")
+    expect(page.get_by_test_id("notify-toggle")).to_have_count(0)
+    expect(page.get_by_test_id("answer-timeout-info")).to_have_text("Decides after 30 min if nobody answers")
+
+    # retries used up → the plain reason and no form
+    engine = create_engine(db_url(DB_NAME))
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE builds SET retry_count=3 WHERE id=:id"), {"id": build_id})
+    engine.dispose()
+    page.reload()
+    expect(page.get_by_test_id("hint-retry-unavailable")).to_have_text(
+        "This build has used its 3 retries — start a new build")
+    expect(page.get_by_test_id("hint-input")).to_have_count(0)
+    expect(page.get_by_test_id("hint-submit")).to_have_count(0)
 
 
 # ---- plain HTTP (Phase 1 gate step 2 shape) --------------------------------------------------------
@@ -341,5 +396,218 @@ def test_pages_and_static_over_http(server, api_factory):
     editor = api_factory(server.url, "gate@smalltech.in", "editor", "Gate")
     home = editor.get("/")
     assert home.status_code == 200 and 'data-testid="idea-form"' in home.text
+    assert 'data-answer-timeout-default="30"' in home.text  # Phase 3: the select's "(default)" choice
     assert home.headers["cache-control"] == "no-store"
     assert 'data-testid="timeline"' in editor.get("/b/b_anything").text
+
+
+# ---- Phase 3 gate step 3: away mode + recovery (own server: CODE0_NOTIFIER=zer0 → fake endpoint) ------
+
+PORT_P3 = 8014
+DB_NAME_P3 = "code0_3e_e2e_test"
+HINT = "Skip the paid database add-on — keep the simple storage you already have."
+
+
+@pytest.fixture(scope="module")
+def notify_fake():
+    with load_fake_notify().FakeZer0Notify() as fake:
+        yield fake
+
+
+@pytest.fixture(scope="module")
+def server3(tmp_path_factory, notify_fake):
+    base = tmp_path_factory.mktemp("ui_fake_p3")
+    url = db_url(DB_NAME_P3)
+    prepare_database(url)
+    scenario = build_scenario(base / "scenario")
+    srv = start_server(PORT_P3, {
+        "CODE0_ENV_FILE": "", "CODE0_DATABASE_URL": url, "CODE0_CLAUDE_BIN": FAKE_CLAUDE_BIN,
+        "FAKE_CLAUDE_SCENARIO": str(scenario),
+        # the retry runs `--resume <session>`: the session transcript the fake CLI keeps lives here
+        "FAKE_CLAUDE_SCENARIO_RESUME": str(FIXTURES / "streams" / "retry_success.jsonl"),
+        "CLAUDE_CONFIG_DIR": str(base / "claude-config"),
+        "CODE0_INTAKE_MIN_ROUNDS": "1", "CODE0_INTAKE_MAX_ROUNDS": "2",
+        "CODE0_SESSION_SECRET": "e2e-secret-" + "z" * 40,
+        "CODE0_NOTIFIER": "zer0", "CODE0_ZER0_NOTIFY_URL": notify_fake.url,
+        "CODE0_ZER0_CLIENT_SECRET": notify_fake.client_secret,
+    }, data_dir=base / "data", log_path=base / "server.log")
+    srv.scenario = scenario
+    yield srv
+    stop_server(srv)
+
+
+def _api_card(api, build_id: str, card_id: str) -> dict:
+    return next(c for c in api.get(f"/api/builds/{build_id}").json()["cards"] if c["id"] == card_id)
+
+
+def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake, context, browser,
+                                                            api_factory):
+    from datetime import datetime
+
+    base = server3.url
+    email, name = "nora@smalltech.in", "Nora Notify"
+    page = context.new_page()
+    dev_login(page, base, "editor", email, name)
+    api = api_factory(base, email, "editor", name)
+    assert api.me["notify_available"] is True and api.me["prefs"]["notify_default"] is False
+
+    # ---- build 1: "Notify me in Slack" + "decide for me after 5 minutes" ------------------------
+    expect(page.get_by_test_id("notify-unavailable")).to_be_hidden()
+    box = page.get_by_test_id("notify-slack")
+    expect(box).to_be_enabled()
+    expect(box).not_to_be_checked()
+    box.check()
+    page.get_by_test_id("answer-timeout").select_option("5")
+    page.get_by_test_id("skip-intake").check()
+    page.get_by_test_id("idea-input").fill(IDEA)
+    page.get_by_test_id("start-build").click()
+    expect(page).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"))
+    b1 = page.url.rsplit("/", 1)[1]
+    detail = api.get(f"/api/builds/{b1}").json()
+    assert detail["notify"] is True and detail["answer_timeout_min"] == 5
+    assert detail["answer_timeout_custom"] is True
+    expect(page.get_by_test_id("answer-timeout-info")).to_have_text("Decides after 5 min if nobody answers")
+    expect(page.get_by_test_id("notify-toggle")).to_be_checked()
+
+    # the needs-you card: its countdown deadline is 5 min after the card's creation
+    bcard = page.locator('[data-testid="needs-you-card"][data-source="build"]')
+    expect(bcard).to_contain_text("The build needs you", timeout=180_000)
+    countdown = bcard.get_by_test_id("answer-countdown")
+    expect(countdown).to_contain_text(re.compile(
+        r"If nobody answers by .+, code0 will use the suggested answers \(in [45]m \d\ds\)\."))
+    card_id = bcard.get_attribute("data-card-id")
+    card = _api_card(api, b1, card_id)
+    shown = datetime.fromisoformat(countdown.get_attribute("data-deadline"))
+    created = datetime.fromisoformat(card["created_at"])
+    assert abs((shown - created).total_seconds() - 300) < 1, (card["created_at"], card["deadline_at"])
+
+    # the fake Zer0 endpoint got exactly one needs_you for the dev user's sub
+    needs = wait_for(lambda: notify_bodies(notify_fake, b1, "needs_you"), timeout=30, what="needs_you notify")
+    assert len(needs) == 1
+    assert needs[0]["recipient_sub"] == f"dev:{email}" and needs[0]["agent"] == notify_fake.client_id
+    assert needs[0]["url"].endswith(f"/b/{b1}") and needs[0]["deadline_at"]
+    sent_deadline = datetime.fromisoformat(needs[0]["deadline_at"])  # whole seconds in the body
+    assert abs((sent_deadline - datetime.fromisoformat(card["deadline_at"])).total_seconds()) < 1
+
+    bcard.locator('[data-testid="option-chip"][data-label="Only its creator"]').click()
+    bcard.get_by_test_id("answer-submit").click()
+    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_visible(timeout=240_000)
+    expect(page.get_by_test_id("build-status")).to_have_text("Demo ready", timeout=30_000)
+    done = wait_for(lambda: notify_bodies(notify_fake, b1, "succeeded"), timeout=30, what="succeeded notify")
+    assert len(done) == 1 and done[0]["recipient_sub"] == f"dev:{email}"
+    assert done[0]["demo_url"] and done[0]["demo_url"].endswith(f"/apps/{b1}/")
+    assert len(notify_bodies(notify_fake, b1, "needs_you")) == 1  # never twice
+
+    # the labelled stubs that remain: visible, disabled
+    for testid in ("stub-export-github", "stub-download-repo"):
+        expect(page.get_by_test_id(testid)).to_be_visible()
+        expect(page.get_by_test_id(testid)).to_be_disabled()
+    expect(page.get_by_test_id("stub-iterate")).to_contain_text(STUB_CHIP)
+    expect(page.get_by_test_id("stub-iterate").locator("textarea")).to_be_disabled()
+    expect(page.get_by_test_id("stub-settings")).to_have_attribute("aria-disabled", "true")
+    expect(page.get_by_test_id("stub-settings")).to_be_visible()
+
+    # ---- build 2: gate pass, commit, broken commit, failure → partial demo → hint & retry ------
+    (server3.scenario / "build.jsonl").write_text(
+        (FIXTURES / "streams" / "build_partial_fail.jsonl").read_text())
+    page.goto(base + "/")
+    expect(page.get_by_test_id("notify-slack")).to_be_checked()  # the last choice is remembered
+    expect(page.get_by_test_id("answer-timeout")).to_have_value("")
+    page.get_by_test_id("skip-intake").check()
+    page.get_by_test_id("idea-input").fill("a shared grocery list for our flat")
+    page.get_by_test_id("start-build").click()
+    expect(page).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"))
+    b2 = page.url.rsplit("/", 1)[1]
+    assert b2 != b1
+    failure = page.get_by_test_id("failure")
+    expect(failure.get_by_test_id("failure-reason")).to_have_text(
+        "The build agent got stuck: the storage refactor needs a paid database add-on.", timeout=180_000)
+    expect(page.get_by_test_id("build-status")).to_have_text("Failed")
+    partial = failure.get_by_test_id("partial-demo")
+    expect(partial).to_contain_text("The last version that passed its checks is still available.")
+    expect(partial.get_by_test_id("partial-demo-commit")).to_contain_text(
+        "— phase-1: grocery list MVP. Later work is missing from it.")
+    sha = api.get(f"/api/builds/{b2}").json()["partial_demo"]["sha"]
+    expect(partial.get_by_test_id("partial-demo-commit")).to_contain_text(f"commit {sha[:7]}")
+    link = partial.get_by_test_id("partial-demo-link")
+    expect(link).to_have_text("Open partial demo")
+    expect(link).to_have_attribute("href", f"/apps/{b2}/")
+    with context.expect_page() as popup:
+        link.click()
+    demo = popup.value
+    expect(demo.get_by_text("Fixture FastAPI MVP says hello")).to_be_visible(timeout=120_000)
+    demo.close()
+
+    # the creator's notify switch: off and on again (API agrees each time)
+    toggle = page.get_by_test_id("notify-toggle")
+    expect(toggle).to_be_checked()
+    toggle.click()
+    expect(toggle).not_to_be_checked()
+    wait_for(lambda: api.get(f"/api/builds/{b2}").json()["notify"] is False, timeout=10, what="notify off")
+    toggle.click()
+    expect(toggle).to_be_checked()
+    wait_for(lambda: api.get(f"/api/builds/{b2}").json()["notify"] is True, timeout=10, what="notify on")
+
+    # the home list: "Partial demo" on the failed row
+    home = context.new_page()
+    home.goto(base + "/")
+    row = home.locator(f'[data-testid="build-row"][data-id="{b2}"]')
+    expect(row.get_by_test_id("row-partial-demo")).to_have_attribute("href", f"/apps/{b2}/")
+    home.close()
+
+    # ---- a viewer: sees the failure + partial demo, no retry / notify / answer controls --------
+    vctx = browser.new_context(viewport={"width": 1280, "height": 900})
+    vctx.set_default_timeout(20_000)
+    try:
+        vpage = vctx.new_page()
+        dev_login(vpage, base, "viewer", "vic@smalltech.in", "Vic Viewer")
+        vpage.goto(f"{base}/b/{b2}")
+        vfail = vpage.get_by_test_id("failure")
+        expect(vfail.get_by_test_id("partial-demo-link")).to_be_visible()
+        expect(vfail.get_by_test_id("hint-retry-viewer")).to_be_visible()
+        for testid in ("hint-input", "hint-submit", "notify-toggle", "answer-submit"):
+            expect(vpage.get_by_test_id(testid)).to_have_count(0)
+        expect(vpage.get_by_test_id("cancel-build")).to_be_hidden()
+        expect(vpage.get_by_test_id("notify-owner")).to_have_text(f"Notifications go to {name}")
+        vpage.goto(f"{base}/b/{b1}")
+        expect(vpage.get_by_test_id("result-ok")).to_be_visible()
+        expect(vpage.get_by_test_id("notify-toggle")).to_have_count(0)
+    finally:
+        vctx.close()
+    viewer_api = api_factory(base, "vic@smalltech.in", "viewer")
+    assert viewer_api.post(f"/api/builds/{b2}/retry", json={"hint": HINT}).status_code == 403
+    assert viewer_api.post(f"/api/builds/{b2}/notify", json={"enabled": False}).status_code == 403
+
+    # ---- the editor types a hint and retries: the same page continues to "Demo ready" ---------
+    expect(failure.get_by_test_id("hint-attempt")).to_have_text("Retry 1 of 3")
+    failure.get_by_test_id("hint-input").fill(HINT)
+    failure.get_by_test_id("hint-submit").click()
+    expect(page.get_by_test_id("failure")).to_have_count(0)
+    retry_row = timeline_item(page, "retry", f"Retry 1 — hint from {name}")
+    expect(retry_row).to_be_visible(timeout=30_000)
+    expect(retry_row).to_have_count(1)
+    expect(timeline_item(page, "resumed", "Retrying with your hint")).to_be_visible(timeout=60_000)
+    expect(timeline_item(page, "demo_ready", "Demo ready").last).to_be_visible(timeout=240_000)
+    expect(page.get_by_test_id("build-status")).to_have_text("Demo ready", timeout=30_000)
+    expect(page.get_by_test_id("result-ok")).to_be_visible()
+    history = page.get_by_test_id("hint-history")
+    expect(history.get_by_test_id("hint-text")).to_have_text(HINT)
+    expect(history.get_by_test_id("hint-failure")).to_have_text(
+        "Failed: The build agent got stuck: the storage refactor needs a paid database add-on.")
+    expect(history).to_contain_text(name)
+    seqs = page.locator('[data-testid="timeline-item"]').evaluate_all("els => els.map(e => e.dataset.seq)")
+    assert len(seqs) == len(set(seqs)) and seqs == sorted(seqs, key=int)  # SSE reopened without dupes
+
+    final = api.get(f"/api/builds/{b2}").json()
+    assert final["status"] == "succeeded" and final["retry_count"] == 1 and final["can_retry"] is False
+    assert final["partial_demo"] is None and final["demo_url"] == f"/apps/{b2}/"
+    link = page.get_by_test_id("demo-link")
+    with context.expect_page() as popup:
+        link.click()
+    expect(popup.value.get_by_text("Fixture FastAPI MVP says hello")).to_be_visible(timeout=120_000)
+
+    page.goto(base + "/")
+    row = page.locator(f'[data-testid="build-row"][data-id="{b2}"]')
+    expect(row.get_by_test_id("row-retry")).to_have_text("Retry 1")
+    expect(row.get_by_test_id("build-row-status")).to_have_text("Demo ready")
+    expect(row.get_by_test_id("row-partial-demo")).to_have_count(0)

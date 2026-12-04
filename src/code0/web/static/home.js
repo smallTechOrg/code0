@@ -37,7 +37,12 @@
           ]),
         ]),
         el("div", { class: "build-row-side" }, [
+          b.retry_count ? el("span", { class: "badge badge-amber", testid: "row-retry",
+                                       text: "Retry " + b.retry_count }) : null,
           el("span", { class: "badge badge-" + st.tone, testid: "build-row-status", text: st.text }),
+          b.status !== "succeeded" && b.partial_demo_url
+            ? el("a", { href: b.partial_demo_url, target: "_blank", rel: "noopener", class: "btn btn-small",
+                        testid: "row-partial-demo", text: "Partial demo" }) : null,
           b.demo_url ? el("a", { href: b.demo_url, target: "_blank", rel: "noopener", class: "btn btn-small",
                                  testid: "row-demo-link", text: "Open demo" }) : null,
         ]),
@@ -74,6 +79,44 @@
     }
   }
 
+  // Phase 3: "Notify me in Slack" (remembers prefs.notify_default) + the answer-timeout select.
+  function setupAwayOptions(me) {
+    var box = document.getElementById("notify-slack");
+    var label = document.getElementById("notify-slack-label");
+    var note = document.getElementById("notify-unavailable");
+    if (me.notify_available) {
+      box.checked = !!(me.prefs && me.prefs.notify_default);
+    } else {
+      box.checked = false;
+      box.disabled = true;
+      label.classList.add("is-off");
+      label.setAttribute("aria-disabled", "true");
+      note.hidden = false;
+    }
+    var select = document.getElementById("answer-timeout");
+    var dflt = Number(document.body.dataset.answerTimeoutDefault) || 30;
+    var choices = c.ANSWER_TIMEOUT_CHOICES;
+    c.clear(select);
+    if (choices.indexOf(dflt) < 0) {
+      select.appendChild(el("option", { value: "", text: c.fmtMinutes(dflt) + " (default)" }));
+    }
+    choices.forEach(function (m) {
+      var isDefault = m === dflt;
+      select.appendChild(el("option", { value: isDefault ? "" : String(m),
+                                        text: c.fmtMinutes(m) + (isDefault ? " (default)" : "") }));
+    });
+    select.value = "";
+  }
+
+  function awayOptions() {
+    var out = {};
+    var box = document.getElementById("notify-slack");
+    if (!box.disabled) out.notify = box.checked;
+    var v = document.getElementById("answer-timeout").value;
+    out.answer_timeout_min = v ? Number(v) : null;
+    return out;
+  }
+
   function setupForm() {
     var form = document.getElementById("idea-form");
     var input = document.getElementById("idea-input");
@@ -97,10 +140,13 @@
       start.disabled = true;
       start.textContent = "Starting…";
       try {
-        var b = await c.api("POST", "/api/builds", {
+        var body = {
           idea: idea, scope: scope ? scope.value : "phase1",
           skip_intake: document.getElementById("skip-intake").checked,
-        });
+        };
+        var away = awayOptions();
+        Object.keys(away).forEach(function (k) { body[k] = away[k]; });
+        var b = await c.api("POST", "/api/builds", body);
         window.location.assign("/b/" + encodeURIComponent(b.id));
       } catch (e) {
         error.textContent = e.message;
@@ -112,14 +158,16 @@
   }
 
   async function main() {
+    var me;
     try {
-      await c.boot();
+      me = await c.boot();
     } catch (e) {
       if (e.status !== 401) c.showError("Couldn't load your account: " + e.message);
       return;
     }
     if (c.isEditor()) {
       document.getElementById("idea-form").hidden = false;
+      setupAwayOptions(me);
       setupForm();
     } else {
       document.getElementById("idea-form").remove();

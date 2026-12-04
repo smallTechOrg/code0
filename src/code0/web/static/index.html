@@ -6,7 +6,7 @@
 <title>code0</title>
 <link rel="stylesheet" href="/static/app.css">
 </head>
-<body>
+<body data-answer-timeout-default="30">
 <header class="topbar" id="topbar"></header>
 <p class="banner" data-testid="global-error" id="global-error" role="alert" hidden></p>
 <main class="layout">
@@ -22,7 +22,11 @@
         <label class="radio"><input type="radio" name="scope" value="full" data-testid="scope-full"> Keep going through all phases</label>
       </fieldset>
       <label class="check"><input type="checkbox" id="skip-intake" data-testid="skip-intake"> Just build it — skip the questions</label>
-      <label class="check stub" aria-disabled="true" data-testid="stub-slack"><input type="checkbox" disabled> Notify me in Slack when it needs me or finishes <span class="chip-stub">Coming in a later phase</span></label>
+      <label class="check" id="notify-slack-label" data-testid="notify-slack-label"><input type="checkbox" id="notify-slack" data-testid="notify-slack"> Notify me in Slack when it needs me, finishes or fails</label>
+      <p class="muted small note" id="notify-unavailable" data-testid="notify-unavailable" hidden>Slack notifications aren't switched on for code0 yet</p>
+      <label for="answer-timeout" class="label spaced">If I'm away, decide for me after</label>
+      <select id="answer-timeout" data-testid="answer-timeout"></select>
+      <p class="muted small">When code0 asks you something and nobody answers in time, it picks the suggested answer and notes it as Assumed.</p>
       <p class="form-error" id="idea-error" data-testid="idea-error" role="alert" hidden></p>
       <div class="row"><button type="submit" class="btn btn-primary" id="start-build" data-testid="start-build">Start</button></div>
     </form>

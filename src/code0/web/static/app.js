@@ -137,6 +137,19 @@
   var TERMINAL = { succeeded: true, failed: true, cancelled: true };
   function isTerminal(status) { return !!TERMINAL[status]; }
 
+  // "5 min", "1 h", "1 h 30 min" for an answer timeout in minutes.
+  function fmtMinutes(minutes) {
+    var m = Math.round(Number(minutes) || 0);
+    if (m < 60) return m + " min";
+    var h = Math.floor(m / 60), r = m % 60;
+    return h + " h" + (r ? " " + r + " min" : "");
+  }
+
+  // spec/api.md → POST /api/builds answer_timeout_min (null = the server default)
+  var ANSWER_TIMEOUT_CHOICES = [5, 15, 30, 60, 120, 240, 480];
+
+  function isAdmin() { return !!state.me && state.me.role === "admin"; }
+
   function isEditor() { return !!state.me && (state.me.role === "editor" || state.me.role === "admin"); }
 
   function showError(message) {
@@ -207,6 +220,7 @@
     state: state, api: api, el: el, clear: clear, stubChip: stubChip, stubButton: stubButton,
     parseTime: parseTime, fmtClock: fmtClock, fmtDuration: fmtDuration, fmtAgo: fmtAgo,
     statusInfo: statusInfo, stageLabel: stageLabel, isTerminal: isTerminal, isEditor: isEditor,
+    isAdmin: isAdmin, fmtMinutes: fmtMinutes, ANSWER_TIMEOUT_CHOICES: ANSWER_TIMEOUT_CHOICES,
     showError: showError, boot: boot, ApiError: ApiError,
   };
 })();

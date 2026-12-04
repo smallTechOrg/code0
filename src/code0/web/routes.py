@@ -2,8 +2,10 @@
 
 The pages are static HTML shells; all data comes from the JSON API (spec/api.md) via
 ``static/app.js`` (CSRF header, 401 → /login redirect) and is rendered with ``textContent`` only —
-no server text ever reaches ``innerHTML``. The only server-side templating is ``/login``: two
-booleans (Zer0 configured, dev login enabled) as ``data-`` attributes on ``<body>``.
+no server text ever reaches ``innerHTML``. The only server-side templating is two ``data-``
+attributes on ``<body>``: ``/login`` gets two booleans (Zer0 configured, dev login enabled) and ``/``
+gets the server's default answer timeout in minutes (Phase 3: the idea form's "If I'm away, decide for
+me after" select labels that choice "(default)").
 
 Signed-out requests to ``/`` and ``/b/{id}`` get a 302 to ``/login?next=<path>``.
 """
@@ -60,6 +62,18 @@ def render_login() -> str:
     return _page("login.html").replace('data-zer0="0" data-dev="0"', flags, 1)
 
 
+def answer_timeout_default_label(minutes: float) -> str:
+    """``CODE0_ANSWER_TIMEOUT_MIN`` as a plain number for a ``data-`` attribute (``30``, ``7.5``)."""
+    value = float(minutes)
+    return str(int(value)) if value.is_integer() else f"{value:g}"
+
+
+def render_home() -> str:
+    default = answer_timeout_default_label(get_settings().answer_timeout_min)
+    return _page("index.html").replace('data-answer-timeout-default="30"',
+                                       f'data-answer-timeout-default="{default}"', 1)
+
+
 @router.get("/login", response_class=HTMLResponse)
 async def login_page():
     return HTMLResponse(render_login(), headers=NO_STORE)
@@ -69,7 +83,7 @@ async def login_page():
 async def home_page(request: Request):
     if not await _signed_in(request):
         return _to_login("/")
-    return HTMLResponse(_page("index.html"), headers=NO_STORE)
+    return HTMLResponse(render_home(), headers=NO_STORE)
 
 
 @router.get("/b/{build_id}", response_class=HTMLResponse)
@@ -79,4 +93,5 @@ async def build_page(build_id: str, request: Request):
     return HTMLResponse(_page("build.html"), headers=NO_STORE)
 
 
-__all__ = ["router", "setup", "start", "stop", "render_login"]
+__all__ = ["router", "setup", "start", "stop", "render_login", "render_home",
+           "answer_timeout_default_label"]

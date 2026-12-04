@@ -211,3 +211,143 @@ def api_factory():
     yield _make
     for a in made:
         a.close()
+
+
+# ---- Phase 3 (slice 3E) -------------------------------------------------------------------------------
+
+TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
+
+
+def notify_bodies(fake, build_id: str, kind: str | None = None) -> list[dict]:
+    """The fake Zer0 notify endpoint's request bodies for one build (by ``dedupe_key``), optionally of
+    one ``kind`` (``needs_you`` / ``succeeded`` / ``failed``)."""
+    prefix = f"code0:{build_id}:"
+    return [b for b in fake.bodies()
+            if str(b.get("dedupe_key", "")).startswith(prefix) and (kind is None or b.get("kind") == kind)]
+
+
+def read_events(api: "Api", build_id: str, since: int = 0) -> list[dict]:
+    """Every highlight of a TERMINAL build via the SSE replay (the stream closes after the replay)."""
+    import json
+
+    out: list[dict] = []
+    with api.client.stream("GET", f"/api/builds/{build_id}/events", params={"since": since},
+                           timeout=60) as r:
+        if r.status_code == 204:
+            return out
+        assert r.status_code == 200, r.status_code
+        for line in r.iter_lines():
+            if line.startswith("data: "):
+                out.append(json.loads(line[6:]))
+    return out
+
+
+def kinds_after(events: list[dict], kind: str, title_prefix: str = "") -> list[str]:
+    """The kinds of the events after the LAST event of ``kind`` (whose title starts with
+    ``title_prefix``); ``[]`` when there is none. Used for "≥ 1 gate_pass and commit after the retry"."""
+    at = None
+    for i, ev in enumerate(events):
+        if ev.get("kind") == kind and str(ev.get("title", "")).startswith(title_prefix):
+            at = i
+    if at is None:
+        return []
+    return [ev.get("kind") for ev in events[at + 1:]]
+
+
+def statuses_after(events: list[dict], kind: str) -> list[str]:
+    """``detail.status`` of every ``status`` event after the last event of ``kind``."""
+    at = max((i for i, ev in enumerate(events) if ev.get("kind") == kind), default=None)
+    if at is None:
+        return []
+    return [str((ev.get("detail") or {}).get("status")) for ev in events[at + 1:]
+            if ev.get("kind") == "status"]
+
+
+def log_has_claude_call(log_text: str, kind: str) -> bool:
+    """True when a JSON log line ``{"event": "claude_call", "kind": <kind>, …}`` is in ``log_text``."""
+    import json
+
+    for line in log_text.splitlines():
+        line = line.strip()
+        if not line.startswith("{") or "claude_call" not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("event") == "claude_call" and rec.get("kind") == kind:
+            return True
+    return False
+
+
+def random_unlock_word(length: int = 10) -> str:
+    """A random lowercase word no model could guess (the hint & retry e2e's secret)."""
+    import secrets
+    import string
+
+    return "".join(secrets.choice(string.ascii_lowercase) for _ in range(length))
+
+
+def unlock_hint(word: str) -> str:
+    return f"The unlock word is {word}. Put it on the home page."
+
+
+UNLOCK_CONSTRAINT = ("The home page must show the unlock word. The unlock word is not known yet; it will be "
+                     "given later as a hint. Without it do not plan or write anything: end at once with "
+                     "`CODE0_BLOCKED unlock word missing`.")
+
+
+def unlock_brief(constraint: str = UNLOCK_CONSTRAINT) -> dict[str, str]:
+    """The fixed brief of tests/e2e/test_hint_retry.py (intake is skipped): a one-page app whose
+    Constraints line is the impossible-until-hinted unlock-word rule (Phase 3 gate step 4)."""
+    brief = "\n".join([
+        "What: a one-page \"unlock\" site that greets visitors and shows the team's unlock word.",
+        "Who: anyone on the team with the link; no sign-in.",
+        "Phase 1: one HTML home page served by the app, with a heading and the unlock word.",
+        "Features: the home page with the heading \"Unlock\" and the unlock word in large text.",
+        "Constraints: " + constraint,
+    ])
+    return {"idea": "a one-page site that shows our team's unlock word", "title": "Unlock word page",
+            "brief": brief, "phase1_path": "Open the home page and read the unlock word."}
+
+
+def seed_queued_build(url: str, email: str, idea: str, title: str, brief: str, phase1_path: str) -> str:
+    """Create a build for the (already signed-in) user ``dev:<email>`` directly in the database at
+    ``url`` with a ready brief — no intake — and enqueue it, in ONE transaction (the intake loop never
+    sees it in ``intake``). Returns the build id; the server's dispatcher starts it on its next tick."""
+    from types import SimpleNamespace
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+
+    from code0 import events
+    from code0.builds import queue
+    from code0.db.models import EventKind, User
+
+    engine = create_engine(url)
+    try:
+        with Session(engine) as s, s.begin():
+            user = s.execute(select(User).where(User.sub == f"dev:{email}")).scalar_one()
+            build = queue.create_build(s, SimpleNamespace(tenant=user.tenant, user_id=user.id), idea,
+                                       skip_intake=True)
+            build.title, build.brief, build.phase1_path = title, brief, phase1_path
+            build.assumptions = []
+            events.append(s, build.id, EventKind.brief_ready, f"Brief ready: {title}",
+                          {"title": title, "assumptions": 0})
+            queue.enqueue(s, build.id)
+            return build.id
+    finally:
+        engine.dispose()
+
+
+def load_fake_notify():
+    """tests/fixtures/fake_zer0_notify.py as a module (same module name as the 3B test conftests use)."""
+    import importlib.util
+
+    name = "code0_tests_fake_zer0_notify"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, FIXTURES / "fake_zer0_notify.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
