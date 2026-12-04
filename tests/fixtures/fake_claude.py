@@ -11,7 +11,11 @@ Env:
     ``{"_exit": n, "_stderr": "..."}`` exits with ``n`` after writing ``_stderr``.
   * a directory: picks the first existing of ``call_<k>.json`` (k = 1-based call number, counted
     from ``FAKE_CLAUDE_RECORD`` lines), ``round_<n>.json`` (n from "This is round N" in the prompt),
-    ``brief.json``.
+    ``brief.json`` (``brief.json`` first when the prompt says "reply with the brief now" — the
+    last intake round or "Just build it"). With ``--output-format stream-json`` a directory picks
+    ``call_<k>.jsonl`` then ``build.jsonl``, so ONE directory can drive intake rounds and the build
+    (slice 1C; e.g. ``tests/fixtures/intake/e2e/`` + a ``build.jsonl``).
+    A ``.json`` reply may carry ``"_sleep": s`` (seconds to wait before replying).
   * a ``.jsonl`` stream: each line is printed verbatim (``{{session_id}}`` replaced), with
     directives ``{"_sleep": s}``, ``{"_exit": n}``, ``{"_stderr": "text"}`` and
     ``{"_ask_user": {...tool input...}}`` — the last starts server ``code0`` from ``--mcp-config``,
@@ -72,8 +76,16 @@ def _record(argv: list[str], prompt: str) -> int:
     return count + 1
 
 
-def _pick_from_dir(d: Path, call_no: int, prompt: str) -> Path | None:
+_LAST_ROUND = "reply with the brief now"  # code0.intake.schema.MUST_BRIEF_LAST
+
+
+def _pick_from_dir(d: Path, call_no: int, prompt: str, fmt: str = "json") -> Path | None:
     candidates = [d / f"call_{call_no}.json", d / f"call_{call_no}.jsonl"]
+    if fmt == "stream-json":  # build sessions in a mixed intake+build scenario dir (slice 1C/1F)
+        candidates.append(d / "build.jsonl")
+        return next((c for c in candidates if c.is_file()), None)
+    if _LAST_ROUND in prompt:  # last allowed round / "Just build it": the brief, if the dir has one
+        candidates.append(d / "brief.json")
     m = re.search(r"This is round (\d+)", prompt)
     if m:
         candidates.append(d / f"round_{m.group(1)}.json")
@@ -86,6 +98,8 @@ def _json_mode(path: Path | None) -> int:
         _emit(_envelope("OK"))
         return 0
     data = json.loads(path.read_text())
+    if isinstance(data, dict) and "_sleep" in data:
+        time.sleep(float(data.pop("_sleep")))
     if isinstance(data, dict) and "_exit" in data:
         if data.get("_stderr"):
             sys.stderr.write(data["_stderr"] + "\n")
@@ -233,7 +247,7 @@ def main() -> int:
     if scenario:
         p = Path(scenario)
         if p.is_dir():
-            path = _pick_from_dir(p, call_no, prompt)
+            path = _pick_from_dir(p, call_no, prompt, _opt(argv, "--output-format") or "text")
             if path is None:
                 sys.stderr.write(f"fake_claude: no reply file in {p} for call {call_no}\n")
                 return 3

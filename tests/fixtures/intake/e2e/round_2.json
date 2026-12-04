@@ -1,0 +1,63 @@
+{
+ "kind": "questions",
+ "round": 2,
+ "ack": "Thanks — rooms in half-hour slots it is. Now, who books and what happens on a clash?",
+ "questions": [
+  {
+   "id": "q1",
+   "text": "Who can make a booking?",
+   "multi": false,
+   "options": [
+    {
+     "label": "Anyone on the team",
+     "description": "No approval needed.",
+     "default": true
+    },
+    {
+     "label": "Only admins",
+     "description": "Admins book on behalf of others.",
+     "default": false
+    }
+   ]
+  },
+  {
+   "id": "q2",
+   "text": "What happens when two people want the same slot?",
+   "multi": false,
+   "options": [
+    {
+     "label": "First come, first served",
+     "description": "The second person sees the slot as taken.",
+     "default": true
+    },
+    {
+     "label": "Waitlist",
+     "description": "The second person is queued for a cancellation.",
+     "default": false
+    }
+   ]
+  },
+  {
+   "id": "q3",
+   "text": "What should the page show first?",
+   "multi": true,
+   "options": [
+    {
+     "label": "Today's schedule",
+     "description": "A grid of rooms by time for today.",
+     "default": true
+    },
+    {
+     "label": "My bookings",
+     "description": "The signed-in person's upcoming bookings.",
+     "default": false
+    },
+    {
+     "label": "Free rooms now",
+     "description": "Rooms free for the next hour.",
+     "default": false
+    }
+   ]
+  }
+ ]
+}

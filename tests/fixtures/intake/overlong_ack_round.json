@@ -1,0 +1,96 @@
+{
+ "kind": "questions",
+ "round": 1,
+ "ack": "A shared grocery list for flatmates — love it, a really practical idea; let's pin down what each list item holds, how many lists a flat keeps, and what happens to items after someone buys them on the way home.",
+ "questions": [
+  {
+   "id": "q1",
+   "text": "What should each item on the list carry beyond its name?",
+   "multi": true,
+   "options": [
+    {
+     "label": "Quantity",
+     "description": "Free text like '2 L' or '6 eggs' next to the item name.",
+     "default": true
+    },
+    {
+     "label": "Who added it",
+     "description": "Shows which flatmate put the item on the list.",
+     "default": true
+    },
+    {
+     "label": "Category / aisle",
+     "description": "Group items like Dairy, Veg, Cleaning so shopping is faster."
+    },
+    {
+     "label": "Note",
+     "description": "Short note such as 'the oat one, not soy'."
+    },
+    {
+     "label": "Price paid",
+     "description": "Record what it cost when bought, for splitting later."
+    }
+   ]
+  },
+  {
+   "id": "q2",
+   "text": "How many lists does a flat have?",
+   "multi": false,
+   "options": [
+    {
+     "label": "One shared list",
+     "description": "A single running list everyone adds to and ticks off.",
+     "default": true
+    },
+    {
+     "label": "A few named lists",
+     "description": "E.g. 'Weekly shop', 'Party', 'Household supplies'."
+    },
+    {
+     "label": "Shared + personal",
+     "description": "One flat list plus a private list for each flatmate."
+    }
+   ]
+  },
+  {
+   "id": "q3",
+   "text": "What happens when someone buys an item?",
+   "multi": false,
+   "options": [
+    {
+     "label": "Tick it, moves to 'Bought'",
+     "description": "Item gets crossed off and shows in a recent-bought section.",
+     "default": true
+    },
+    {
+     "label": "Tick it, it disappears",
+     "description": "Bought items vanish straight away to keep the list clean."
+    },
+    {
+     "label": "Tick it, record who + cost",
+     "description": "Buyer and amount saved so the flat can settle up."
+    }
+   ]
+  },
+  {
+   "id": "q4",
+   "text": "Should the app help refill common items?",
+   "multi": true,
+   "options": [
+    {
+     "label": "Re-add from history",
+     "description": "Quickly put back something bought before, like milk or bread.",
+     "default": true
+    },
+    {
+     "label": "Staples list",
+     "description": "A saved set of usual items to add in one tap."
+    },
+    {
+     "label": "No, keep it simple",
+     "description": "Just type items each time for now."
+    }
+   ]
+  }
+ ]
+}
