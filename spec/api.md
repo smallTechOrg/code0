@@ -7,6 +7,15 @@ session cookie with at least that role; missing session → 401 `unauthenticated
 Every state-changing browser request (POST, PUT, DELETE) needs header `X-CSRF-Token` = the session's
 CSRF token (403 `csrf` otherwise).
 
+**Request body cap (app-wide):** a request body over 1 MiB on any path under `/api/`, `/auth/` or
+`/internal/` → 413 `payload_too_large` ("That request is too large."), before any route runs. A
+`Content-Length` over the cap is refused without reading the body; a body without a usable
+`Content-Length` (chunked) is read at most 1 MiB + 1 byte, then refused or replayed to the route.
+`/apps/` (the demo proxy) and the HTML pages are not capped (`BodySizeLimitMiddleware`,
+`BODY_CAP_PREFIXES` in `main.py`). Phase 4 (4B): `PUT /internal/blob/{key:path}` carries multi-MB log
+chunks and checkpoint bundles, so 4B must exempt `/internal/blob/` from this cap (or give it its own
+larger limit) — see that route below.
+
 ## Health
 
 | Method | Path | Auth | Response |
@@ -71,7 +80,7 @@ Phase 4 additions (slice 4A):
 |---|---|---|---|---|
 | PUT | `/api/me/prefs` | viewer | 3B | body `{notify_default: bool}` → 200 `{prefs}` |
 | POST | `/api/builds/{id}/notify` | editor | 3B | body `{enabled: bool}` → 200 `{notify}`. Only the build's creator or an admin (else 403 `forbidden`: notifications go to the creator). Switching on sets `notify_cursor = last_seq` (no notifications for earlier events). Allowed in any status |
-| POST | `/api/builds/{id}/retry` | editor | 3D | body `{hint: str}` (3–2000 chars after trimming; `<user_text>` tags stripped) → 202 `BuildDetail` (status `queued`). 409 `conflict` when the build is not `failed` ("Only a failed build can be retried") or `retry_count ≥ CODE0_MAX_RETRIES` ("This build has used its 3 retries — start a new build"); 422 `validation` on the hint. Effects: spec/data.md → Build lifecycle (retry back-edge) |
+| POST | `/api/builds/{id}/retry` | editor | 3D | body `{hint: str}` (3–2000 chars after trimming; `<user_text>` tags stripped with the shared `usertext.strip_user_tags`, spec/agent.md §4.7) → 202 `BuildDetail` (status `queued`). 409 `conflict` when the build is not `failed` ("Only a failed build can be retried") or `retry_count ≥ CODE0_MAX_RETRIES` ("This build has used its 3 retries — start a new build"); 422 `validation` on the hint — a raw hint longer than 8000 chars (4 × 2000) gets the same 422 before any cleaning and before the build row is locked. Effects: spec/data.md → Build lifecycle (retry back-edge) |
 
 `GET /apps/{id}/…` (1E, extended by 3C): a `failed` build — or one being retried and not yet terminal —
 whose events contain a gated commit serves that commit (partial demo) through the same on-demand
@@ -81,7 +90,7 @@ start/proxy; without one, the "No demo for this build" page (404). A `succeeded`
 
 | Method | Path | Auth | Slice | Behaviour |
 |---|---|---|---|---|
-| POST | `/api/builds/{id}/iterate` | editor | 4D | body `{request: str}` (3–4000 chars) → 201 `BuildDetail` of the **new** revision (status `queued`). 409 `conflict`: build not terminal, no `repo.bundle` ("This build has no code to change yet"), not the lineage's latest revision ("Iterate on the latest revision: <id>"), another revision of the lineage still running, or the tenant has no Claude login. The service copies `builds/<id>/repo.bundle` → `builds/<new>/base.bundle` before answering |
+| POST | `/api/builds/{id}/iterate` | editor | 4D | body `{request: str}` (3–4000 chars after trimming and `usertext.strip_user_tags`, as for the retry hint; a raw request over 4 × 4000 chars → 422 before any cleaning) → 201 `BuildDetail` of the **new** revision (status `queued`). 409 `conflict`: build not terminal, no `repo.bundle` ("This build has no code to change yet"), not the lineage's latest revision ("Iterate on the latest revision: <id>"), another revision of the lineage still running, or the tenant has no Claude login. The service copies `builds/<id>/repo.bundle` → `builds/<new>/base.bundle` before answering |
 | GET | `/api/builds/{id}/download.zip` | viewer | 4E | `application/zip`, `Content-Disposition: attachment; filename="<slug>-r<revision>.zip"`: `git archive --format=zip --prefix=<slug>/ HEAD` of the build's `repo.bundle` (working tree of `main`, no `.git`). 404 `not_found` without a bundle |
 | POST | `/api/builds/{id}/export/github` | editor | 4E | body `{}` → 202 `{export: {id, status: "pending"}}`; runs in the background (spec/architecture.md → "GitHub export"). 409 `conflict`: not terminal / no bundle, an export of this lineage already pending/running, a newer revision of the lineage already pushed ("A newer revision is already on GitHub"), or `CODE0_GITHUB_TOKEN` unset ("GitHub export isn't set up yet") |
 | GET | `/api/builds/{id}/exports/{export_id}` | viewer | 4E | `{id, status, repo_full_name, repo_url, pushed_sha, error, created_at, finished_at}` |
@@ -120,8 +129,10 @@ configured → every tool call is refused ("code0's Zer0 link isn't configured")
 | POST | `/internal/builds/{id}/questions/{card_id}/assume` | bridge | if still pending: defaults → `assumed`, highlight `assumed`, build → `running`; returns the card status/answers (idempotent) |
 | POST | `/internal/builds/{id}/finished` | bridge (also a just-ended build) | slice 2B. Called by the worker on a terminal outcome (best effort, 3 tries) so the next queued build starts even when the service was scaled to zero. No body. Accepts the build's live token, or its retired token (stored `retired:<sha256>` at the terminal transition) for 1 h after `finished_at`; anything else → 401 `unauthenticated`. Runs the dispatcher (expired limits reset, then one queued build per free tenant) → 200 `{"started": <n>}` — the number of builds started (0 when nothing could start); never build ids, which may belong to other tenants. Never changes the calling build; repeat calls are harmless |
 
-Phase 3 (3B): `/finished` also runs one notification sweep (≤ 10 s budget) before answering, so a
-scaled-to-zero service sends the `succeeded`/`failed` notification while the request holds CPU.
+Phase 3 (3B): `/finished` also runs one bounded notification sweep (`outbox.sweep(budget_s=5,
+build_id=<caller>)`: ≤ 5 s, the calling build's due rows enqueued and sent first, then everyone else's)
+before answering, so a scaled-to-zero service sends the `succeeded`/`failed` notification while the
+request holds CPU. A sweep error is logged (`notify_sweep_failed`) and never changes the response.
 
 ### Phase 4 — the worker's whole interface (slice 4B, B3 structural fix)
 
@@ -141,7 +152,7 @@ the build is terminal, except `finished` and `GET …/state`. Bodies are JSON un
 | POST | `/internal/builds/{id}/claude-status` | `{state: "near_limit"\|"limited", resets_at, message, shape}` → applied to the **build's** tenant (`limits.apply_signal`); the worker cannot name a tenant |
 | POST | `/internal/builds/{id}/transition` | `{to: "paused", resets_at, paused_until, shape, rate_limit_type, title}` → 200 `{applied, paused_budget_s}` (`applied: false` + budget 0 → the worker fails `usage_limit_stuck`); `{to: "running", paused_seconds}` (after a pause) ; `{to: "succeeded", result_summary}` (sets `demo_status=ready`, writes `demo_ready` + `done`); `{to: "failed", failure_kind, reason, output_tail}`; `{to: "cancelled"}` (only if `cancel_requested`). Terminal transitions retire the token exactly as before. Same rules as the Phase 1–3 worker code, moved into `builds/worker_ops.py` |
 | POST | `/internal/builds/{id}/storage/grants` | `{ops: [{method: "GET"\|"PUT", key, create_only?: bool}]}` (≤ 10 ops) → 200 `{grants: [{key, method, url, headers, expires_at, exists}]}`. Every `key` must pass `validate_key` and start with `builds/<id>/` (else 403 `forbidden`, nothing granted). TTL `CODE0_SIGNED_URL_TTL_S` (900). GCS: V4 signed URLs (`create_only` → signed header `x-goog-if-generation-match: 0`); local: the blob routes below |
-| GET, PUT | `/internal/blob/{key:path}?m=&exp=&sig=` | local storage only (`CODE0_STORAGE=local` on the service): HMAC-SHA256 over `m|key|exp|create_only` with a per-process random key; expired/invalid → 403; PUT with `create_only` on an existing key → 412. Streams bodies; not mounted when the service uses GCS |
+| GET, PUT | `/internal/blob/{key:path}?m=&exp=&sig=` | local storage only (`CODE0_STORAGE=local` on the service): HMAC-SHA256 over `m|key|exp|create_only` with a per-process random key; expired/invalid → 403; PUT with `create_only` on an existing key → 412. Streams bodies; not mounted when the service uses GCS. **Body cap:** the app-wide 1 MiB cap (top of this file) covers `/internal/`, so 4B must exempt `/internal/blob/` from it in `main.py` (`BODY_CAP_PREFIXES` / `BodySizeLimitMiddleware`) or give it its own larger limit sized for a checkpoint bundle; a multi-MB PUT here must not get 413 |
 | POST | `/internal/builds/{id}/finished` | unchanged (2B/3B) |
 
 The ask bridge's three question endpoints are unchanged.
@@ -181,8 +192,17 @@ ignore a `dedupe_key` seen in the last 24 h (answer as for the first). Responses
 - `202 {"delivered": true}` — sent (or a duplicate of a sent one);
 - `200 {"delivered": false, "reason": "no_slack_link" | "no_access" | "unknown_recipient"}` — permanent,
   code0 marks `failed` and does not retry;
-- `400` (bad body) → permanent; `401` → permanent and logged at ERROR (misconfiguration);
-- `429` / `5xx` / timeout (10 s) → code0 retries (spec/data.md → notifications).
+- `400` (bad body), `403`, `404` and any other `4xx` except `408`/`429` → permanent; `401` → permanent and
+  logged at ERROR as `notify_unauthorized` (misconfiguration);
+- `3xx` → permanent (`http_<code>`): code0 never follows a redirect, so the Authorization header never
+  leaves for another URL;
+- `408` / `429` / `5xx` / timeout / connection error / a 2xx body that is not `{"delivered": bool}` →
+  code0 retries (spec/data.md → notifications).
+
+code0's side of each call: 10 s timeout per phase (connect, read, write) and a 20 s TOTAL wall-clock cap
+per send (lowered to the sweep budget left when that is shorter), always below the outbox's 60 s claim
+lease; an overrun is a transient `timeout`. The response body is read up to 64 KB (larger → transient
+`bad_response`).
 
 ### GitHub REST API (slice 4E)
 

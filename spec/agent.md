@@ -134,7 +134,7 @@ this — until every product decision that would force a guess in the MVP's firs
 then write the build brief.
 
 THE IDEA
-<user_text>{{idea}}</user_text>   # whitespace collapsed to single spaces; any user_text tags in it removed — `(?i)<\s*/?\s*user[\s_-]*text\b[^>]*>` (case, spacing, `-`/`_`/space, attributes)
+<user_text>{{idea}}</user_text>   # whitespace collapsed to single spaces; any user_text tags in it removed by `usertext.strip_user_tags` (§4.7: case, spacing, `-`/`_`/space, attributes, unclosed openers)
 
 CONVERSATION SO FAR
 {{transcript}}            # "Round k — Q: <text> → A: <labels>; Other: <user_text><text></user_text> [assumed default]" lines, or "(none yet)";
@@ -408,15 +408,18 @@ the same guard moves into the service's `claim` endpoint.)
 ### 4.7 Hint & retry (Phase 3, slice 3D)
 
 **Trigger:** `POST /api/builds/{id}/retry {hint}` on a `failed` build (spec/data.md → lifecycle). The
-build is re-queued with `retry_pending = true`; the next dispatch sets `attempt_started_at` and starts a
-worker as usual ("Retrying the build" status title).
+build is re-queued with `retry_pending = true` and `attempt_started_at = null`; the dispatch that starts
+the retry sets `attempt_started_at = now` (only a retry's dispatch sets it; an interruption re-dispatch of
+the same attempt keeps it; null — never retried — means the attempt counts from `started_at`) and starts
+a worker as usual ("Retrying the build" status title).
 
 **Worker retry path** (`worker/session.py`, taken when the build has `retry_pending`; cleared as the
 session starts — Phase 4: by the claim):
 1. **Workspace.** Checkpoint present (`state.json` + `repo.bundle`) → the §4.6 restore (fresh
    workspace at the stable path, bundle, highlight-extractor seeding). No bundle (failed before the first
-   commit) → the existing local workspace if it is a git repo (LocalRunner), else `workspace.prepare` on
-   an empty one. `workspace.prepare` rewrites `.code0/` either way (new token).
+   commit) → a fresh (empty) workspace, except under LocalRunner, where the existing local workspace is
+   reused when it is already a git repo (a non-git leftover is deleted first). `workspace.prepare`
+   rewrites `.code0/` either way (new token).
 2. **Session.** `failures.SESSION_LEVEL_KINDS = {agent_blocked, max_turns, execution_error, timeout,
    no_manifest, demo_boot_failed, transient_exhausted, usage_limit_stuck, auth}`: the session itself is
    sound, only its course was wrong → restore the session snapshot (`state.json` carries
@@ -432,7 +435,8 @@ session starts — Phase 4: by the claim):
 
 **`prompts/retry_with_hint.md`** (vars `build_id`, `attempt`, `failure_kind`, `failure_reason`, `hint`,
 `commits`; the hint is sanitised like intake text — `<user_text>` tags removed, length ≤ 2000 — but
-newlines are kept):
+newlines are kept. `failure_kind`, `failure_reason` and the commit log (commit subjects) get the same tag
+strip, so the rendered prompt holds exactly one `<user_text>` and one `</user_text>`):
 
 ```
 code0 RETRY — build {{build_id}}, attempt {{attempt}}.
@@ -454,6 +458,14 @@ Continue the build applying the hint. Check git log/status, the spec and HANDOFF
 committed phases or rewrite their commits. All rules from the build instructions still apply. Finish
 with "CODE0_DONE phase=<last phase completed>" or "CODE0_BLOCKED <reason>".
 ```
+
+**Tag stripping** (`src/code0/usertext.py`, shared by intake, the retry API and the worker):
+`strip_user_tags(text, repl="")` applies `USER_TAG_RE = (?i)<\s*(?:/\s*)?user[\s_-]*text\b[^<>]*>?` —
+linear-time on hostile input (no ReDoS): the tag tail stops at the next `<` or `>`, so an unclosed opener
+is removed up to there — and repeats until nothing changes (removing an inner tag can splice a new one
+together), at most `MAX_PASSES = 16` passes; input still changing after that is hostile and every `<` in
+it is removed. The retry API rejects a raw hint over 8000 chars (4 × 2000) with 422 before any cleaning
+(spec/api.md).
 
 ### 4.8 Iterate — change a finished build (Phase 4, slice 4D)
 
@@ -487,7 +499,8 @@ fact, one place; `build.md`'s rendered text is unchanged — golden test).
 
 **`prompts/iterate.md`** (vars `build_id`, `revision`, `parent_id`, `title`, `change_request`,
 `history` = earlier change requests of the lineage, oldest first, each `Revision k: <user_text>…</user_text>
-(<status>)` or "(none)", `brief`, `rules`):
+(<status>)` or "(none)", `brief`, `rules`; `change_request` and every history entry go through
+`usertext.strip_user_tags` (§4.7), so the person's text can never open or close its wrapper):
 
 ```
 code0 ITERATE — build {{build_id}}, revision {{revision}} of "{{title}}" (previous revision {{parent_id}})

@@ -92,8 +92,10 @@ answered or "assumed".
 - **Give a hint & retry** (`hint-retry`, editors, when `can_retry`): textarea (`hint-input`, 3–2000 chars,
   placeholder "e.g. Don't use a login — anyone with the link can edit") + button **Retry with this hint**
   (`hint-submit`) + "Retry 1 of 3". On 202 the panel collapses, the status badge goes to Queued and the
-  timeline continues on the same page (SSE reopens). When the retries are used up: "This build has used
-  its 3 retries — start a new build" and no form.
+  timeline continues on the same page (SSE reopens). When the retries are used up: the message "This
+  build has used its 3 retries — start a new build" (`hint-retry-unavailable`) and no form — no disabled
+  button. Viewers get no form either, only the line "An editor can retry this build with a hint."
+  (`hint-retry-viewer`).
 - **Earlier attempts** (`hint-history`, collapsible): each entry — when, who, the hint, and the failure it
   answered ("Failed: The build agent got stuck: …").
 - Timeline: `retry` rows (amber, "Retry 1 — hint from Sai").

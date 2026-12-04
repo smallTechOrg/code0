@@ -107,10 +107,12 @@ class Notification:
 class SendResult: ok: bool; permanent: bool; reason: str  # reason: "", "http_503", "no_slack_link", …
 class Notifier(Protocol):
     name: str                                           # "none" | "log" | "zer0"
-    def send(self, n: Notification) -> SendResult: ...   # never raises; 10 s timeout
+    def send(self, n: Notification) -> SendResult: ...   # never raises; Zer0HubNotifier: send(n, *, max_s=None),
+                                                         #   10 s per phase + 20 s total cap (min(20, max_s))
 def get_notifier() -> Notifier: ...                      # by CODE0_NOTIFIER; reset_notifier() for tests
 # notify/outbox.py
-def sweep(limit: int = 50, budget_s: float = 10.0) -> int: ...   # enqueue new rows, send due ones; returns sent count
+def sweep(limit: int = 50, budget_s: float = 10.0, build_id: str | None = None) -> int: ...
+    # enqueue new rows, send due ones within budget_s; build_id → that build's rows first; returns sent count
 # notify/loop.py: start(app)/stop(app) — sweep every 5 s while the service is up
 
 # demos/partial.py (3A stub → 3C)
@@ -240,7 +242,8 @@ deploy/                   # 2D: Dockerfile (one image), deploy.sh (dry-run defau
 src/code0/
   __init__.py
   __main__.py             # uvicorn.run("code0.main:app", host=CODE0_HOST, port=CODE0_PORT)
-  main.py                 # create_app(), app
+  main.py                 # create_app(), app; BodySizeLimitMiddleware (1 MiB, BODY_CAP_PREFIXES)
+  usertext.py             # Phase 3 (3D): strip_user_tags / USER_TAG_RE — shared by intake, retry API, worker
   config.py
   logging.py              # REUSED from ontheroad/logging.py (JsonFormatter, RequestLoggingMiddleware minus the request_errors audit)
   errors.py               # AppError(code, message, status, detail) + handlers → error envelope
@@ -499,20 +502,31 @@ spec capability files listed in `spec/capabilities/index.md`.
 - **Outbox, driven by events.** `outbox.sweep()`: (1) for builds with `notify` and `last_seq >
   notify_cursor`, read their events with `seq > notify_cursor` that trigger (`needs_you`, or `status`
   with `detail.status` ∈ {`succeeded`, `failed`}), insert one `notifications` row each (`INSERT … ON CONFLICT (build_id, event_seq) DO NOTHING`), advance
-  `notify_cursor` — one transaction per build with the build row locked; (2) claim due rows (`pending`,
-  `next_attempt_at ≤ now`, `FOR UPDATE SKIP LOCKED`, ≤ `limit`), build the text (`messages.py`,
-  spec/agent.md §11), `Notifier.send()`, record `sent` / retry (`attempts` + 1, backoff 30 s, 2 min, 8 min,
-  30 min; after 5 → `failed`) / `failed` on a permanent result. Never holds a DB transaction across the
-  HTTP call.
-- **When it runs:** `notify/loop.py` every 5 s while the service is up, and once inside
-  `POST /internal/builds/{id}/finished` (budget 10 s) — on Cloud Run (request-based CPU) a scaled-to-zero
+  `notify_cursor` — one transaction per build with the build row locked; (2) repeatedly claim ONE due row
+  (`pending`, `next_attempt_at ≤ now`, `FOR UPDATE SKIP LOCKED`; up to `limit` rows per sweep) by pushing
+  its `next_attempt_at` out by a 60 s lease, build the text (`outbox.compose()` over `messages.py`, spec/agent.md §11),
+  commit, `Notifier.send()` with no transaction open, then record `sent` / retry (`attempts` + 1, backoff
+  30 s, 2 min, 8 min, 30 min; the 5th failed attempt → `failed`) / `failed` on a permanent result. A
+  pending row whose build has since switched `notify` off → `skipped` (`last_error = notify_off`);
+  `CODE0_NOTIFIER=none` → `skipped` (`notifier_none`). A `compose()` exception marks only that row `failed`
+  (`compose_error`, logged `notify_compose_error`); the sweep goes on. The lease is longer than a whole
+  send (Zer0's 20 s total cap), so two concurrent sweeps never send the same row; a crash between claim
+  and record only delays the row until the lease ends (Zer0 dedupes by `dedupe_key`).
+- **When it runs:** `notify/loop.py` every 5 s while the service is up (`sweep(limit=50, budget_s=10)`),
+  and once inside `POST /internal/builds/{id}/finished` (`sweep(budget_s=5, build_id=<caller>)`: the
+  calling build's rows are enqueued and sent first, the rest of the 5 s goes to everyone else's) — on
+  Cloud Run (request-based CPU) a scaled-to-zero
   service only has CPU while a request is in flight, and `/finished` is the request that follows every
   worker-recorded outcome. `needs_you` events are written by the service during the bridge's request and
   the bridge then polls every 2 s, so the loop has CPU for them.
 - **Notifiers:** `NullNotifier` (`none`, default: rows `skipped`), `LogNotifier` (`log`: one JSON line,
   `sent`), `Zer0HubNotifier` (`zer0`: the contract in spec/api.md, HTTP Basic with
-  `CODE0_ZER0_CLIENT_ID`/`CODE0_ZER0_CLIENT_SECRET`, 10 s timeout; 2xx `delivered: true` → ok; `delivered:
-  false`/400/401/403/404 → permanent; 429/5xx/timeouts → transient). > **Assumed:** code0 authenticates
+  `CODE0_ZER0_CLIENT_ID`/`CODE0_ZER0_CLIENT_SECRET`, 10 s timeout per phase plus a 20 s TOTAL wall-clock
+  cap per send enforced inside the network stream (`send(n, max_s=…)` lowers it to the sweep budget left;
+  the cap must stay below the 60 s lease); redirects are never followed (a 3xx → permanent `http_<code>`, and the Authorization header never reaches a redirect target);
+  the response body read is capped at 64 KB; 2xx `delivered: true` → ok; `delivered: false`/400/401/403/404
+  (any 4xx but 408/429) → permanent; 401 is also logged at ERROR as `notify_unauthorized` (misconfigured
+  credentials); 408/429/5xx/timeouts/connection errors/an unreadable 2xx body → transient). > **Assumed:** code0 authenticates
   to Zer0's notify endpoint with its existing OIDC client credentials (client_secret_basic, exactly as at
   the token endpoint) — no new secret on either side; Zer0 already stores the client secret's hash.
 - **Recipient:** the creator's `users.sub` in the build's tenant; code0 never sends emails or Slack ids.
@@ -522,13 +536,17 @@ spec capability files listed in `spec/capabilities/index.md`.
 ### Partial demos (`demos/partial.py`, Phase 3, slice 3C)
 
 - `last_gated_commit` is a pure walk over the build's events (spec/data.md → "Partial demo"); a `commit`
-  without `detail.sha` is ignored. `demo_ref(build)`: `succeeded` + `demo_status=ready` → `None` (main);
+  whose `detail.sha` is missing or not 4–40 hex characters is ignored (`gated_commit` runs the same rule
+  as one indexed SQL query). `demo_ref(build)`: `succeeded` + `demo_status=ready` → `None` (main);
   `failed`, or `retry_count > 0` and not terminal → the gated sha, or `False` (no demo) if none; anything
   else → `False`.
-- `demos/routes.py` asks `demo_ref` on every request to a not-yet-running demo; `demos/manager.py` keys
-  running demos by `(build_id, ref)` and extracts to `{CODE0_DATA_DIR}/demos/<id>@<sha>/` for a partial;
-  when the wanted ref differs from the running one (e.g. a retried build just succeeded) the old process is
-  stopped and the new ref is prepared. `launcher.prepare(..., ref=sha)` clones the bundle and checks out
+- `demos/manager.py` asks `demo_ref` before starting a demo. Its state stays keyed by `build_id` (one
+  `/apps/<id>/` per build, so at most one demo per build) and each state records its `ref`; a partial
+  extracts to `{CODE0_DATA_DIR}/demos/<id>@<sha>/` (main: `demos/<id>/`). A running or broken PARTIAL demo
+  re-asks `demo_ref` at most every 2 s (`REF_RECHECK_S`); when the wanted ref differs (the retried build
+  succeeded → main, failed again → a newer gated commit, or no demo any more) the old process is stopped
+  and the next hit starts the new ref. A main demo never changes ref (succeeded is terminal), so it costs
+  no extra query. `launcher.prepare(..., ref=sha)` clones the bundle and checks out
   the sha detached; a sha missing from the bundle → "No demo for this build" page.
 - No eager verification: a partial demo is proven by starting it on demand (the same `wait_healthy` as
   any demo); a failure shows the existing "The demo couldn't start" page with the log tail. > **Assumed:**
@@ -560,7 +578,9 @@ metadata server — can reach only **its own build**.
 - **Storage scoped per build by signed URLs.** The service (which keeps `roles/storage.objectAdmin`)
   issues short-lived grants for keys under `builds/<id>/` only. GCS: V4 signed URLs signed through the
   IAM Credentials `signBlob` API as `code0-run` (no key file) — hence `code0-run` gets
-  `roles/iam.serviceAccountTokenCreator` **on itself only**. Local: `/internal/blob/…` HMAC URLs.
+  `roles/iam.serviceAccountTokenCreator` **on itself only**. Local: `/internal/blob/…` HMAC URLs (4B
+  exempts `/internal/blob/` from the app-wide 1 MiB body cap, or gives it its own larger limit, in
+  `main.py` — Conventions → "Request body cap").
   The worker's `ServiceBucket` keeps the `GcsBucket` chunked-log design (create-only chunks via
   `create_only` grants). Bundles stream with 600 s timeouts; no size goes through the service.
 - **Iterate base bundles** are copied by the service (`builds/<parent>/repo.bundle` →
@@ -634,7 +654,12 @@ metadata server — can reach only **its own build**.
 ## Conventions
 
 - **Naming:** modules `snake_case`; ORM classes singular `CamelCase` (`Build`, `QuestionCard`), tables plural `snake_case`; build ids `b_xxxxxxxxxx`; event kinds and statuses lower `snake_case` strings (spec/data.md), defined once as `StrEnum`s in `db/models.py`.
-- **Error envelope** at every API boundary: `{"error": {"code": "<snake_case>", "message": "<plain English>", "detail": {}}}`. Codes: `unauthenticated` 401, `forbidden` 403, `csrf` 403, `not_found` 404, `method_not_allowed` 405, `conflict` 409, `validation` 422, `demo_starting` 503, `internal` 500 (never a stack trace). HTML routes render a plain error page instead.
+- **Error envelope** at every API boundary: `{"error": {"code": "<snake_case>", "message": "<plain English>", "detail": {}}}`. Codes: `unauthenticated` 401, `forbidden` 403, `csrf` 403, `not_found` 404, `method_not_allowed` 405, `conflict` 409, `payload_too_large` 413, `validation` 422, `demo_starting` 503, `internal` 500 (never a stack trace). HTML routes render a plain error page instead.
+- **Request body cap:** `main.py`'s pure-ASGI `BodySizeLimitMiddleware` refuses any body over 1 MiB
+  (`MAX_BODY_BYTES`) under `BODY_CAP_PREFIXES = ("/api/", "/auth/", "/internal/")` with 413
+  `payload_too_large` — by `Content-Length` without reading, or for a chunked body after reading at most
+  cap + 1 bytes (then replayed). `/apps/` (the demo proxy) is not capped. Phase 4 (4B) must exempt
+  `/internal/blob/` (multi-MB log chunks and bundles) or give it its own larger limit (spec/api.md).
 - **Logging:** one JSON object per line to stdout: `ts`, `level`, `event`, plus fields. Required events: `request` (method, path, status, latency_ms), `claude_call` (spec/agent.md §10), `highlight`, `limit`, `dispatch` (build_id, action), `demo` (build_id, action, port, ms), `auth` (sub, tenant, decision). Never log tokens, cookies, prompts, or raw stream lines.
 - **Settings/singletons** expose reset seams: `reset_settings()`, `db.engine.reset_engine()`, `storage.reset_storage()`.
 - **Time:** `datetime.now(UTC)` only via `code0.db.models.utcnow()` (monkeypatchable).

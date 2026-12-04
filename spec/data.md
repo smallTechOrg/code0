@@ -76,7 +76,7 @@ surface gets a row from the verified identity claims (`linked: true` only — sp
 | retry_count | int, default 0 | (0003) hint & retry attempts used (max `CODE0_MAX_RETRIES`, default 3) |
 | retry_pending | bool, default false | (0003) set by a retry; the next worker start runs the retry path (spec/agent.md §4.7) and clears it (Phase 3: the worker; Phase 4: the claim) |
 | hints | jsonb list, default `[]` | (0003) one entry per retry: `{hint, by: uuid, by_name, at, failure_kind, failure_reason}` (the failure it answered) |
-| attempt_started_at | timestamptz, nullable | (0003) dispatch time of the current attempt; the active-time cap (`CODE0_BUILD_MAX_HOURS`) counts from here (null → `started_at`) |
+| attempt_started_at | timestamptz, nullable | (0003) dispatch time of the current retry attempt: set only when a retry (`retry_pending`) is dispatched, cleared by the retry request, kept across interruption re-dispatches of the same attempt; the active-time cap (`CODE0_BUILD_MAX_HOURS`) counts from here. Null (never retried) → the attempt counts from `started_at` |
 | parent_build_id | text, nullable | (0004) → builds; the revision this one changes (null for an original build) |
 | root_build_id | text, not null | (0004) first build of the lineage; = `id` for an original (backfilled for existing rows) |
 | revision | int, default 1 | (0004) 1 for an original, parent's + 1 for an iterate |
@@ -127,10 +127,10 @@ appends them.
 | tenant | text | |
 | recipient_sub | text | the build creator's `users.sub` (Zer0 `sub`; `dev:<email>` for dev users — Zer0 will answer `delivered: false`) |
 | kind | text | `needs_you` (event kind `needs_you`) \| `succeeded` / `failed` (event kind `status` with `detail.status` = `succeeded` / `failed` — exactly one per terminal transition, whoever records it) |
-| status | text | `pending` \| `sent` \| `failed` \| `skipped` (notifier `none`) |
-| attempts | int, default 0 | max 5 |
-| next_attempt_at | timestamptz | backoff 30 s, 2 min, 8 min, 30 min |
-| last_error | text, nullable | short reason (`http_503`, `no_slack_link`, …), never a body or token |
+| status | text | `pending` \| `sent` \| `failed` \| `skipped` (notifier `none` → `last_error = notifier_none`; the build's `notify` switched off while the row was pending → `notify_off`). A message that cannot be composed → that row alone `failed` (`compose_error`) |
+| attempts | int, default 0 | max 5 (the 5th failed attempt → `failed`) |
+| next_attempt_at | timestamptz | due time; a claim pushes it out by a 60 s lease while the send runs; after a transient failure backoff 30 s, 2 min, 8 min, 30 min |
+| last_error | text, nullable | short reason (`http_503`, `no_slack_link`, `notify_off`, `compose_error`, …), never a body or token |
 | created_at, sent_at | timestamptz, sent_at nullable | |
 Index (`status`, `next_attempt_at`).
 
@@ -191,9 +191,10 @@ Phase 3 (slice 3D) adds the hint & retry back-edge: `failed` ──retry(hint) b
 `retry_count` < `CODE0_MAX_RETRIES`──► `queued`. In one transaction: the current failure is appended
 to `hints` with the hint, `retry_count` + 1, `retry_pending = true`, `failure_kind`/`failure_reason`/
 `output_tail`/`finished_at` cleared, `cancel_requested = false`, `resume_attempts = 0`,
-`queued_at = now` (back of the tenant queue), a `retry` event and a `status` event "Retrying with your
-hint". The build keeps its id, demo URL, events, timers (total time keeps counting; the active-time cap
-restarts at `attempt_started_at`) and storage. See spec/agent.md §4.7.
+`queued_at = now` (back of the tenant queue), `attempt_started_at = null`, a `retry` event and a `status`
+event "Retrying with your hint". The dispatch that starts the retry sets `attempt_started_at = now`. The
+build keeps its id, demo URL, events, timers (total time keeps counting; the active-time cap restarts at
+`attempt_started_at`) and storage. See spec/agent.md §4.7.
 
 Phase 4 revisions: an iterate request on a terminal build creates a **new** build row (new id, own
 demo URL, own events) with `parent_build_id` = that build, `root_build_id` = its root, `revision` + 1,
@@ -202,9 +203,12 @@ modified. Only the lineage's highest revision can be iterated, and only while no
 lineage is non-terminal. See spec/agent.md §4.8.
 
 **Partial demo (Phase 3).** Not stored: `demos.partial.last_gated_commit(events)` walks the build's
-events in `seq` order (`gate_pass` → ok; `gate_fail` → not ok; `commit` with `detail.sha` while ok → that
-commit is gated, then ok resets) and returns the last gated commit. It is served at `/apps/<id>/` while
+events in `seq` order (`gate_pass` → ok; `gate_fail` → not ok; `commit` with a valid `detail.sha` while
+ok → that commit is gated, then ok resets; a `commit` whose `detail.sha` is missing or not 4–40 hex
+characters is ignored entirely) and returns the last gated commit. It is served at `/apps/<id>/` while
 the build is `failed`, or retrying (`retry_count` > 0 and not yet terminal), and `demo_status` ≠ `ready`.
+At most one demo runs per build: the demo manager's state is keyed by build id and records the ref it
+serves (main or a sha); a partial demo extracts to `demos/<id>@<sha>/`.
 
 ## Storage layout (keys)
 

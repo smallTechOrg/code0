@@ -20,7 +20,7 @@ Tells a build's creator in Slack — through Zer0's Slack hub — when their bui
 ## External Calls
 | System | Operation | On Failure |
 |---|---|---|
-| Zer0 (PENDING-HUMAN: endpoint to be added by Zer0) | `POST /api/agents/notify`, HTTP Basic with code0's OIDC client credentials | 429/5xx/timeout: retried 4 times (30 s, 2 min, 8 min, 30 min) then `failed`; `delivered: false`/4xx: `failed` at once; never blocks or fails the build |
+| Zer0 (PENDING-HUMAN: endpoint to be added by Zer0) | `POST /api/agents/notify`, HTTP Basic with code0's OIDC client credentials | 408/429/5xx/timeout: retried 4 times (30 s, 2 min, 8 min, 30 min) then `failed`; `delivered: false`/3xx/other 4xx: `failed` at once (spec/api.md → "Zer0 notify"); never blocks or fails the build |
 
 ## Business Rules
 - Only the build's creator is notified; only for builds with notifications on.
