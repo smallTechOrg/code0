@@ -74,7 +74,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from code0 import prompts
-from code0.claude import cli, limits
+from code0.claude import cli, limits, onboarding
 from code0.config import Settings, get_settings
 from code0.db.models import SLOT_STATUSES, TERMINAL_STATUSES, EventKind, FailureKind, utcnow
 from code0.demos import manifest
@@ -306,6 +306,9 @@ class BuildWorker:
                 if resume is None:
                     self.ws = self._fresh_workspace()
                 plan = self._plan(resume)
+            # A restore may have replaced ~/.claude / HOME content: make sure the CLI's global config
+            # exists before the first CLI call (never overwriting one; spec/architecture.md → Deploy).
+            self._ensure_onboarded()
             self.extractor.workspace = self.ws
             self.checkpointer = Checkpointer(self.ws, self.build_id, self.storage, self._state)
             return self._loop(plan)
@@ -520,10 +523,17 @@ class BuildWorker:
             return prompts.render("resume_after_limit"), "resume"
         return initial, self._fresh_kind  # the session never started: run the original prompt again
 
+    def _child_env(self) -> dict[str, str]:
+        return cli.child_env(self.tenant, self.settings, credential_env=self.claim.claude_env)
+
+    def _ensure_onboarded(self) -> None:
+        onboarding.ensure_onboarded(self._child_env())
+
     def _session(self, prompt: str, resume_id: str | None, kind: str) -> Outcome:
         self._limit = self._transient = None
         argv = cli.build_argv(workspace.mcp_config_path(self.ws), self.settings, resume_id=resume_id)
-        env = cli.child_env(self.tenant, self.settings, credential_env=self.claim.claude_env)
+        env = self._child_env()
+        onboarding.ensure_onboarded(env)
         result = cli.run_stream(prompt, argv=argv, cwd=self.ws, env=env, kind=kind,
                                 on_line=self._on_line, should_cancel=self._should_stop,
                                 build_id=self.build_id)

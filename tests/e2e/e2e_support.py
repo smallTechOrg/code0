@@ -543,3 +543,40 @@ def start_fake_github(token: str, root: Path, timeout: float = 20) -> FakeGitHub
         proc.kill()
         raise RuntimeError("fake_github.py did not print FAKE_GITHUB_URL")
     return FakeGitHubProc(url, token, root, proc)
+
+
+# ---- close-out: a real build, then a real iterate (tests/e2e/test_real_build_iterate.py) -----------------
+
+
+def counter_brief() -> dict[str, str]:
+    """The tiny fixed brief of tests/e2e/test_real_build_iterate.py (intake is skipped): a FastAPI page
+    with a counter and ``POST /api/inc`` — small enough to build quickly, with no unlock-word trick."""
+    brief = "\n".join([
+        "What: a one-page FastAPI counter app.",
+        "Who: anyone with the link; no sign-in.",
+        "Phase 1: one HTML home page with the current count and an \"Increment\" button that calls "
+        "POST /api/inc, which adds 1 and returns JSON {\"count\": <n>}.",
+        "Features: the home page (heading \"Counter\", the count, the button); POST /api/inc; "
+        "the count is kept in memory.",
+        "Constraints: Python + FastAPI only, no database, no build step, keep it minimal.",
+    ])
+    return {"idea": "a FastAPI page that shows a counter with a POST /api/inc endpoint",
+            "title": "Counter", "brief": brief,
+            "phase1_path": "Open the home page, press Increment, see the count go up."}
+
+
+def word_request(word: str) -> str:
+    """The change request of tests/e2e/test_real_build_iterate.py."""
+    return ('Add GET /api/word returning JSON {"word": "' + word +
+            '"} and show the word on the home page.')
+
+
+def bundle_main_head(bundle: Path) -> str:
+    """The commit ``refs/heads/main`` points at in a git bundle (``git bundle list-heads``)."""
+    out = subprocess.run(["git", "bundle", "list-heads", str(bundle), "refs/heads/main"],
+                         env=GIT_ENV, check=True, capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        sha, _, ref = line.strip().partition(" ")
+        if ref == "refs/heads/main" and len(sha) == 40:
+            return sha
+    raise ValueError(f"no refs/heads/main in {bundle}")

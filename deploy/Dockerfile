@@ -85,6 +85,14 @@ RUN claude plugin marketplace add "${HARNESS_REPO}#${HARNESS_REF}" \
  && python -c "import json, os; d = json.load(open(os.path.expanduser('~/.claude/plugins/installed_plugins.json'))); e = d['plugins']['zero-shot-harness@zero-shot-harness'][0]; print(e['installPath'], e.get('gitCommitSha')); os.symlink(e['installPath'], os.path.expanduser('~/zero-shot-harness'))" \
  && test -f /home/code0/zero-shot-harness/.claude-plugin/plugin.json
 
+# The CLI's global config must say onboarding is done: with only CLAUDE_CODE_OAUTH_TOKEN and a fresh
+# HOME, `claude -p` answers "Not logged in · Please run /login" (is_error) although the token is valid.
+# Written after the plugin install (which may itself create the file — then the key is merged in),
+# as the code0 user, mode 0600. code0 also re-creates it at runtime if missing (code0.claude.onboarding).
+RUN python -c "import json, os; p = os.path.expanduser('~/.claude.json'); d = json.load(open(p)) if os.path.exists(p) else {}; d['hasCompletedOnboarding'] = True; open(p, 'w').write(json.dumps(d))" \
+ && chmod 600 /home/code0/.claude.json \
+ && python -c "import json; assert json.load(open('/home/code0/.claude.json'))['hasCompletedOnboarding'] is True"
+
 # Runtime defaults. Cloud Run sends traffic to the container port deploy.sh sets (--port 8080), and
 # code0 binds CODE0_HOST:CODE0_PORT, so both are pinned here. Everything environment-specific
 # (CODE0_ENV, runner, storage, URLs, secrets) is set by deploy/deploy.sh, never baked in.

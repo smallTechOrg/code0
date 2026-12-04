@@ -814,6 +814,20 @@ metadata server — can reach only **its own build**.
   (Cloud Run is deployed with `--port 8080`, so `PORT` needs no handling), `CODE0_DATA_DIR=/data`,
   `DISABLE_AUTOUPDATER=1`. `ENTRYPOINT ["/usr/bin/tini","--","python","-m","code0"]`, no `CMD`. No secrets
   and no `CODE0_ENV` in the image.
+- **CLI onboarding marker (token-only auth; close-out fix):** with only `CLAUDE_CODE_OAUTH_TOKEN` set and a
+  fresh HOME, `claude -p` answers `is_error: true` / "Not logged in · Please run /login" although the token
+  is valid; once the CLI's global config holds `{"hasCompletedOnboarding":true}` the same call succeeds.
+  The image writes `/home/code0/.claude.json` with that key as the `code0` user (mode `0600`, after the
+  plugin install, merging the key in if the install created the file). At runtime
+  `code0.claude.onboarding.ensure_onboarded(env)` creates the file when it is missing — never overwriting
+  an existing one, even one without the key (a developer's real config is never modified). The path is
+  resolved from the CLI child's env the way CLI 2.1.x does: `$CLAUDE_CONFIG_DIR/.claude.json` if
+  `CLAUDE_CONFIG_DIR` is set, else `$HOME/.claude.json`; a legacy `.config.json` in the CLI's config home
+  counts as an existing config. `O_CREAT|O_EXCL`, `0600`, best effort (a write failure is logged, the CLI
+  call then fails and is classified as usual). It runs in `cli.run_json` / `cli.run_stream` before every
+  CLI spawn, and explicitly in intake, the tenant "Test login" check (`credential_check`), the worker after
+  any checkpoint / session-snapshot restore (which may replace `~/.claude` / HOME content) and before each
+  of its sessions. No DB imports (the worker stays DB-free).
 - **`deploy/deploy.sh`:** dry-run unless `--apply`; `--only <steps>`; steps `apis registry bucket accounts
   secrets database iam image migrate job service verify`; every name overridable by env. Builds with
   Cloud Build (`deploy/cloudbuild.yaml`). Service `code0`: `min-instances 0`, `max-instances 1`,

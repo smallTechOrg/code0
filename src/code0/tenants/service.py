@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from code0.claude import cli
+from code0.claude import cli, onboarding
 from code0.claude.credentials import Source, get_credential_provider
 from code0.config import Settings, get_settings
 from code0.db.engine import session_scope
@@ -220,6 +220,7 @@ def check_login(tenant: str, settings: Settings | None = None) -> dict[str, Any]
         raise store_error(e) from None
     _claim_check_slot(tenant)
     env = cli.child_env(tenant, settings, credential_env=cred_env)
+    onboarding.ensure_onboarded(env)  # fresh HOME + token alone → "Not logged in" otherwise
     with tempfile.TemporaryDirectory(prefix="code0-credcheck-") as cwd:
         res = cli.run_json(CHECK_PROMPT, argv=cli.intake_argv(settings), cwd=cwd, env=env,
                            kind="credential_check", timeout_s=CHECK_TIMEOUT_S)

@@ -349,6 +349,24 @@ def test_dockerfile_bakes_harness_and_entrypoint():
     assert "PATH=/app/.venv/bin:$PATH" in text
 
 
+def test_dockerfile_marks_claude_onboarding_done_for_the_runtime_user():
+    """Token-only auth with a fresh HOME needs ``~/.claude.json`` = ``{"hasCompletedOnboarding":true}``
+    (else ``claude -p`` → "Not logged in"); written as the runtime user, 0600, after the plugin
+    install (which may create the file), before the entrypoint."""
+    text = _dockerfile()
+    runs = re.findall(r"^RUN\b(?:.*\\\n)*.*$", text, re.M)
+    step = [r for r in runs if ".claude.json" in r and "hasCompletedOnboarding" in r]
+    assert len(step) == 1, step
+    step_at = text.index(step[0])
+    assert text.index("USER code0") < step_at  # owned by code0, not root
+    assert "HOME=/home/code0" in text[:step_at]
+    assert text.index("claude plugin install") < step_at < text.index("ENTRYPOINT")
+    assert "~/.claude.json" in step[0] or "/home/code0/.claude.json" in step[0]
+    assert "['hasCompletedOnboarding'] = True" in step[0]
+    assert "chmod 600 /home/code0/.claude.json" in step[0]
+    assert not re.search(r"^USER\s+(root|0)\b", text[step_at:], re.M)
+
+
 def test_dockerfile_has_no_secrets():
     text = _dockerfile()
     for line in re.findall(r"^(?:ARG|ENV)\b.*$", text, re.M):

@@ -260,3 +260,48 @@ def test_settings_forbidden_page_is_plain():
     html = render_settings_forbidden()
     assert FORBIDDEN_SETTINGS == "Only code0 admins can change settings"
     assert FORBIDDEN_SETTINGS in html and "<script" not in html
+
+
+# ---- close-out: tests/e2e/test_real_build_iterate.py -----------------------------------------------------
+
+
+def test_counter_brief_and_word_request():
+    from e2e_support import counter_brief, word_request
+
+    seed = counter_brief()
+    assert set(seed) == {"idea", "title", "brief", "phase1_path"}
+    assert "POST /api/inc" in seed["idea"] and "FastAPI" in seed["idea"]
+    assert "POST /api/inc" in seed["brief"] and "/api/word" not in seed["brief"]
+    assert all(line.split(":", 1)[0] in {"What", "Who", "Phase 1", "Features", "Constraints"}
+               for line in seed["brief"].splitlines())
+    req = word_request("zqxjvbnwke")
+    assert req == ('Add GET /api/word returning JSON {"word": "zqxjvbnwke"} and show the word on the '
+                   'home page.')
+    assert len(req) < 2000  # well under the iterate request limit
+
+
+def test_counter_brief_seeds_a_queued_build(make_user):
+    from code0.db.engine import session_scope
+    from code0.db.models import Build
+    from e2e_support import counter_brief
+
+    make_user(email="counter@smalltech.in", name="Counter")
+    build_id = seed_queued_build(BASE_TEST_URL, "counter@smalltech.in", **counter_brief())
+    with session_scope() as s:
+        b = s.get(Build, build_id)
+        assert b.status == "queued" and b.title == "Counter" and b.skip_intake is True
+        assert "POST /api/inc" in b.brief
+
+
+def test_bundle_main_head_reads_main_and_refuses_a_bundle_without_it(tmp_path):
+    from e2e_support import bundle_main_head, fixture_bundle, git
+
+    bundle, head = fixture_bundle(tmp_path)
+    assert bundle_main_head(bundle) == head
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", str(bundle), str(other))
+    git(other, "checkout", "-q", "-b", "side")
+    side_only = tmp_path / "side.bundle"
+    git(other, "bundle", "create", str(side_only), "side")
+    with pytest.raises(ValueError):
+        bundle_main_head(side_only)

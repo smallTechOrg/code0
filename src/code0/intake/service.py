@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session
 
 from code0 import events, prompts, questions
 from code0.builds import queue
-from code0.claude import cli, limits
+from code0.claude import cli, limits, onboarding
 from code0.config import ANSWER_TIMEOUT_CHOICES, Settings, get_settings
 from code0.db.engine import get_engine, session_scope
 from code0.db.models import (
@@ -357,9 +357,10 @@ def _call(prompt: str, *, kind: str, build_id: str, tenant: str) -> str | CallFa
         log.info("intake_no_claude_login", extra={"build_id": build_id, "tenant": tenant})
         return cred_env
     cwd = settings.data_path / "tmp" / f"intake-{build_id}"
+    env = cli.child_env(tenant, settings, credential_env=cred_env)
+    onboarding.ensure_onboarded(env)  # fresh HOME + token alone → "Not logged in" otherwise
     try:
-        res = cli.run_json(prompt, argv=cli.intake_argv(settings), cwd=cwd,
-                           env=cli.child_env(tenant, settings, credential_env=cred_env),
+        res = cli.run_json(prompt, argv=cli.intake_argv(settings), cwd=cwd, env=env,
                            kind=kind, build_id=build_id)
     finally:
         shutil.rmtree(cwd, ignore_errors=True)

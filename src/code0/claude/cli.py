@@ -7,7 +7,9 @@
 - ``run_json`` — one short ``--output-format json`` call (intake);
 - ``run_stream`` — a long ``stream-json`` session with a per-line callback, cancel hook and its own
   process group (build);
-- one ``event=claude_call`` log line per invocation (never the prompt or result text).
+- one ``event=claude_call`` log line per invocation (never the prompt or result text);
+- before every invocation, ``onboarding.ensure_onboarded`` creates the CLI's global config
+  (``{"hasCompletedOnboarding":true}``) when it is missing — never overwriting an existing one.
 
 Subprocesses are argv lists, never ``shell=True``. Every CLI child leads its own process group,
 and the whole group is terminated when the call ends — normally, on cancel, on timeout or because
@@ -31,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from code0.claude.credentials import ClaudeCredentialProvider, OwnerLoginProvider
+from code0.claude.onboarding import ensure_onboarded
 from code0.config import Settings, effective_answer_timeout_min, get_settings
 from code0.logging import get_logger
 
@@ -310,6 +313,7 @@ class JsonResult:
 def run_json(prompt: str, *, argv: list[str], cwd: Path, env: Mapping[str, str], kind: str,
              build_id: str | None = None, timeout_s: float = INTAKE_TIMEOUT_S) -> JsonResult:
     Path(cwd).mkdir(parents=True, exist_ok=True)
+    ensure_onboarded(env)  # a fresh HOME + token alone → "Not logged in" without it (onboarding.py)
     start = time.monotonic()
     error: str | None = None
     envelope: dict[str, Any] | None = None
@@ -384,6 +388,7 @@ def run_stream(prompt: str, *, argv: list[str], cwd: Path, env: Mapping[str, str
     propagates (the CLI is never left blocked on a full stdout pipe). When the session ends, any
     process it left running in its group is terminated too.
     """
+    ensure_onboarded(env)  # after any session-snapshot restore, before the CLI starts (onboarding.py)
     start = time.monotonic()
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
