@@ -14,7 +14,12 @@ Same ``Storage`` protocol and key layout as ``LocalBucket`` (spec/data.md → St
   buffer reaches ``chunk_bytes``, when the oldest buffered line is ``flush_s`` old (checked on every
   append and by a background flusher thread, so a quiet stream still lands), and on ``flush_log()``
   (the worker calls it when the session ends). A new process (e.g. a resumed job) lists the prefix
-  once and continues after the highest existing chunk. ``read_log`` concatenates chunks in numeric
+  once and continues after the highest existing chunk. Uploads never run under the buffer lock (an
+  appender never waits on the network; an append that finds an upload in progress just buffers). After
+  a failed flush the buffer backs off (``next_try`` 1 s, 2 s, … ≤ 60 s) — appends keep buffering and
+  don't retry the upload on every line; an explicit ``flush_log`` still tries at once. The buffer is
+  bounded (``max_buffer_bytes``, 8 MiB): beyond it the oldest lines are dropped, counted and logged.
+  ``read_log`` concatenates chunks in numeric
   order. We chose chunks over ``compose`` because compose needs a re-write per append and caps at 32
   sources; chunks are one create-only upload per flush and never rewrite data.
 * **Retries/timeouts:** every call carries ``retry`` (google-api-core exponential backoff on 429/5xx/
@@ -48,6 +53,9 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 CHUNK_BYTES = 256 * 1024
+MAX_BUFFER_BYTES = 8 * 1024 * 1024
+BACKOFF_BASE_S = 1.0
+BACKOFF_MAX_S = 60.0
 FLUSH_S = 5.0
 TIMEOUT_S = 60.0
 BUNDLE_TIMEOUT_S = 600.0
@@ -56,16 +64,21 @@ _CHUNK_RE = re.compile(r"^(\d+)\.jsonl$")
 
 @dataclass
 class _LogBuf:
-    next_n: int | None = None          # None → not yet discovered from the bucket
+    next_n: int | None = None          # None → not yet discovered from the bucket (upload lock)
     lines: list[bytes] = field(default_factory=list)
     size: int = 0
     first_at: float = 0.0
+    failures: int = 0                  # consecutive failed flushes
+    next_try: float = 0.0              # monotonic time before which appends don't retry the upload
+    dropped: int = 0                   # lines dropped because the buffer exceeded max_buffer_bytes
+    upload: threading.Lock = field(default_factory=threading.Lock)   # one upload per build at a time
 
 
 class GcsBucket:
     def __init__(self, bucket: str, *, client: gcs.Client | None = None, retry: Retry = DEFAULT_RETRY,
                  timeout: float = TIMEOUT_S, chunk_bytes: int = CHUNK_BYTES, flush_s: float = FLUSH_S,
-                 background_flush: bool = True):
+                 background_flush: bool = True, max_buffer_bytes: int = MAX_BUFFER_BYTES,
+                 backoff_base_s: float = BACKOFF_BASE_S, backoff_max_s: float = BACKOFF_MAX_S):
         if not bucket:
             raise StorageError("CODE0_GCS_BUCKET is required when CODE0_STORAGE=gcs")
         self.bucket_name = bucket
@@ -75,8 +88,11 @@ class GcsBucket:
         self.timeout = timeout
         self.chunk_bytes = chunk_bytes
         self.flush_s = flush_s
+        self.max_buffer_bytes = max_buffer_bytes
+        self.backoff_base_s = backoff_base_s
+        self.backoff_max_s = backoff_max_s
         self._bufs: dict[str, _LogBuf] = {}
-        self._lock = threading.RLock()        # guards _bufs and serialises chunk uploads per process
+        self._lock = threading.RLock()        # guards _bufs' contents only — never held during an upload
         self._background = background_flush
         self._flusher: threading.Thread | None = None
         self._stop = threading.Event()
@@ -180,32 +196,78 @@ class GcsBucket:
         data = (line if line.endswith("\n") else line + "\n").encode("utf-8")
         with self._lock:
             buf = self._bufs.setdefault(build_id, _LogBuf())
+            now = time.monotonic()
             if not buf.lines:
-                buf.first_at = time.monotonic()
+                buf.first_at = now
             buf.lines.append(data)
             buf.size += len(data)
-            due = buf.size >= self.chunk_bytes or time.monotonic() - buf.first_at >= self.flush_s
-            if due:
-                self._flush_one(build_id, buf)
-            elif self._background:
+            self._trim(build_id, buf)
+            due = (buf.size >= self.chunk_bytes or now - buf.first_at >= self.flush_s) \
+                and now >= buf.next_try
+        if due:
+            self._flush_one(build_id, buf, wait=False)   # raises StorageError if the upload failed
+        elif self._background:
+            with self._lock:
                 self._ensure_flusher()
 
     def flush_log(self, build_id: str | None = None) -> None:
         """Upload buffered lines now (one build, or all). Raises ``StorageError``; lines stay buffered."""
         with self._lock:
             ids = [build_id] if build_id is not None else list(self._bufs)
-            for bid in ids:
-                buf = self._bufs.get(bid)
-                if buf is not None:
-                    self._flush_one(bid, buf)
+            bufs = [(bid, self._bufs.get(bid)) for bid in ids]
+        for bid, buf in bufs:
+            if buf is not None:
+                self._flush_one(bid, buf, wait=True)
 
-    def _flush_one(self, build_id: str, buf: _LogBuf) -> None:
-        if not buf.lines:
+    def _trim(self, build_id: str, buf: _LogBuf) -> None:
+        """Drop the oldest lines beyond ``max_buffer_bytes`` (caller holds ``_lock``)."""
+        dropped = 0
+        while buf.size > self.max_buffer_bytes and len(buf.lines) > 1:
+            buf.size -= len(buf.lines.pop(0))
+            dropped += 1
+        if dropped:
+            before = buf.dropped
+            buf.dropped += dropped
+            if before == 0 or buf.dropped // 1000 > before // 1000:
+                log.warning("stream_log_lines_dropped", extra={"build_id": build_id,
+                                                               "dropped": buf.dropped})
+
+    def _flush_one(self, build_id: str, buf: _LogBuf, *, wait: bool = True) -> None:
+        """Upload the buffered lines as the next chunk — outside ``_lock``. ``wait=False`` (appenders,
+        the background flusher) skips when another thread is uploading this build's log right now."""
+        if not buf.upload.acquire(blocking=wait):
             return
+        try:
+            with self._lock:
+                if not buf.lines:
+                    return
+                lines, size, first_at = buf.lines, buf.size, buf.first_at
+                buf.lines, buf.size = [], 0
+            try:
+                self._upload_chunk(build_id, buf, b"".join(lines))
+            except StorageError:
+                with self._lock:  # put the batch back in front of anything appended meanwhile
+                    buf.lines = lines + buf.lines
+                    buf.size += size
+                    buf.first_at = first_at
+                    buf.failures += 1
+                    delay = min(self.backoff_max_s, self.backoff_base_s * 2 ** (buf.failures - 1))
+                    buf.next_try = time.monotonic() + delay
+                    self._trim(build_id, buf)
+                raise
+            with self._lock:
+                buf.failures = 0
+                buf.next_try = 0.0
+                if buf.lines:
+                    buf.first_at = time.monotonic()
+        finally:
+            buf.upload.release()
+
+    def _upload_chunk(self, build_id: str, buf: _LogBuf, payload: bytes) -> None:
+        """Create-only upload of ``payload`` as the next free chunk number (caller holds buf.upload)."""
         if buf.next_n is None:
             chunks = self._chunks(build_id)
             buf.next_n = chunks[-1][0] + 1 if chunks else 0
-        payload = b"".join(buf.lines)
         for _ in range(5):
             key = stream_key(build_id, buf.next_n)
             try:
@@ -217,15 +279,12 @@ class GcsBucket:
                     existing = self.get_bytes(key)
                     buf.next_n += 1
                     if existing == payload:
-                        break
+                        return
                     continue
                 raise
             buf.next_n += 1
-            break
-        else:
-            raise StorageError(f"gcs could not allocate a stream chunk for {build_id!r}")
-        buf.lines.clear()
-        buf.size = 0
+            return
+        raise StorageError(f"gcs could not allocate a stream chunk for {build_id!r}")
 
     def read_log(self, build_id: str) -> bytes:
         self.flush_log(build_id)
@@ -243,12 +302,14 @@ class GcsBucket:
         while not self._stop.wait(interval):
             with self._lock:
                 now = time.monotonic()
-                for bid, buf in list(self._bufs.items()):
-                    if buf.lines and now - buf.first_at >= self.flush_s:
-                        try:
-                            self._flush_one(bid, buf)
-                        except StorageError:
-                            log.warning("stream_log_flush_failed", extra={"build_id": bid}, exc_info=True)
+                due = [(bid, buf) for bid, buf in self._bufs.items()
+                       if buf.lines and now - buf.first_at >= self.flush_s and now >= buf.next_try]
+            for bid, buf in due:
+                try:
+                    self._flush_one(bid, buf, wait=False)
+                except StorageError:
+                    log.warning("stream_log_flush_failed", extra={"build_id": bid}, exc_info=True)
+            with self._lock:
                 if not any(b.lines for b in self._bufs.values()):
                     self._flusher = None
                     return

@@ -150,3 +150,111 @@ def test_local_is_default(settings):
 
 def test_chunk_key_shape():
     assert stream_key("b_x", 3) == "builds/b_x/stream/3.jsonl"
+
+
+# ---- slice 2C hardening (R4): backoff, no upload under the lock, bounded buffer --------------------
+
+
+def _fast_fail_retry():
+    from google.cloud.storage.retry import DEFAULT_RETRY
+
+    return DEFAULT_RETRY.with_delay(initial=0.01, maximum=0.02).with_timeout(0.2)
+
+
+def _uploads(fake):
+    return sum(1 for (method, path, _q) in fake.requests if method in ("POST", "PUT") and "/upload/" in path)
+
+
+def test_failed_flush_backs_off_instead_of_retrying_on_every_append(gcs_bucket_factory, fake_gcs):
+    b = gcs_bucket_factory(chunk_bytes=1, background_flush=False, retry=_fast_fail_retry(),
+                           backoff_base_s=0.5)
+    fake_gcs.fail_next(1000, status=503)
+    with pytest.raises(StorageError):
+        b.append_log("r1", "one")                    # due → upload fails → backoff starts
+    attempts = _uploads(fake_gcs)
+    for i in range(20):
+        b.append_log("r1", f"more-{i}")              # within the backoff: buffered, no upload
+    assert _uploads(fake_gcs) == attempts
+    assert b._bufs["r1"].failures == 1 and len(b._bufs["r1"].lines) == 21
+    fake_gcs._fail.clear()
+    time.sleep(0.6)
+    b.append_log("r1", "after")                      # backoff over → one chunk with everything
+    assert b.read_log("r1").decode().split() == ["one", *[f"more-{i}" for i in range(20)], "after"]
+    assert b._bufs["r1"].failures == 0
+
+
+def test_backoff_grows_and_explicit_flush_ignores_it(gcs_bucket_factory, fake_gcs):
+    b = gcs_bucket_factory(background_flush=False, retry=_fast_fail_retry(), backoff_base_s=1,
+                           backoff_max_s=3)
+    b.append_log("r2", "x")
+    fake_gcs.fail_next(1000, status=503)
+    delays = []
+    for _ in range(4):
+        with pytest.raises(StorageError):
+            b.flush_log("r2")                        # explicit flush tries at once, every time
+        delays.append(round(b._bufs["r2"].next_try - time.monotonic()))
+    assert delays == [1, 2, 3, 3]                    # 1, 2, 4→capped 3
+    fake_gcs._fail.clear()
+    b.flush_log("r2")
+    assert b.read_log("r2") == b"x\n"
+
+
+def test_append_never_waits_for_an_upload_in_progress(gcs_bucket_factory):
+    import threading
+
+    b = gcs_bucket_factory(chunk_bytes=10**9, flush_s=60, background_flush=False)
+    real_put = b.put_bytes
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_put(key, data, **kw):
+        entered.set()
+        assert release.wait(10)
+        return real_put(key, data, **kw)
+
+    b.put_bytes = slow_put
+    b.append_log("r3", "first")
+    t = threading.Thread(target=b.flush_log, args=("r3",))
+    t.start()
+    assert entered.wait(5)                           # the upload is in flight…
+    t0 = time.monotonic()
+    for i in range(50):
+        b.append_log("r3", f"during-{i}")            # …appends don't block on it
+    b.append_log("r3", "x" * 100)
+    assert time.monotonic() - t0 < 1.0
+    release.set()
+    t.join(10)
+    b.put_bytes = real_put
+    assert b.read_log("r3").decode().split() == ["first", *[f"during-{i}" for i in range(50)], "x" * 100]
+
+
+def test_buffer_is_bounded_dropping_oldest_lines_with_a_counter(gcs_bucket_factory, fake_gcs, caplog):
+    import logging
+
+    b = gcs_bucket_factory(chunk_bytes=10**9, flush_s=60, background_flush=False,
+                           max_buffer_bytes=100)
+    with caplog.at_level(logging.WARNING, logger="code0.storage.gcs"):
+        for i in range(30):
+            b.append_log("r4", f"line-{i:03d}")      # 9 bytes each → 270 bytes appended
+    buf = b._bufs["r4"]
+    assert buf.size <= 100 and buf.dropped == 30 - len(buf.lines) > 0
+    assert any(r.message == "stream_log_lines_dropped" for r in caplog.records)
+    b.flush_log("r4")
+    kept = b.read_log("r4").decode().split()
+    assert kept == [f"line-{i:03d}" for i in range(30 - len(kept), 30)]   # newest kept, in order
+
+
+def test_failed_batch_is_put_back_before_newer_lines_and_trimmed(gcs_bucket_factory, fake_gcs):
+    b = gcs_bucket_factory(chunk_bytes=10**9, flush_s=60, background_flush=False,
+                           retry=_fast_fail_retry(), max_buffer_bytes=40)
+    for i in range(3):
+        b.append_log("r5", f"old-{i}")               # 6 bytes each
+    fake_gcs.fail_next(1000, status=503)
+    with pytest.raises(StorageError):
+        b.flush_log("r5")
+    for i in range(5):
+        b.append_log("r5", f"new-{i}")
+    fake_gcs._fail.clear()
+    b.flush_log("r5")
+    log = b.read_log("r5").decode().split()
+    assert log == sorted(log, key=lambda x: (x.startswith("new"), x)) and log[-1] == "new-4"
+    assert sum(len(x) + 1 for x in log) <= 40 and b._bufs["r5"].dropped > 0

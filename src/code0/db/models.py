@@ -202,6 +202,8 @@ class Build(Base):
     heartbeat_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     paused_until: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     paused_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    resume_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                                 server_default=text("0"))
     failure_kind: Mapped[str | None] = mapped_column(Text, nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     output_tail: Mapped[str | None] = mapped_column(Text, nullable=True)

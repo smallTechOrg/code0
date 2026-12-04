@@ -38,11 +38,11 @@ whether the worker is a local process or a cloud job.
 | Auth | `auth/sessions.py` (scaffold), `auth/oidc.py`, `auth/dev_login.py`, `auth/routes.py` (1A) | sessions + `require_role()` dependency + CSRF check; Zer0 OIDC client; dev login |
 | Intake | `intake/service.py`, `intake/schema.py`, `intake/loop.py`, `intake/routes.py` | create build, render prompt, run round, validate/repair, create cards, write brief, queue |
 | Builds API + queue | `builds/routes.py`, `builds/internal_routes.py`, `builds/queue.py`, `builds/runner.py`, `builds/runner_cloudrun.py`, `builds/timers.py` | list/detail/SSE/answer/cancel/Claude status; bridge endpoints + worker finished nudge; dispatcher + watchdog; `BuildRunner` + `LocalRunner` + `CloudRunJobRunner`; timers |
-| Worker | `worker/__main__.py`, `worker/session.py`, `worker/highlights.py`, `worker/checkpoint.py`, `worker/failures.py`, `worker/workspace.py` | spec/agent.md §4–8 |
+| Worker | `worker/__main__.py`, `worker/session.py`, `worker/highlights.py`, `worker/checkpoint.py`, `worker/claude_session.py`, `worker/failures.py`, `worker/workspace.py`, `worker/token.py` | spec/agent.md §4–8 (resume from checkpoint: §4.6) |
 | Ask bridge | `askbridge/__main__.py` | MCP stdio server, HTTP mode (real) and spike mode |
 | Demos | `demos/manifest.py`, `demos/launcher.py`, `demos/manager.py`, `demos/proxy.py`, `demos/routes.py` | manifest validation; install/start/verify; on-demand registry with LRU + idle reaper; streaming reverse proxy |
 | Web | `web/routes.py`, `web/static/` | pages `/login`, `/`, `/b/{id}`; static assets |
-| Prompts | `prompts/*.md` | intake, intake_repair, build, resume_after_limit, repair_demo (spec/agent.md) |
+| Prompts | `prompts/*.md` | intake, intake_repair, build, resume_after_limit, resume_from_checkpoint, repair_demo (spec/agent.md) |
 
 ## Interfaces (fixed — slices code against these)
 
@@ -222,7 +222,7 @@ src/code0/
       app.js              # shared: api() with CSRF + 401 redirect, formatting, timers
       home.js  build.js
   prompts/
-    intake.md  intake_repair.md  build.md  resume_after_limit.md  repair_demo.md
+    intake.md  intake_repair.md  build.md  resume_after_limit.md  resume_from_checkpoint.md  repair_demo.md
 tests/
   conftest.py             # S0: test DB, truncation, app client, session fixtures, fake CLI fixture
   fixtures/
@@ -306,6 +306,11 @@ spec capability files listed in `spec/capabilities/index.md`.
   chunk means another writer owns that number, so we move on instead of overwriting. `read_log`
   concatenates chunks in numeric order. Chosen over `compose` (rewrite per append, 32-source cap).
   A hard kill can lose at most ~5 s of raw log lines (never events, bundles, or state).
+  Uploads never run while holding the buffer lock (appenders never wait on the network; an append that
+  finds an upload in flight just buffers). After a failed flush the buffer backs off (1 s, 2 s, … ≤ 60 s):
+  appends keep buffering without retrying the upload on every line; `flush_log()` still tries at once.
+  The buffer is bounded at 8 MiB per build: beyond it the oldest lines are dropped and counted
+  (`stream_log_lines_dropped` log line). (slice 2C hardening)
 - **Retries/timeouts:** every call passes google-api-core's `DEFAULT_RETRY` (exponential backoff on
   408/429/5xx/connection errors — also for the unconditional overwrites, which are idempotent) and a
   per-request timeout (60 s; 600 s for bundle up/download). Failures surface as `StorageError` (an
@@ -328,22 +333,36 @@ spec capability files listed in `spec/capabilities/index.md`.
   task_count: 1, timeout: CODE0_JOB_TIMEOUT_S}))`; the operation is not awaited; its metadata's execution
   name becomes `runner_ref`. Retried only on `ServiceUnavailable` (`run` is not idempotent); other errors →
   `RunnerError` → build `failed internal`. The job should be deployed with `maxRetries=0` (a retried task
-  would be a second worker; resume is 2C's explicit new execution).
+  would be a second worker; resume is 2C's explicit new execution — the dispatcher re-queues the
+  interrupted build and its next dispatch is a fresh `jobs.run`, spec/agent.md §4.6).
 - **Token passing:** the raw bridge token is **not** sent in the overrides — they are stored on the
   Execution resource, readable by anyone with `run.executions.get` (project viewers) and shown in the
   console. The worker mints its own token at start (`worker/token.py`: 32 random bytes; SHA-256 written to
-  `builds.bridge_token_hash` only while the build holds the slot). > **Assumed:** the worker already holds
+  `builds.bridge_token_hash` only while the build holds the slot **and** `builds.runner_ref` is unset or
+  names this execution — Cloud Run sets `CLOUD_RUN_EXECUTION` (the short execution name) in the container,
+  matched against the `…/executions/<name>` suffix; locally `local:<pid>`). A refused mint exits the
+  worker with status 1 without touching the build, so a stray duplicate execution can't take a build
+  over; the dispatcher writes the new execution's `runner_ref` right after `jobs.run` returns (only over
+  an unset value), before the container is up. > **Assumed:** the worker already holds
   the DB credentials, so self-minting widens nothing and needs no extra infra; rejected alternatives: env
   override (exposed), a Secret Manager secret per build (extra infra + IAM per build).
 - **is_alive:** `ExecutionsClient.get_execution`: alive while `completion_time` is unset (pending/running);
   completed/failed/cancelled or `NotFound` → dead; transient failure after retries → alive (unknown; the
-  heartbeat watchdog still fails a dead build after 3 min). Cached 10 s (finished: forever).
+  heartbeat watchdog still fails a dead build after 3 min). Cached 10 s (finished: 5 min) in an LRU
+  bounded at 256 executions.
   **stop:** `cancel_execution` (not awaited); not-found/already-finished ignored, other errors logged.
   Recovery at service start and the watchdog use exactly these calls with cloudrun refs.
 - **Dispatch next without a live service:** on a terminal outcome the worker `POST`s
   `{CODE0_INTERNAL_URL}/internal/builds/<id>/finished` with its bearer token (spec/api.md); the request
   wakes a scaled-to-zero service, whose startup `recover()` plus the endpoint's `dispatch_next()` start the
   next queued build. Failure is logged only; the 2 s tick (while any instance is up) is the fallback.
+  The endpoint answers `{"started": <count>}` — never build ids (they may belong to other tenants).
+- **Resume after interruption (slice 2C):** a dead execution (`is_alive` False) or a stale heartbeat
+  (> 3 min; the execution is cancelled first) on a build that has a checkpoint in storage and
+  `resume_attempts` < 2 → the build goes back to `queued` and the next dispatch starts a new execution,
+  whose worker restores `repo.bundle` + `claude-session.tar.gz` into a fresh workspace at the same path
+  (`{CODE0_DATA_DIR}/workspaces/<id>/`, so the encoded `~/.claude/projects/<cwd>` dir matches) and runs
+  `claude --resume <session_id>` (spec/agent.md §4.6). Otherwise `failed interrupted`.
 - **Credentials/timeouts:** ADC only; clients created lazily (no network on import/construction); 30 s
   per request; `get`/`cancel` retry 429/500/503/504 with exponential backoff up to 60 s.
 
@@ -358,7 +377,7 @@ spec capability files listed in `spec/capabilities/index.md`.
 - **Tests:**
   - `tests/unit` — pure functions (highlight rules, limit parser, timers, schema validation, argv/env builders) and DB-backed services; `tests/integration` — HTTP via `httpx.AsyncClient(ASGITransport)` and real subprocesses (worker, bridge, fake CLI, fixture MVPs); `tests/e2e` — live server + Playwright.
   - Real Postgres only: `CODE0_TEST_DATABASE_URL` must point at a database whose name ends in `_test` (conftest refuses otherwise). Session start: drop + recreate schema `public`, `alembic upgrade head`. Each test: `TRUNCATE … RESTART IDENTITY CASCADE` on all tables (cross-process safe).
-  - Fake CLI: `CODE0_CLAUDE_BIN="<sys.executable> tests/fixtures/fake_claude.py"`, scenario via `FAKE_CLAUDE_SCENARIO` (a `.json` reply file, a directory of `round_<n>.json`, or a `.jsonl` stream with directives `{"_sleep": s}`, `{"_exit": n}`, `{"_ask_user": {…tool input…}}` — the last spawns the bridge from `--mcp-config` and calls the real tool over MCP stdio, printing matching `tool_use`/`tool_result` lines), `FAKE_CLAUDE_SCENARIO_RESUME` used when `--resume` is passed, and `FAKE_CLAUDE_RECORD=<file>` appending `{"argv": [...], "stdin": "..."}` per call.
+  - Fake CLI: `CODE0_CLAUDE_BIN="<sys.executable> tests/fixtures/fake_claude.py"`, scenario via `FAKE_CLAUDE_SCENARIO` (a `.json` reply file, a directory of `round_<n>.json`, or a `.jsonl` stream with directives `{"_sleep": s}`, `{"_exit": n}`, `{"_ask_user": {…tool input…}}` — the last spawns the bridge from `--mcp-config` and calls the real tool over MCP stdio, printing matching `tool_use`/`tool_result` lines), `FAKE_CLAUDE_SCENARIO_RESUME` used when `--resume` is passed, and `FAKE_CLAUDE_RECORD=<file>` appending `{"argv": [...], "stdin": "..."}` per call. With `CLAUDE_CONFIG_DIR` set (the test conftest points it at a per-test tmp dir, so tests never touch the real `~/.claude`) the fake keeps a session transcript at `$CLAUDE_CONFIG_DIR/projects/<encoded cwd>/<session_id>.jsonl` like the real CLI and refuses `--resume <id>` (exit 1, no `init`) when that transcript is missing for the cwd.
   - Real-CLI tests are skipped unless `CODE0_REAL_CLAUDE=1` (and `CODE0_REAL_E2E=1` for the long build); a gate that lists the flag is BLOCKED if they skip.
   - `pytest.ini_options`: `addopts = "--import-mode=importlib"` (same-named test files in different `tests/<tier>/<area>/` dirs, no `__init__.py`), `asyncio_mode = "auto"`, `testpaths = ["tests"]`, timeout per test 120 s except e2e.
 

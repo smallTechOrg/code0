@@ -29,6 +29,11 @@ Env:
   * a directory also matches ``call_<k>.jsonl`` (stream scenarios that differ per call).
 - ``FAKE_CLAUDE_SCENARIO_RESUME`` — used instead when ``--resume <id>`` is passed.
 - ``FAKE_CLAUDE_RECORD=<file>`` — appends ``{"argv": [...], "stdin": "..."}`` per call.
+- ``CLAUDE_CONFIG_DIR`` (slice 2C) — when set, stream mode keeps a session transcript like the real CLI:
+  every printed line is appended to ``$CLAUDE_CONFIG_DIR/projects/<encoded cwd>/<session_id>.jsonl``
+  (encoded = realpath with every non-alphanumeric char → ``-``), plus a sub-agent file under
+  ``<session_id>/subagents/``. With ``--resume <id>`` that transcript must already exist for the cwd,
+  else it exits 1 with "No conversation found with session ID: <id>" (no ``init``), like the CLI.
 - No scenario: replies ``OK`` (json) or init + success result (stream-json).
 """
 
@@ -53,9 +58,27 @@ def _opt(argv: list[str], name: str) -> str | None:
     return None
 
 
-def _emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj) + "\n")
+_TRANSCRIPT: Path | None = None
+
+
+def _transcript_path(session_id: str) -> Path | None:
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    if not config:
+        return None
+    encoded = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(os.getcwd()))
+    return Path(config) / "projects" / encoded / f"{session_id}.jsonl"
+
+
+def _out(text: str) -> None:
+    sys.stdout.write(text + "\n")
     sys.stdout.flush()
+    if _TRANSCRIPT is not None:
+        with open(_TRANSCRIPT, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+
+
+def _emit(obj: dict) -> None:
+    _out(json.dumps(obj))
 
 
 def _envelope(result: str, is_error: bool = False) -> dict:
@@ -192,8 +215,7 @@ def _stream_mode(path: Path | None, argv: list[str]) -> int:
         except ValueError:
             obj = None
         if not isinstance(obj, dict):  # non-JSON / non-object lines pass through verbatim
-            sys.stdout.write(raw + "\n")
-            sys.stdout.flush()
+            _out(raw)
         elif "_sleep" in obj:
             time.sleep(float(obj["_sleep"]))
         elif "_exit" in obj:
@@ -235,8 +257,7 @@ def _stream_mode(path: Path | None, argv: list[str]) -> int:
                        {"type": "tool_result", "tool_use_id": tid, "is_error": is_error,
                         "content": [{"type": "text", "text": text}]}]}})
         else:
-            sys.stdout.write(raw.replace("{{session_id}}", SESSION_ID) + "\n")
-            sys.stdout.flush()
+            _out(raw.replace("{{session_id}}", SESSION_ID))
     return 0
 
 
@@ -262,6 +283,18 @@ def main() -> int:
             return 3
     fmt = _opt(argv, "--output-format") or "text"
     if fmt == "stream-json" or (path is not None and path.suffix == ".jsonl"):
+        global _TRANSCRIPT
+        resume = _opt(argv, "--resume")
+        _TRANSCRIPT = _transcript_path(resume or SESSION_ID)
+        if _TRANSCRIPT is not None:
+            if resume and not _TRANSCRIPT.is_file():
+                sys.stderr.write(f"No conversation found with session ID: {resume}\n")
+                return 1
+            _TRANSCRIPT.parent.mkdir(parents=True, exist_ok=True)
+            sub = _TRANSCRIPT.parent / _TRANSCRIPT.stem / "subagents"
+            sub.mkdir(parents=True, exist_ok=True)
+            with open(sub / "agent-fake.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps({"call": call_no}) + "\n")
         return _stream_mode(path, argv)
     return _json_mode(path)
 

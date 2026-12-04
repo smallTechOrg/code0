@@ -93,7 +93,7 @@ async def test_finished_starts_next_queued_build(client, make_build, queued_buil
     nxt, later = queued_build(), queued_build()
     r = await client.post(f"/internal/builds/{done.id}/finished",
                           headers={"Authorization": f"Bearer {TOKEN}"})
-    assert r.status_code == 200 and r.json() == {"started": [nxt.id]}
+    assert r.status_code == 200 and r.json() == {"started": 1}
     row = load(nxt.id)
     assert row.status == "running" and row.runner_ref == f"cloudrun:{EXEC}e-1"
     assert [bid for bid, _ in recording.started] == [nxt.id]
@@ -101,14 +101,14 @@ async def test_finished_starts_next_queued_build(client, make_build, queued_buil
     # a repeat nudge (e.g. a retried request) is harmless: the slot is now held
     r = await client.post(f"/internal/builds/{done.id}/finished",
                           headers={"Authorization": f"Bearer {TOKEN}"})
-    assert r.status_code == 200 and r.json() == {"started": []}
+    assert r.status_code == 200 and r.json() == {"started": 0}
 
 
 async def test_finished_with_live_token_and_nothing_queued(client, make_build, recording):
     b = make_build(status="running", bridge_token_hash=queue.hash_token(TOKEN), started_at=utcnow())
     r = await client.post(f"/internal/builds/{b.id}/finished",
                           headers={"Authorization": f"Bearer {TOKEN}"})
-    assert r.status_code == 200 and r.json() == {"started": []}
+    assert r.status_code == 200 and r.json() == {"started": 0}
     assert load(b.id).status == "running"   # the nudge never ends a build
 
 

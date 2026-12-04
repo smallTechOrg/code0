@@ -196,6 +196,45 @@ class Extractor:
         self.state = ExtractorState(started=resuming)
         self.workspace = workspace  # only for the git-log commit-subject fallback (rule 11)
         self.resume_reason = "Resumed"
+        self.quiet_next_init = False  # the worker already wrote the `resumed` highlight itself
+
+    def seed(self, events: list[dict[str, Any]]) -> None:
+        """Rebuild the milestone state from the build's already-written highlights (resume in a new
+        process), so stage highlights emitted before the interruption are not emitted again."""
+        st = self.state
+        st.started = True
+        for ev in events:
+            kind = ev.get("kind")
+            detail = ev.get("detail") or {}
+            if kind == "commit":
+                st.milestones.add("committed")
+            elif kind == "note" and detail.get("milestone") == "manifest":
+                st.milestones.add("manifest")
+            elif kind == "subagent" and isinstance(detail.get("slice"), int):
+                st.slices = max(st.slices, detail["slice"])
+            elif kind == "progress" and isinstance(detail.get("done"), int):
+                st.todo_done = detail["done"]
+            elif kind == "stage":
+                stage = detail.get("stage")
+                milestone = detail.get("milestone")
+                phase = detail.get("phase") if isinstance(detail.get("phase"), int) else None
+                if stage in (None, "intake", "queued", "verify", "done"):
+                    continue
+                st.stage = stage
+                if milestone:
+                    st.milestones.add(milestone)
+                if milestone == "skeleton_built":
+                    st.phase = max(st.phase, 1)
+                    st.gate_phase = None
+                elif milestone and milestone.startswith("phase_") and phase is not None:
+                    st.phase = max(st.phase, phase + 1)
+                    st.gate_phase = None
+                elif stage == "spec":
+                    st.milestones.add("spec_started")
+                elif stage == "phase" and phase is not None:
+                    st.phase = phase
+                elif stage == "gate":
+                    st.gate_phase = st.phase
 
     # ---- entry point ----------------------------------------------------------------------------
     def feed(self, event: dict[str, Any] | None) -> list[Highlight]:
@@ -218,6 +257,9 @@ class Extractor:
         if not self.state.started:
             self.state.started = True
             return [self._stage("build_started", "Build started", model=event.get("model"))]
+        if self.quiet_next_init:
+            self.quiet_next_init = False
+            return []
         return [Highlight("resumed", clip_title(self.resume_reason), {"model": event.get("model")})]
 
     def _stage(self, stage: str, title: str, **detail: Any) -> Highlight:

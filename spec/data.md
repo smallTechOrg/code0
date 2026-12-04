@@ -54,6 +54,7 @@ Unique (`tenant`, `sub`). Never matched by email.
 | heartbeat_at | timestamptz, nullable | worker liveness, every 30 s |
 | paused_until | timestamptz, nullable | while `paused` |
 | paused_seconds | int | total time spent paused |
+| resume_attempts | int, default 0 | times the dispatcher re-queued the build to resume from its checkpoint after an interruption (max 2, `queue.MAX_RESUMES`; migration `0002_resume_attempts`, slice 2C) |
 | failure_kind | text, nullable | spec/agent.md §8 |
 | failure_reason | text, nullable | the plain-English sentence |
 | output_tail | text, nullable | ≤ 40 readable lines, failed builds only |
@@ -113,13 +114,20 @@ intake ──brief──► queued ──dispatch──► running ◄──► 
 `running`, `waiting`, `paused` hold the tenant's single build slot. Terminal: `succeeded`, `failed`,
 `cancelled`. Every transition writes a `status` event.
 
+Phase 2 (slice 2C) adds one back-edge: `running`/`waiting`/`paused` ──interrupted, checkpoint present,
+`resume_attempts` < 2──► `queued` (status event "Interrupted — resuming from the last checkpoint",
+`resume_attempts` + 1, original `queued_at` kept so it is first in the tenant's queue, pending build cards
+cancelled, open pause accounted). Without a checkpoint, or with the attempts used up, an interruption ends
+in `failed` (`interrupted`) as before. See spec/agent.md §4.6.
+
 ## Storage layout (keys)
 
 | Key | Content | Written |
 |---|---|---|
 | `builds/<id>/stream/<n>.jsonl` | raw stream-json lines, verbatim (local: a single `0.jsonl` appended; cloud: numbered chunks) | worker, every line |
 | `builds/<id>/repo.bundle` | `git bundle create --all` of the workspace | worker, after each commit + at the end |
-| `builds/<id>/state.json` | `{claude_session_id, last_seq, stage, updated_at}` checkpoint | with each bundle |
+| `builds/<id>/state.json` | checkpoint: `{claude_session_id, last_seq, stage, phase, resume_attempts, repairs, transient_retries, head, session_snapshot, cwd, updated_at}` | with each bundle / session snapshot |
+| `builds/<id>/claude-session.tar.gz` | the Claude session transcript only: `<session_id>.jsonl` + `<session_id>/…` (sub-agent transcripts, tool results) from `~/.claude/projects/<encoded cwd>/` — never credentials, settings, memory or other sessions | worker, with a checkpoint whenever the transcript changed (slice 2C) |
 
 Local root: `{CODE0_DATA_DIR}/bucket/`. Workspaces (`{CODE0_DATA_DIR}/workspaces/<id>/`) and extracted
 demos (`{CODE0_DATA_DIR}/demos/<id>/`) are scratch, not storage.

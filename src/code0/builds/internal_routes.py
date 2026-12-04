@@ -7,7 +7,8 @@ which part was wrong.
 
 ``POST /internal/builds/{id}/finished`` also accepts the token of a build that has just ended (its
 hash is kept as ``retired:<sha256>``, see ``queue.retire_token``) for ``FINISHED_WINDOW_S`` after
-``finished_at``; it runs ``Dispatcher.dispatch_next()`` so the next queued build starts at once.
+``finished_at``; it runs ``Dispatcher.dispatch_next()`` so the next queued build starts at once and answers
+``{"started": <count>}`` (never build ids — they may belong to other tenants).
 """
 
 from __future__ import annotations
@@ -130,4 +131,6 @@ def _finished(build_id: str, request: Request):
 
         dispatcher = queue.Dispatcher(get_runner())
     started = dispatcher.dispatch_next()
-    return {"started": started}
+    # Only a count: the dispatcher may have started other tenants' builds, whose ids are not the
+    # caller's business.
+    return {"started": len(started)}

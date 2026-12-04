@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from code0.config import get_settings
-from code0.storage.base import Storage, StorageError, bundle_key, state_key, stream_key
+from code0.storage.base import (Storage, StorageError, bundle_key, session_key, state_key,
+                                stream_key)
 from code0.storage.local import LocalBucket
 
 __all__ = ["Storage", "StorageError", "LocalBucket", "get_storage", "reset_storage",
-           "bundle_key", "state_key", "stream_key"]
+           "bundle_key", "session_key", "state_key", "stream_key"]
 
 _storage: Storage | None = None
 

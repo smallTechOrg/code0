@@ -5,8 +5,14 @@
 1. prepares the workspace (``workspace.prepare``) and starts the heartbeat thread (``heartbeat_at``
    every 30 s; ``cancel_requested`` / terminal status polled every 2 s);
 2. runs ``claude -p`` (``cli.run_stream``) with ``build.md`` (or ``resume_after_limit.md`` with
-   ``--resume`` when the build already has a session id); every stream line goes verbatim to storage,
-   into the readable output tail, through ``limits.detect`` and the highlight ``Extractor``; each
+   ``--resume`` when the build already has a session id). **Resume from checkpoint** (spec/agent.md
+   §4.6): when storage holds a checkpoint (``state.json`` + ``repo.bundle``) the workspace is rebuilt
+   from the bundle, the session transcript snapshot is restored under the new cwd's project dir, a
+   ``resumed`` "Resumed from checkpoint" highlight is written, the highlight extractor is seeded from
+   the build's events, and the CLI runs ``--resume <session_id>`` with ``resume_from_checkpoint.md`` —
+   or, without a usable snapshot, a fresh session with ``build.md`` + ``resume_from_checkpoint.md``
+   (once more as a fresh session if ``--resume`` dies before its ``init``); every stream line goes
+   verbatim to storage, into the readable output tail, through ``limits.detect`` and the highlight ``Extractor``; each
    highlight becomes an event, a ``commit`` highlight triggers a checkpoint;
 3. acts on the outcome:
    - usage limit → status ``paused`` + ``paused`` highlight + ``claude_status`` limited; waits until the
@@ -54,7 +60,7 @@ from code0.db.models import (
 from code0.demos import manifest
 from code0.logging import get_logger
 from code0.storage import Storage, StorageError, get_storage
-from code0.worker import failures, workspace
+from code0.worker import checkpoint, failures, workspace
 from code0.worker.checkpoint import Checkpointer
 from code0.worker.highlights import Extractor, Highlight
 
@@ -80,6 +86,13 @@ class WorkerTerminated(BaseException):
 
 class _Stop(Exception):
     """Cancel requested (or the build was ended by the server) while the worker was waiting."""
+
+
+@dataclass
+class Resume:
+    """What the restore found: the session to ``--resume`` (None → fresh session) + the commit log."""
+    session_id: str | None
+    commits: str
 
 
 @dataclass
@@ -138,6 +151,9 @@ class BuildWorker:
         self._limit: limits.LimitSignal | None = None
         self._transient: limits.LimitSignal | None = None
         self._log_failures = 0
+        self._repairs = 0
+        self._transients = 0
+        self._resume_attempts = 0
 
     # ---- public -------------------------------------------------------------------------------
     def run(self) -> str:
@@ -154,15 +170,18 @@ class BuildWorker:
             return b.status
         self.tenant = b.tenant
         self.session_id = b.claude_session_id
+        self._resume_attempts = b.resume_attempts or 0
         self._start_heartbeat()
         try:
             if not self.token:
                 log.error("worker_no_token", extra={"build_id": self.build_id})
                 return self._fail(FailureKind.internal)
-            self.ws = workspace.prepare(b, self.token, self.settings)
+            resume = self._restore(b)
+            if resume is None:
+                self.ws = workspace.prepare(b, self.token, self.settings)
             self.extractor.workspace = self.ws
             self.checkpointer = Checkpointer(self.ws, self.build_id, self.storage, self._state)
-            return self._loop(b)
+            return self._loop(b, resume)
         except _Stop:
             return self._stopped()
         except WorkerTerminated:
@@ -186,18 +205,64 @@ class BuildWorker:
             if self._hb is not None:
                 self._hb.join(timeout=5)
 
+    # ---- resume from checkpoint (spec/agent.md §4.6) ------------------------------------------------
+    def _restore(self, b: Build) -> Resume | None:
+        """Checkpoint in storage → fresh workspace from the bundle + session snapshot; None otherwise."""
+        state = checkpoint.load_state(self.storage, self.build_id)
+        if state is None:
+            return None
+        ws = workspace.workspace_dir(self.build_id, self.settings)
+        checkpoint.restore_repo(ws, self.storage, self.build_id)
+        self.ws = workspace.prepare(b, self.token, self.settings)
+        sid = state.get("claude_session_id") or b.claude_session_id
+        session_ok = checkpoint.restore_session(self.ws, self.storage, self.build_id, sid)
+        commits = checkpoint.commit_log(self.ws)
+        with session_scope() as s:
+            seen = [events.to_dict(e) for e in events.since(s, self.build_id, 0)]
+        self.extractor = Extractor(resuming=True, workspace=self.ws)
+        self.extractor.seed(seen)
+        self.extractor.quiet_next_init = True
+        self.extractor.resume_reason = "Resumed"
+        n_commits = len([ln for ln in commits.splitlines() if ln and not ln.startswith("(")])
+        self._append(Highlight("resumed", "Resumed from checkpoint",
+                               {"from": "checkpoint", "session": session_ok, "commits": n_commits,
+                                "attempt": self._resume_attempts}))
+        log.info("worker_resumed", extra={"build_id": self.build_id, "session": session_ok,
+                                          "commits": n_commits})
+        return Resume(sid if session_ok else None, commits)
+
     # ---- main loop (spec/agent.md §4.5) -----------------------------------------------------------
-    def _loop(self, b: Build) -> str:
+    def _loop(self, b: Build, resume: Resume | None = None) -> str:
         initial = render_build_prompt(b, self.settings)
-        resume_id = self.session_id
-        if resume_id:
-            self.extractor = Extractor(resuming=True, workspace=self.ws)
-            prompt, kind = prompts.render("resume_after_limit"), "resume"
+        fresh_fallback = False
+        if resume is not None:
+            context = prompts.render("resume_from_checkpoint", build_id=self.build_id,
+                                     commits=resume.commits)
+            initial = f"{initial}\n\n{context}"  # a restart (no session) carries the resume context
+            resume_id = resume.session_id
+            if resume_id:
+                prompt, kind, fresh_fallback = context, "resume", True
+            else:
+                prompt, kind = initial, "build"
         else:
-            prompt, kind = initial, "build"
+            resume_id = self.session_id
+            if resume_id:
+                self.extractor = Extractor(resuming=True, workspace=self.ws)
+                prompt, kind = prompts.render("resume_after_limit"), "resume"
+            else:
+                prompt, kind = initial, "build"
         repairs = transient = fallbacks = 0
         while True:
             out = self._session(prompt, resume_id, kind)
+            if fresh_fallback:
+                fresh_fallback = False
+                if out.kind == "error" and not out.result.init_event:
+                    # `--resume` could not load the restored session: start fresh on the restored repo
+                    log.warning("resume_session_unusable", extra={"build_id": self.build_id})
+                    self._append(Highlight("note", "Couldn't reopen the Claude session — "
+                                                   "continuing in a new one", {"from": "checkpoint"}))
+                    resume_id, prompt, kind = None, initial, "build"
+                    continue
             resume_id = out.result.session_id or self.session_id or resume_id
             if out.kind == "stopped":
                 return self._stopped()
@@ -214,6 +279,7 @@ class BuildWorker:
                 if transient >= MAX_TRANSIENT:
                     return self._fail(FailureKind.transient_exhausted)
                 transient += 1
+                self._transients = transient
                 delay = TRANSIENT_BASE_S * 2 ** transient
                 self._append(Highlight("note", f"Claude's service is busy — retrying in "
                                                f"{max(1, round(delay / 60))} min",
@@ -235,6 +301,7 @@ class BuildWorker:
                     problem, log_tail = v.reason or "the demo check failed", v.log_tail or ""
                 if repairs < MAX_REPAIRS and resume_id:
                     repairs += 1
+                    self._repairs = repairs
                     self._append(Highlight("note", f"Demo check failed — asking the agent to fix it "
                                                    f"({repairs} of {MAX_REPAIRS})",
                                            {"repair": repairs}))
@@ -305,10 +372,11 @@ class BuildWorker:
             else:
                 with session_scope() as s:
                     limits.apply_signal(s, self.tenant, sig, self.settings.tz)
-        for h in self.extractor.feed(ev):
+        highlights = self.extractor.feed(ev)
+        for h in highlights:
             self._append(h)
-            if h.kind == EventKind.commit:
-                self._snapshot()
+        if any(h.kind == EventKind.commit for h in highlights):
+            self._snapshot()  # after the commit's stage highlights, so state.json carries them
         if self.checkpointer is not None and self.checkpointer.due():
             self._snapshot()
 
@@ -326,8 +394,11 @@ class BuildWorker:
 
     def _state(self) -> dict[str, Any]:
         with session_scope() as s:
-            row = s.execute(select(Build.last_seq, Build.stage).where(Build.id == self.build_id)).one()
-        return {"claude_session_id": self.session_id, "last_seq": row.last_seq, "stage": row.stage}
+            row = s.execute(select(Build.last_seq, Build.stage, Build.resume_attempts)
+                            .where(Build.id == self.build_id)).one()
+        return {"claude_session_id": self.session_id, "last_seq": row.last_seq, "stage": row.stage,
+                "phase": self.extractor.state.phase, "resume_attempts": row.resume_attempts,
+                "repairs": self._repairs, "transient_retries": self._transients}
 
     def _snapshot(self, force: bool = False) -> bool:
         assert self.checkpointer is not None

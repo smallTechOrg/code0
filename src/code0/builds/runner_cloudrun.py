@@ -22,7 +22,8 @@ Same protocol as ``LocalRunner`` (``start`` / ``is_alive`` / ``stop``); selected
   (pending/running); completed / failed / cancelled → False; ``NotFound`` (deleted) or a non-cloudrun
   ref → False. A transient API failure that outlasts the retries → **True** (unknown ≠ dead; the
   heartbeat watchdog still fails a truly dead build after 3 min). Results are cached for
-  ``alive_ttl_s`` (finished executions forever) so the 2 s dispatcher tick doesn't hammer the API.
+  ``alive_ttl_s`` (running) / ``finished_ttl_s`` (finished, 5 min) so the 2 s dispatcher tick doesn't
+  hammer the API; the cache is an LRU bounded at ``ALIVE_CACHE_MAX`` executions.
 * **stop(ref)** → ``executions.cancel`` (not awaited). Already finished / not found → no-op; other
   failures are logged, never raised (same contract as ``LocalRunner.stop``).
 * **Credentials:** Application Default Credentials (Cloud Run service account; locally
@@ -40,6 +41,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from code0.config import Settings, get_settings
@@ -55,6 +57,8 @@ TOKEN_SOURCE_ENV = "CODE0_BUILD_TOKEN_SOURCE"
 REQUEST_TIMEOUT_S = 30.0
 RETRY_DEADLINE_S = 60.0
 ALIVE_TTL_S = 10.0
+FINISHED_TTL_S = 300.0
+ALIVE_CACHE_MAX = 256
 _EXEC_RE = re.compile(r"^projects/[^/]+/locations/[^/]+/jobs/[^/]+/executions/[^/]+$")
 
 
@@ -117,14 +121,17 @@ class CloudRunJobRunner:
 
     def __init__(self, settings: Settings | None = None, *, jobs_client: Any = None,
                  executions_client: Any = None, request_timeout_s: float = REQUEST_TIMEOUT_S,
-                 retry_deadline_s: float = RETRY_DEADLINE_S, alive_ttl_s: float = ALIVE_TTL_S):
+                 retry_deadline_s: float = RETRY_DEADLINE_S, alive_ttl_s: float = ALIVE_TTL_S,
+                 finished_ttl_s: float = FINISHED_TTL_S, cache_max: int = ALIVE_CACHE_MAX):
         self._settings = settings
         self._jobs = jobs_client
         self._executions = executions_client
         self.request_timeout_s = request_timeout_s
         self.retry_deadline_s = retry_deadline_s
         self.alive_ttl_s = alive_ttl_s
-        self._alive: dict[str, tuple[bool, float]] = {}
+        self.finished_ttl_s = finished_ttl_s
+        self.cache_max = max(1, cache_max)
+        self._alive: OrderedDict[str, tuple[bool, float]] = OrderedDict()
         self._lock = threading.Lock()
 
     @property
@@ -187,8 +194,12 @@ class CloudRunJobRunner:
         now = time.monotonic()
         with self._lock:
             cached = self._alive.get(name)
-        if cached is not None and (not cached[0] or now - cached[1] < self.alive_ttl_s):
-            return cached[0]
+            if cached is not None:
+                self._alive.move_to_end(name)
+        if cached is not None:
+            ttl = self.alive_ttl_s if cached[0] else self.finished_ttl_s
+            if now - cached[1] < ttl:
+                return cached[0]
         e = _gexc()
         try:
             execution = self._executions_client().get_execution(
@@ -204,6 +215,9 @@ class CloudRunJobRunner:
             alive = execution_running(execution)
         with self._lock:
             self._alive[name] = (alive, now)
+            self._alive.move_to_end(name)
+            while len(self._alive) > self.cache_max:
+                self._alive.popitem(last=False)
         return alive
 
     def stop(self, runner_ref: str) -> None:

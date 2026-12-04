@@ -3,7 +3,8 @@ container entrypoint form) — drives one build (spec/agent.md §4.5).
 
 Started by the runner with the raw per-build bridge token in ``CODE0_BUILD_TOKEN`` (``LocalRunner``),
 or with ``CODE0_BUILD_TOKEN_SOURCE=mint`` and no token (``CloudRunJobRunner``: the worker mints its own,
-see ``code0.worker.token``). SIGTERM/SIGINT raise ``WorkerTerminated`` so the Claude CLI's process group
+see ``code0.worker.token``; a refused mint — build not active, or ``runner_ref`` naming another
+execution — exits 1 without touching the build). SIGTERM/SIGINT raise ``WorkerTerminated`` so the Claude CLI's process group
 is terminated before the worker exits. On a terminal outcome the worker asks the service to dispatch
 the next queued build (``POST /internal/builds/<id>/finished``; best effort).
 """
@@ -45,6 +46,11 @@ def main(argv: list[str] | None = None) -> int:
     token = os.environ.pop("CODE0_BUILD_TOKEN", "")
     if not token and os.environ.pop(TOKEN_SOURCE_ENV, "") == "mint":
         token = mint_build_token(build_id)
+        if not token:
+            # Not ours (another execution holds the build) or not active: leave the build untouched.
+            print(f"refusing to run build {build_id}: not active or held by another execution",
+                  file=sys.stderr)
+            return 1
     status = BuildWorker(build_id, token).run()
     signal.signal(signal.SIGTERM, signal.SIG_DFL)  # the outcome is recorded; a late stop just exits
     notify_finished(build_id, token, status)

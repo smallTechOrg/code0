@@ -105,6 +105,11 @@ def start_server(port: int, env_overrides: dict[str, str | None], data_dir: Path
         "CODE0_INTERNAL_URL": f"http://127.0.0.1:{port}",
         "CODE0_DATA_DIR": str(data_dir), "CODE0_DEV_LOGIN": "1",
     })
+    real_config = env.pop("CODE0_TEST_REAL_CLAUDE_CONFIG_DIR", "")  # undo the per-test isolation
+    if real_config:
+        env["CLAUDE_CONFIG_DIR"] = real_config
+    else:
+        env.pop("CLAUDE_CONFIG_DIR", None)
     for key, value in env_overrides.items():
         if value is None:
             env.pop(key, None)

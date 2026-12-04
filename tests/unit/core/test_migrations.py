@@ -1,4 +1,4 @@
-"""0001_initial is the head and matches the ORM models exactly (no drift)."""
+"""0002_resume_attempts (slice 2C) is the head and matches the ORM models exactly (no drift)."""
 
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
@@ -8,9 +8,15 @@ from code0.db.engine import get_engine
 from code0.db.models import ALL_TABLES, Base
 
 
-def test_head_is_0001_initial():
+def test_head_is_0002_resume_attempts():
     with get_engine().connect() as conn:
-        assert MigrationContext.configure(conn).get_current_revision() == "0001_initial"
+        assert MigrationContext.configure(conn).get_current_revision() == "0002_resume_attempts"
+
+
+def test_resume_attempts_defaults_to_zero_server_side():
+    insp = inspect(get_engine())
+    col = next(c for c in insp.get_columns("builds") if c["name"] == "resume_attempts")
+    assert col["nullable"] is False and "0" in str(col["default"])
 
 
 def test_all_phase1_tables_exist():

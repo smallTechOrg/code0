@@ -221,6 +221,13 @@ def test_worker_resumes_an_existing_session(fake_claude, running_build, h):
     """A build that already has a session id is driven with --resume + the resume prompt."""
     fake_claude.use(h.STREAMS / "build_resume_ok.jsonl")
     b, token = running_build(claude_session_id="fake-session-0001")
+    # the session's transcript exists for the workspace (the fake CLI, like the real one, needs it)
+    from code0.worker import claude_session
+    from code0.worker.workspace import workspace_dir
+
+    transcript = claude_session.project_dir(workspace_dir(b.id)) / "fake-session-0001.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("{}\n")
     assert h.run_worker(b.id, token, verify=h.VerifyStub([(True, None, "")])) == "succeeded"
     (call,) = fake_claude.calls()
     assert "--resume" in call["argv"] and call["stdin"] == RESUME_PROMPT

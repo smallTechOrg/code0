@@ -334,6 +334,62 @@ under `CODE0_BUILD_TOKEN_SOURCE=mint` (CloudRunJobRunner), mints its own (`worke
 terminal outcome it calls `POST /internal/builds/<id>/finished` (best effort, 3 tries, never fails the
 build) so the service dispatches the next queued build even when it was scaled to zero.
 
+### 4.6 Checkpoints and resume from checkpoint (slice 2C)
+
+**Checkpoint contents** (`worker/checkpoint.py`, written after every `commit` highlight — after that
+commit's stage highlights, so the state carries them — at most every 120 s while lines stream if
+something changed, and at the end):
+- `builds/<id>/repo.bundle` — `git bundle create --all` (only when the refs changed);
+- `builds/<id>/claude-session.tar.gz` — the session's transcript only (`worker/claude_session.py`): the
+  CLI keeps it at `<config>/projects/<encoded cwd>/<session_id>.jsonl` plus a sibling `<session_id>/` dir
+  (sub-agent transcripts, tool results); `<config>` = `$CLAUDE_CONFIG_DIR` or `~/.claude`; `<encoded
+  cwd>` = the cwd's real path with every char outside `[A-Za-z0-9]` → `-`. Only those files (regular
+  files, no symlinks) — never `.credentials.json`, `settings*.json`, memory, other sessions or other
+  projects. Written when the transcript changed (size/mtime); best effort (a failed upload only means a
+  later resume starts a fresh session);
+- `builds/<id>/state.json` — `{claude_session_id, last_seq, stage, phase, resume_attempts, repairs,
+  transient_retries, head, session_snapshot, cwd, updated_at}`.
+
+**Who triggers a resume** (`builds/queue.py` dispatcher/watchdog, also `recover()` at service start): a
+build holding a slot whose worker is gone — dead execution / dead local pid, or heartbeat older than 3 min
+(the worker is stopped first) — that has a checkpoint (`state.json` + `repo.bundle`) and
+`resume_attempts < 2` goes back to `queued` with the status highlight "Interrupted — resuming from the
+last checkpoint" (`resume_attempts` + 1; original `queued_at`, so it is first in its tenant's queue;
+pending build cards cancelled; an open pause accounted). The next dispatch ("Resuming the build") starts a
+new worker process / Cloud Run execution and records its `runner_ref` at once. No checkpoint (no commit
+yet), attempts used up, or the checkpoint can't be looked up → `failed interrupted` as before.
+
+**Resume path** (`worker/session.py`, any worker start that finds a checkpoint in storage):
+1. restore the repo into a fresh workspace at the stable per-build path
+   `{CODE0_DATA_DIR}/workspaces/<id>/` (the old directory, if any, is wiped): `git init -b main`, fetch
+   every branch from the bundle, check out `main` — earlier commits intact, uncommitted work gone, no
+   remote; then `workspace.prepare` rewrites `.code0/` (new bridge token) and `.gitignore`;
+2. restore the session snapshot under `<config>/projects/<encoded new cwd>/` (members other than
+   `<session_id>.jsonl` / `<session_id>/…` are refused); the path is stable per build id, and even if
+   the cwd differs the snapshot is unpacked for the *new* cwd, which is where `--resume` looks;
+3. write the `resumed` highlight "Resumed from checkpoint" (detail: `session` restored?, `commits`,
+   `attempt`) and seed the highlight extractor from the build's events (milestones `spec_written`,
+   `skeleton_built`, `phase_N_committed`, `manifest`, current phase, slice/todo counters), so no stage
+   highlight emitted before the interruption is emitted again; the CLI's next `init` adds no second
+   `resumed`;
+4. session restored → `claude -p --resume <session_id>` with `prompts/resume_from_checkpoint.md`;
+   otherwise a fresh session with the build prompt (§4.4) followed by `resume_from_checkpoint.md`. If
+   `--resume` exits before its `init` (the CLI couldn't load the session), it falls back once to that
+   fresh session (`note` "Couldn't reopen the Claude session — continuing in a new one"). From there the
+   normal loop (§4.5) applies.
+
+`prompts/resume_from_checkpoint.md` (vars `build_id`, `commits` = `git log --oneline -n50`): "You were
+interrupted: the machine running this build stopped. code0 restored the repository from the last
+checkpoint, at the last commit — any uncommitted work from before the interruption is gone. Commits so far
+(newest first): {{commits}}. Continue the build from where the harness flow left off. Check git log/status,
+the spec and HANDOFF.md to see which phases are already committed. Do NOT redo committed phases or rewrite
+their commits; pick up with the first unfinished step. All rules from the build instructions still apply
+… finish with CODE0_DONE / CODE0_BLOCKED."
+
+**Token guard:** a Cloud Run worker mints its bridge token only when `builds.runner_ref` is unset or
+names its own execution (`CLOUD_RUN_EXECUTION`; locally `local:<pid>`); otherwise it exits 1 without
+touching the build — a stray duplicate execution can never take over a resumed build.
+
 ## 5. Question round-trip (headless session → UI → answer)
 
 **Decided: mechanism (a) for in-build questions** — an MCP tool `ask_user` served by a **stdio MCP bridge**
@@ -475,7 +531,7 @@ stderr — never thinking blocks).
 | `demo_boot_failed` | verify failed after 2 repairs | "The app was built but wouldn't start as a demo." |
 | `timeout` | active time > `CODE0_BUILD_MAX_HOURS` | "The build took longer than the N-hour limit." |
 | `crashed` | CLI exited without a `result` event | "The Claude session stopped unexpectedly (exit code N)." |
-| `interrupted` | heartbeat older than 3 min while non-terminal (detected by the dispatcher) | "The build machine stopped while working." (Phase 2: auto-resume instead) |
+| `interrupted` | heartbeat older than 3 min, or the worker's process / execution is gone, while non-terminal (detected by the dispatcher) — and no resume possible (no checkpoint, or 2 resume attempts used, §4.6) | "The build machine stopped while working." (Phase 2: with a checkpoint the build is re-queued and resumed instead, §4.6) |
 | `storage_error` | bundle upload failed 3× | "code0 couldn't save the work." |
 | `internal` | any other exception in the worker | "code0 hit an internal error." |
 

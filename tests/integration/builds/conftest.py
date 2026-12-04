@@ -209,6 +209,7 @@ class FakeCloudRun:
         env = {k: v for k, v in os.environ.items() if k != "CODE0_BUILD_TOKEN"}
         env.update({e.name: e.value for e in co.env})
         name = f"{self.JOB}/executions/code0-worker-{len(self.requests):05d}"
+        env["CLOUD_RUN_EXECUTION"] = name.rsplit("/", 1)[1]   # as Cloud Run sets it in the container
         self.procs[name] = subprocess.Popen([sys.executable, str(STUB_WORKER), *args[1:]], env=env,
                                             stdin=subprocess.DEVNULL, start_new_session=True)
         return SimpleNamespace(metadata=SimpleNamespace(name=name, create_time=datetime.now(UTC)))

@@ -182,17 +182,40 @@ def test_is_alive_not_found_is_dead_and_transient_is_unknown_alive():
     assert r.is_alive(f"cloudrun:{EXEC}") is True  # unknown → leave it to the heartbeat watchdog
 
 
-def test_is_alive_caches_running_for_ttl_and_finished_forever():
+def test_is_alive_caches_running_for_ttl_and_finished_for_finished_ttl():
     ex = FakeExecutions(get=running())
-    r = CloudRunJobRunner(settings(), executions_client=ex, alive_ttl_s=60)
+    r = CloudRunJobRunner(settings(), executions_client=ex, alive_ttl_s=60, finished_ttl_s=60)
     assert r.is_alive(f"cloudrun:{EXEC}") and r.is_alive(f"cloudrun:{EXEC}")
     assert len(ex.gets) == 1
     r.alive_ttl_s = 0
     ex.get_result = finished()
     assert r.is_alive(f"cloudrun:{EXEC}") is False
     ex.get_result = running()
-    assert r.is_alive(f"cloudrun:{EXEC}") is False  # a finished execution never comes back
+    assert r.is_alive(f"cloudrun:{EXEC}") is False  # finished result cached within finished_ttl_s
     assert len(ex.gets) == 2
+    r.finished_ttl_s = 0                             # …but not forever: re-checked after it
+    assert r.is_alive(f"cloudrun:{EXEC}") is True
+    assert len(ex.gets) == 3
+
+
+def test_alive_cache_is_a_bounded_lru():
+    ex = FakeExecutions(get=finished())
+    r = CloudRunJobRunner(settings(), executions_client=ex, alive_ttl_s=60, cache_max=3)
+    base = EXEC.rsplit("/", 1)[0]
+    refs = [f"cloudrun:{base}/e-{i}" for i in range(5)]
+    for ref in refs[:3]:
+        r.is_alive(ref)
+    r.is_alive(refs[0])                              # touch e-0 → most recently used
+    for ref in refs[3:]:
+        r.is_alive(ref)
+    assert len(r._alive) == 3
+    assert list(r._alive) == [refs[0][len("cloudrun:"):], refs[3][len("cloudrun:"):],
+                              refs[4][len("cloudrun:"):]]
+    gets = len(ex.gets)
+    r.is_alive(refs[0])                              # still cached
+    assert len(ex.gets) == gets
+    r.is_alive(refs[1])                              # evicted → asks the API again
+    assert len(ex.gets) == gets + 1
 
 
 # ---- stop --------------------------------------------------------------------------------------

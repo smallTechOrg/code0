@@ -31,6 +31,9 @@ FAKE_CLAUDE_BIN = f"{shlex.quote(sys.executable)} {shlex.quote(str(FAKE_CLAUDE))
 TEST_DB_URL = os.environ.get("CODE0_TEST_DATABASE_URL",
                              "postgresql+psycopg://sai@/code0_test?host=/tmp")
 _REAL_CLAUDE_BIN = os.environ.get("CODE0_CLAUDE_BIN", "claude")
+_REAL_CLAUDE_CONFIG_DIR = os.environ.get("CLAUDE_CONFIG_DIR")
+# Remembered for subprocess servers that run the real CLI (tests/e2e/e2e_support.py).
+os.environ.setdefault("CODE0_TEST_REAL_CLAUDE_CONFIG_DIR", _REAL_CLAUDE_CONFIG_DIR or "")
 
 
 def _db_name(url: str) -> str:
@@ -101,6 +104,9 @@ def _isolated(tmp_path, monkeypatch, _database) -> Iterator[None]:
     from code0.storage import reset_storage
 
     monkeypatch.setenv("CODE0_DATA_DIR", str(tmp_path / "data"))
+    # Session snapshots/restores (slice 2C) and the fake CLI's transcripts stay in the test's tmp dir —
+    # never the developer's ~/.claude. Real-CLI tests switch back (``real_claude_bin``).
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
     reset_settings()
     reset_engine()
     reset_storage()
@@ -265,6 +271,10 @@ def real_claude_bin(monkeypatch):
 
     monkeypatch.setenv("CODE0_CLAUDE_BIN", _REAL_CLAUDE_BIN if "fake_claude" not in _REAL_CLAUDE_BIN
                        else "claude")
+    if _REAL_CLAUDE_CONFIG_DIR:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", _REAL_CLAUDE_CONFIG_DIR)
+    else:
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     reset_settings()
     return os.environ["CODE0_CLAUDE_BIN"]
 

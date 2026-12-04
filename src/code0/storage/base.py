@@ -46,3 +46,8 @@ def bundle_key(build_id: str) -> str:
 
 def state_key(build_id: str) -> str:
     return f"builds/{build_id}/state.json"
+
+
+def session_key(build_id: str) -> str:
+    """Snapshot of the build's Claude session transcript (``--resume`` after an interruption)."""
+    return f"builds/{build_id}/claude-session.tar.gz"

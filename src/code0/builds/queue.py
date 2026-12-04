@@ -29,6 +29,14 @@ The worker (slice 1B) gets the raw per-build bridge token in env ``CODE0_BUILD_T
 mints its own (CloudRunJobRunner, ``code0.worker.token``); only its SHA-256 is stored
 (``builds.bridge_token_hash``), prefixed ``retired:`` once the build is terminal (``retire_token``).
 
+**Resume after an interruption (Phase 2, spec/agent.md §4.6):** when the watchdog (or ``recover()``)
+finds a build whose worker is gone (dead execution / stale heartbeat) and storage holds its checkpoint
+(``state.json`` + ``repo.bundle``) and ``resume_attempts < MAX_RESUMES``, the build is not failed: it
+goes back to ``queued`` (its original ``queued_at``, so it is first in the tenant's queue) with the
+status highlight "Interrupted — resuming from the last checkpoint", ``resume_attempts`` + 1, pending
+build cards cancelled and an open pause accounted. The next dispatch starts a new worker, which
+restores the checkpoint. No checkpoint, or attempts used up → ``failed interrupted`` as before.
+
 ``Dispatcher.dispatch_next()`` is what ``POST /internal/builds/<id>/finished`` calls (the worker's
 "I'm done" nudge, so the next build starts even when the service was scaled to zero).
 """
@@ -76,6 +84,8 @@ from .runner import BuildRunner, RunnerError
 log = get_logger("code0.queue")
 
 DISPATCH_INTERVAL_S = 2.0
+MAX_RESUMES = 2             # resume-from-checkpoint attempts per build (spec/agent.md §4.6)
+RESUME_TITLE = "Interrupted — resuming from the last checkpoint"
 HEARTBEAT_STALE_S = 180.0   # spec/agent.md §8 `interrupted`: heartbeat older than 3 min
 CANCEL_GRACE_S = 15.0       # worker's own cancel path (agent.md §4: ≤2 s poll + 5 s CLI grace)
                             # must finish first; module-level so tests monkeypatch it down
@@ -325,11 +335,20 @@ def open_build_question(session: Session, build: Build, data: questions.AskUserI
 class Dispatcher:
     """One build at a time per tenant; worker watchdog; recovery after a server restart."""
 
-    def __init__(self, runner: BuildRunner):
+    def __init__(self, runner: BuildRunner, storage: Any = None):
         self.runner = runner
+        self._storage = storage
         self._cancel_seen: dict[str, float] = {}
         self._task: asyncio.Task | None = None
         self._stopping: asyncio.Event | None = None  # created in start() (inside the loop)
+
+    @property
+    def storage(self):
+        if self._storage is None:
+            from code0.storage import get_storage
+
+            self._storage = get_storage()
+        return self._storage
 
     # -- loop -----------------------------------------------------------------------------------
     async def start(self) -> None:
@@ -366,7 +385,8 @@ class Dispatcher:
 
     # -- recovery -------------------------------------------------------------------------------
     def recover(self) -> list[str]:
-        """At startup: builds holding a slot whose worker is gone → failed ``interrupted``.
+        """At startup: builds holding a slot whose worker is gone → resumed from their checkpoint
+        (re-queued) when possible, else failed ``interrupted``. Returns the ids it acted on.
 
         A worker that survived the restart (own process group) keeps its build; the heartbeat
         watchdog still covers it.
@@ -377,8 +397,7 @@ class Dispatcher:
         failed = []
         for bid, ref in rows:
             if ref is None or not self.runner.is_alive(ref):
-                if self._fail_if_active(bid, FailureKind.interrupted,
-                                        SERVER_FAILURES[FailureKind.interrupted]):
+                if self._interrupted(bid):
                     failed.append(bid)
         if failed:
             log.info("dispatch", extra={"action": "recovered", "interrupted": failed})
@@ -419,12 +438,12 @@ class Dispatcher:
                 continue
             beat = b.heartbeat_at or b.started_at
             if beat is not None and (now - beat).total_seconds() > HEARTBEAT_STALE_S:
-                self._stop_and_fail(b, FailureKind.interrupted,
-                                    SERVER_FAILURES[FailureKind.interrupted])
+                if b.runner_ref:
+                    self.runner.stop(b.runner_ref)
+                self._interrupted(b.id)
                 continue
             if b.runner_ref and not self.runner.is_alive(b.runner_ref):
-                self._fail_if_active(b.id, FailureKind.interrupted,
-                                     SERVER_FAILURES[FailureKind.interrupted])
+                self._interrupted(b.id)
                 continue
             if active[b.id] > settings.build_max_hours * 3600:
                 self._stop_and_fail(b, FailureKind.timeout, timeout_sentence(settings.build_max_hours))
@@ -436,6 +455,48 @@ class Dispatcher:
         if b.runner_ref:
             self.runner.stop(b.runner_ref)
         self._fail_if_active(b.id, kind, reason)
+
+    def _can_resume(self, build_id: str) -> bool:
+        from code0.worker.checkpoint import has_checkpoint
+
+        try:
+            return has_checkpoint(self.storage, build_id)
+        except OSError:  # StorageError included: can't see the checkpoint → don't loop on it
+            log.warning("checkpoint_lookup_failed", extra={"build_id": build_id}, exc_info=True)
+            return False
+
+    def _interrupted(self, build_id: str) -> bool:
+        """The worker is gone: re-queue to resume from the checkpoint, or fail ``interrupted``."""
+        with session_scope() as s:
+            build = s.get(Build, build_id)
+            attempts = build.resume_attempts if build is not None else 0
+        if (attempts or 0) < MAX_RESUMES and self._can_resume(build_id):
+            if self._requeue_for_resume(build_id):
+                return True
+        return self._fail_if_active(build_id, FailureKind.interrupted,
+                                    SERVER_FAILURES[FailureKind.interrupted])
+
+    def _requeue_for_resume(self, build_id: str) -> bool:
+        with session_scope() as s:
+            build = lock_build(s, build_id)
+            if build is None or build.status not in SLOT_STATUSES \
+                    or (build.resume_attempts or 0) >= MAX_RESUMES:
+                return False
+            now = utcnow()
+            if build.status == BuildStatus.paused:
+                build.paused_seconds = (build.paused_seconds or 0) + int(
+                    timers.open_pause_seconds(_pause_events(s, build.id), now))
+                build.paused_until = None
+            build.resume_attempts = (build.resume_attempts or 0) + 1
+            build.queued_at = build.queued_at or now
+            build.heartbeat_at = None
+            questions.cancel_pending(s, build.id)
+            set_status(s, build, BuildStatus.queued, RESUME_TITLE, reason="interrupted",
+                       resume_attempt=build.resume_attempts)
+            attempt = build.resume_attempts
+        log.info("dispatch", extra={"build_id": build_id, "action": "resume_queued",
+                                    "attempt": attempt})
+        return True
 
     def _fail_if_active(self, build_id: str, kind: FailureKind, reason: str) -> bool:
         with session_scope() as s:
@@ -487,7 +548,9 @@ class Dispatcher:
             build.started_at = build.started_at or now
             build.heartbeat_at = now
             build.runner_ref = None
-            set_status(s, build, BuildStatus.running, "Build starting")
+            resuming = (build.resume_attempts or 0) > 0
+            set_status(s, build, BuildStatus.running,
+                       "Resuming the build" if resuming else "Build starting")
             build_id = build.id
         try:
             ref = self.runner.start(build_id, {"CODE0_BUILD_TOKEN": token})
@@ -495,7 +558,10 @@ class Dispatcher:
             log.error("dispatch_failed", extra={"build_id": build_id, "error": str(e)})
             self._fail_if_active(build_id, FailureKind.internal, SERVER_FAILURES[FailureKind.internal])
             return None
+        # Record the execution right away (the worker only mints its token for an unset or matching
+        # runner_ref — worker/token.py).
         with session_scope() as s:
-            s.execute(update(Build).where(Build.id == build_id).values(runner_ref=ref))
+            s.execute(update(Build).where(Build.id == build_id, Build.runner_ref.is_(None))
+                      .values(runner_ref=ref))
         log.info("dispatch", extra={"build_id": build_id, "action": "started", "runner_ref": ref})
         return build_id
