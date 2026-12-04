@@ -9,7 +9,9 @@ which part was wrong.
 hash is kept as ``retired:<sha256>``, see ``queue.retire_token``) for ``FINISHED_WINDOW_S`` after
 ``finished_at``; it runs ``Dispatcher.dispatch_next()`` so the next queued build starts at once and answers
 ``{"started": <count>}`` (never build ids — they may belong to other tenants). Phase 3 (3B): it then
-runs one bounded ``notify.outbox.sweep()`` (≤ 10 s) before answering.
+runs one bounded ``notify.outbox.sweep(build_id=<caller>)`` (≤ 5 s, the calling build's due rows first)
+before answering, so the whole call stays well inside the worker's 10 s client timeout
+(``worker/token.py``).
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ log = get_logger("code0.builds")
 router = APIRouter(prefix="/internal")
 
 FINISHED_WINDOW_S = 3600.0
-NOTIFY_SWEEP_BUDGET_S = 10.0
+NOTIFY_SWEEP_BUDGET_S = 5.0     # < half the worker's 10 s /finished timeout
 
 
 def _supplied_hash(request: Request) -> str:
@@ -122,7 +124,7 @@ def _notify_sweep(build_id: str) -> None:
     """Phase 3 (3B): one bounded notification sweep before answering, so a scaled-to-zero service
     sends the ``succeeded``/``failed`` notification while this request holds CPU. Never fails the call."""
     try:
-        notify_outbox.sweep(budget_s=NOTIFY_SWEEP_BUDGET_S)
+        notify_outbox.sweep(budget_s=NOTIFY_SWEEP_BUDGET_S, build_id=build_id)
     except Exception as exc:  # noqa: BLE001 — notifications never block or fail a build
         log.warning("notify_sweep_failed", extra={"build_id": build_id,
                                                   "error_type": type(exc).__name__})

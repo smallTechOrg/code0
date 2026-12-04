@@ -47,13 +47,15 @@ from code0.db.models import (
 from code0.logging import get_logger
 
 from . import messages
+from . import zer0 as zer0_mod
 from .base import Notification, Notifier, SendResult, get_notifier
 
 log = get_logger("code0.notify")
 
 MAX_ATTEMPTS = 5
 BACKOFF_S = (30, 120, 480, 1800)   # after attempts 1..4
-LEASE_S = 60                       # > the notifier's 10 s timeout
+LEASE_S = 60                       # > the notifier's whole-send cap (zer0.TOTAL_S)
+MIN_SEND_S = 1.0                   # don't start another send with less budget than this left
 ENQUEUE_BUILDS_MAX = 200
 TERMINAL_KINDS = {BuildStatus.succeeded.value: NotificationKind.succeeded.value,
                   BuildStatus.failed.value: NotificationKind.failed.value}
@@ -106,8 +108,9 @@ def _enqueue_build(s: Session, build_id: str) -> int:
     return added
 
 
-def enqueue_new() -> int:
-    """Phase 1 of the sweep; returns the number of new outbox rows."""
+def enqueue_new(deadline: float | None = None) -> int:
+    """Phase 1 of the sweep; returns the number of new outbox rows. Stops early (the next sweep
+    picks the rest up) once the monotonic ``deadline`` has passed."""
     with session_scope() as s:
         ids = list(s.execute(
             select(Build.id).where(Build.notify.is_(True), Build.last_seq > Build.notify_cursor)
@@ -115,9 +118,17 @@ def enqueue_new() -> int:
         ).scalars())
     added = 0
     for build_id in ids:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         with session_scope() as s:
             added += _enqueue_build(s, build_id)
     return added
+
+
+def enqueue_build(build_id: str) -> int:
+    """Enqueue one build's new rows (the ``/finished`` fast path)."""
+    with session_scope() as s:
+        return _enqueue_build(s, build_id)
 
 
 # ---- 2. send ----------------------------------------------------------------------------------------
@@ -158,16 +169,19 @@ def compose(s: Session, row: NotificationRow, build: Build) -> Notification:
                         demo_url=demo_url, deadline_at=deadline)
 
 
-def _claim(notifier: Notifier) -> tuple[Any, Notification | None, str | None] | None:
-    """Claim one due row. → ``(row_id, notification, None)`` to send, ``(row_id, None, status)``
-    when it was closed without sending, or None when nothing is due."""
+def _claim(notifier: Notifier, build_id: str | None = None
+           ) -> tuple[Any, Notification | None, str | None] | None:
+    """Claim one due row (of ``build_id`` only, if given). → ``(row_id, notification, None)`` to
+    send, ``(row_id, None, status)`` when it was closed without sending, or None when nothing is due."""
     with session_scope() as s:
         now = utcnow()
+        stmt = select(NotificationRow).where(
+            NotificationRow.status == NotificationStatus.pending.value,
+            NotificationRow.next_attempt_at <= now)
+        if build_id is not None:
+            stmt = stmt.where(NotificationRow.build_id == build_id)
         row = s.execute(
-            select(NotificationRow)
-            .where(NotificationRow.status == NotificationStatus.pending.value,
-                   NotificationRow.next_attempt_at <= now)
-            .order_by(NotificationRow.next_attempt_at, NotificationRow.created_at)
+            stmt.order_by(NotificationRow.next_attempt_at, NotificationRow.created_at)
             .limit(1).with_for_update(skip_locked=True)
         ).scalar_one_or_none()
         if row is None:
@@ -178,7 +192,17 @@ def _claim(notifier: Notifier) -> tuple[Any, Notification | None, str | None] | 
             row.last_error = "notifier_none" if notifier.name == "none" else "notify_off"
             _log_outcome(row, notifier.name, NotificationStatus.skipped.value, row.last_error)
             return row.id, None, row.status
-        notification = compose(s, row, build)
+        try:
+            with s.begin_nested():   # a failed SQL statement inside compose must not poison s
+                notification = compose(s, row, build)
+        except Exception as exc:  # noqa: BLE001 — one bad row never blocks the others
+            row.status = NotificationStatus.failed.value
+            row.last_error = "compose_error"
+            log.warning("notify_compose_error", extra={
+                "build_id": row.build_id, "event_seq": row.event_seq, "kind": row.kind,
+                "error_type": type(exc).__name__})
+            _log_outcome(row, notifier.name, row.status, row.last_error)
+            return row.id, None, row.status
         row.next_attempt_at = now + timedelta(seconds=LEASE_S)  # lease while we send
         return row.id, notification, None
 
@@ -212,26 +236,50 @@ def _log_outcome(row: NotificationRow, notifier: str, status: str, reason: str |
                               "tenant": row.tenant, "attempts": row.attempts, "reason": reason})
 
 
-def send_due(limit: int = 50, budget_s: float = 10.0, notifier: Notifier | None = None) -> int:
-    """Phase 2 of the sweep; returns the number sent."""
+def _send(notifier: Notifier, n: Notification, left_s: float) -> SendResult:
+    if getattr(notifier, "accepts_max_s", False):
+        return notifier.send(n, max_s=left_s)  # type: ignore[call-arg]
+    return notifier.send(n)
+
+
+def send_due(limit: int = 50, budget_s: float = 10.0, notifier: Notifier | None = None, *,
+             build_id: str | None = None, deadline: float | None = None) -> int:
+    """Phase 2 of the sweep; returns the number sent. ``build_id`` → only that build's rows;
+    ``deadline`` (monotonic) overrides ``budget_s``."""
     notifier = notifier or get_notifier()
-    deadline = time.monotonic() + budget_s
+    deadline = deadline if deadline is not None else time.monotonic() + budget_s
     sent = handled = 0
-    while handled < limit and time.monotonic() < deadline:
-        claimed = _claim(notifier)
+    while handled < limit:
+        left = deadline - time.monotonic()
+        if left <= 0 or (handled and left < MIN_SEND_S):
+            break
+        claimed = _claim(notifier, build_id)
         if claimed is None:
             break
         handled += 1
         row_id, notification, closed = claimed
         if notification is None:
             continue
-        result = notifier.send(notification)
+        result = _send(notifier, notification, max(0.0, deadline - time.monotonic()))
         if _record(row_id, notifier, result) == NotificationStatus.sent.value:
             sent += 1
     return sent
 
 
-def sweep(limit: int = 50, budget_s: float = 10.0) -> int:
-    """Enqueue new outbox rows, then send due ones within ``budget_s``; returns the sent count."""
-    enqueue_new()
-    return send_due(limit=limit, budget_s=budget_s)
+def sweep(limit: int = 50, budget_s: float = 10.0, build_id: str | None = None) -> int:
+    """Enqueue new outbox rows, then send due ones within ``budget_s``; returns the sent count.
+
+    ``build_id`` (optional, the ``/finished`` caller): that build's rows are enqueued and sent first,
+    then the remaining budget goes to everyone else's."""
+    deadline = time.monotonic() + budget_s
+    sent = 0
+    if build_id is not None:
+        enqueue_build(build_id)
+        sent += send_due(limit=limit, notifier=None, build_id=build_id, deadline=deadline)
+        if time.monotonic() >= deadline:
+            return sent
+    enqueue_new(deadline=deadline)
+    return sent + send_due(limit=limit, deadline=deadline)
+
+
+assert zer0_mod.TOTAL_S < LEASE_S, "a send must end before its outbox lease does"

@@ -60,6 +60,18 @@ class SnapshotMissing(PrepareError):
         super().__init__("No demo for this build", "", 404)
 
 
+class CommitNotFound(PrepareError):
+    """(Phase 3) the commit to serve is not in the bundle → the "No demo for this build" page."""
+
+    def __init__(self, ref: str):
+        super().__init__("commit not found", "", 404)
+        self.ref = ref
+
+
+DemoUnavailable = CommitNotFound   # the name spec/architecture.md uses for prepare(ref=) misses
+REF_RE = re.compile(r"^[0-9a-fA-F]{4,40}$")
+
+
 class InstallError(PrepareError):
     def __init__(self, reason: str, log_tail: str):
         super().__init__(reason, log_tail, 503)
@@ -225,8 +237,24 @@ def check_tree(dest: Path) -> str | None:
     return None
 
 
-def extract(build_id: str, storage: Storage, dest: Path) -> None:
-    """Fetch ``repo.bundle`` and check it out into ``dest`` (replaced if present)."""
+def checkout_ref(dest: Path, ref: str) -> str:
+    """Check out commit ``ref`` (a short or full sha) detached in the clone at ``dest``. Returns the
+    full sha. Anything that is not a hex sha, or not a commit in the bundle → CommitNotFound."""
+    if not REF_RE.fullmatch(ref or ""):
+        raise CommitNotFound(ref)
+    rev = _git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=dest)
+    full = rev.stdout.strip()
+    if rev.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", full):
+        raise CommitNotFound(ref)
+    co = _git(["checkout", "--quiet", "--detach", full], cwd=dest)
+    if co.returncode != 0:
+        raise PrepareError("the commit could not be checked out", _tail_text(co.stdout + co.stderr))
+    return full
+
+
+def extract(build_id: str, storage: Storage, dest: Path, ref: str | None = None) -> None:
+    """Fetch ``repo.bundle`` and check it out into ``dest`` (replaced if present): HEAD (``main``),
+    or (Phase 3) commit ``ref`` detached."""
     if not valid_build_id(build_id):
         raise PrepareError("invalid build id", "", 404)
     dest = Path(dest)
@@ -248,7 +276,14 @@ def extract(build_id: str, storage: Storage, dest: Path) -> None:
                 if co.returncode == 0:
                     break
             else:
-                raise PrepareError("the repo snapshot has no HEAD and no main branch", "")
+                if ref is None:
+                    raise PrepareError("the repo snapshot has no HEAD and no main branch", "")
+        if ref is not None:
+            try:
+                checkout_ref(dest, ref)
+            except PrepareError:
+                shutil.rmtree(dest, ignore_errors=True)
+                raise
     finally:
         bundle.unlink(missing_ok=True)
     problem = check_tree(dest)
@@ -275,17 +310,18 @@ def install(dest: Path) -> None:
         raise InstallError("installing the demo's dependencies failed", _file_tail(lp))
 
 
-def prepare(build_id: str, storage: Storage, dest: Path) -> Manifest:
-    """Clone the bundle into ``dest`` and run ``uv sync --frozen``. Raises PrepareError."""
+def prepare(build_id: str, storage: Storage, dest: Path, ref: str | None = None) -> Manifest:
+    """Clone the bundle into ``dest`` (checking out commit ``ref`` detached instead of ``main`` when
+    given) and run ``uv sync --frozen``. Raises PrepareError (CommitNotFound for an unknown ref)."""
     started = time.monotonic()
-    extract(build_id, storage, dest)
+    extract(build_id, storage, dest, ref=ref)
     log_path(dest).unlink(missing_ok=True)
     try:
         manifest = load_manifest(dest)
     except ManifestError as exc:
         raise PrepareError(str(exc), "", 502) from exc
     install(dest)
-    log.info("demo", extra={"build_id": build_id, "action": "prepared", "port": None,
+    log.info("demo", extra={"build_id": build_id, "action": "prepared", "port": None, "ref": ref,
                             "ms": int((time.monotonic() - started) * 1000)})
     return manifest
 

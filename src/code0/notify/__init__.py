@@ -5,8 +5,10 @@
   (``log``: one JSON ``event=notify`` line).
 - ``zer0.py`` — ``Zer0HubNotifier`` (spec/api.md → "Outbound: Zer0 notify").
 - ``messages.py`` — the fixed texts.
-- ``outbox.py`` — ``sweep(limit=50, budget_s=10.0) -> int`` over the ``notifications`` table.
+- ``outbox.py`` — ``sweep(limit=50, budget_s=10.0, build_id=None) -> int`` over the ``notifications``
+  table (``build_id``: that build's rows first).
 - ``loop.py`` — the 5 s sweep loop; ``routes.py`` — prefs + per-build toggle API, lifespan hooks.
 
-``POST /internal/builds/{id}/finished`` also runs one bounded ``outbox.sweep()`` before answering.
+``POST /internal/builds/{id}/finished`` also runs one bounded ``outbox.sweep(budget_s=5, build_id=<caller>)``
+before answering.
 """

@@ -12,6 +12,15 @@ One ``DemoManager`` per app (``app.state.demos``), living in the service's event
 - At most ``CODE0_DEMO_MAX_RUNNING`` demos run or start at once (starting another stops the
   least-recently-hit running one); the reaper stops demos idle for ``CODE0_DEMO_IDLE_MIN``.
 - Stopping kills the process group and deletes the demo directory (demo data is ephemeral).
+
+Phase 3 (3C, partial demos): what a build serves is a *ref* — ``None`` = ``main``, a sha = a partial
+demo of that commit (``demos.partial.demo_ref``). A demo's identity is ``(build_id, ref)``: the state
+records its ref and extracts to ``{data}/demos/<id>`` (main) or ``{data}/demos/<id>@<sha>`` (partial).
+There is still at most one demo per build (one ``/apps/<id>/``), so ``states`` stays keyed by build id.
+A running or broken PARTIAL demo re-asks ``demo_ref`` at most every ``ref_recheck_s``; when the wanted
+ref differs (the retried build succeeded → ``main``, failed again → a newer gated commit, or no demo any
+more) the old process is stopped and the next hit starts the new ref. A ``main`` demo never changes ref
+(a succeeded build is terminal), so it costs no extra query.
 """
 
 from __future__ import annotations
@@ -22,6 +31,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import httpx
 
@@ -34,12 +44,16 @@ log = get_logger("code0.demos")
 
 BROKEN_RETRY_S = 300.0
 START_TIMEOUT_S = 60.0
+REF_RECHECK_S = 2.0
+
+Ref = str | None | Literal[False]   # None = main, sha = partial commit, False = no demo
 
 
 @dataclass
 class DemoState:
     build_id: str
     status: str = "starting"           # starting | running | stopping | stopped | broken
+    ref: str | None = None             # None = main; a sha = partial demo of that commit
     proc: launcher.DemoProcess | None = None
     manifest: Manifest | None = None
     last_hit: float = field(default_factory=time.monotonic)
@@ -48,6 +62,7 @@ class DemoState:
     error_tail: str = ""
     broken_until: float = 0.0
     task: asyncio.Task | None = None
+    ref_checked: float = field(default_factory=time.monotonic)
 
     @property
     def port(self) -> int | None:
@@ -63,23 +78,35 @@ class Lookup:
     log_tail: str = ""
 
 
-def _db_is_ready(build_id: str) -> bool:
+def db_demo_ref(build_id: str) -> Ref:
+    """What ``/apps/<build_id>/`` should serve right now (``demos.partial.demo_ref``)."""
     from code0.db.engine import session_scope
-    from code0.db.models import Build, DemoStatus
+    from code0.db.models import Build
+    from code0.demos import partial
 
     with session_scope() as s:
         build = s.get(Build, build_id)
-        return build is not None and build.demo_status == DemoStatus.ready.value
+        return False if build is None else partial.demo_ref(s, build)
+
+
+def demo_dir_name(build_id: str, ref: str | None) -> str:
+    return build_id if ref is None else f"{build_id}@{ref}"
 
 
 class DemoManager:
     def __init__(self, *, demos_dir: Path, storage: Storage, max_running: int, idle_s: float,
-                 is_ready: Callable[[str], bool] = _db_is_ready):
+                 is_ready: Callable[[str], bool] | None = None,
+                 want_ref: Callable[[str], Ref] | None = None,
+                 ref_recheck_s: float = REF_RECHECK_S):
         self.demos_dir = Path(demos_dir)
         self.storage = storage
         self.max_running = max_running
         self.idle_s = idle_s
-        self.is_ready = is_ready
+        if want_ref is None:
+            # ``is_ready`` (Phase 1/2 callers and tests): ready → main, else no demo
+            want_ref = db_demo_ref if is_ready is None else (lambda b: None if is_ready(b) else False)
+        self.want_ref = want_ref
+        self.ref_recheck_s = ref_recheck_s
         self.states: dict[str, DemoState] = {}
         self.start_count: dict[str, int] = {}
         self._closed = False
@@ -99,8 +126,31 @@ class DemoManager:
 
     # ---- request path ----------------------------------------------------------------------------
 
+    def dir_for(self, st: DemoState) -> Path:
+        return self.demos_dir / demo_dir_name(st.build_id, st.ref)
+
+    async def _ref_changed(self, st: DemoState) -> bool:
+        """For a running/broken partial demo: re-ask what to serve (rate-limited). On a change the
+        old demo is stopped (and forgotten) and True is returned."""
+        now = time.monotonic()
+        if st.ref is None or st.status not in ("running", "broken") or \
+                now - st.ref_checked < self.ref_recheck_s:
+            return False
+        st.ref_checked = now   # set before the await: concurrent hits re-check once
+        want = await asyncio.to_thread(self.want_ref, st.build_id)
+        if want is not False and want == st.ref:
+            return False
+        if self.states.get(st.build_id) is not st or st.status not in ("running", "broken"):
+            return False
+        log.info("demo", extra={"build_id": st.build_id, "action": "ref_changed", "port": st.port,
+                                "ms": 0, "ref": st.ref, "new_ref": want if want is not False else "none"})
+        await self._stop(st)
+        return True
+
     async def lookup(self, build_id: str) -> Lookup:
         st = self.states.get(build_id)
+        if st is not None and await self._ref_changed(st):
+            st = self.states.get(build_id)
         now = time.monotonic()
         if st is not None:
             if st.status == "running":
@@ -115,15 +165,15 @@ class DemoManager:
                 return Lookup("error", st, st.error_status, st.error_reason, st.error_tail)
         if self._closed:
             return Lookup("error", None, 503, "code0 is shutting down")
-        ready = await asyncio.to_thread(self.is_ready, build_id)
-        if not ready:
+        want = await asyncio.to_thread(self.want_ref, build_id)
+        if want is False:
             return Lookup("error", None, 404, "No demo for this build")
         # No await between this re-check and the insert: concurrent first hits start once.
         st = self.states.get(build_id)
         if st is not None and st.status in ("starting", "running", "stopping"):
             st.last_hit = time.monotonic()
             return Lookup("running" if st.status == "running" else "starting", st)
-        st = DemoState(build_id=build_id)
+        st = DemoState(build_id=build_id, ref=want)
         self.states[build_id] = st
         self.start_count[build_id] = self.start_count.get(build_id, 0) + 1
         st.task = asyncio.create_task(self._start(st), name=f"demo-start-{build_id}")
@@ -162,10 +212,14 @@ class DemoManager:
 
     async def _start(self, st: DemoState) -> None:
         t0 = time.monotonic()
-        dest = self.demos_dir / st.build_id
+        dest = self.dir_for(st)
         try:
             await self._evict_for(st)
-            manifest = await asyncio.to_thread(launcher.prepare, st.build_id, self.storage, dest)
+            if st.ref is None:
+                manifest = await asyncio.to_thread(launcher.prepare, st.build_id, self.storage, dest)
+            else:
+                manifest = await asyncio.to_thread(launcher.prepare, st.build_id, self.storage, dest,
+                                                   ref=st.ref)
             if self._closed or self.states.get(st.build_id) is not st:
                 return self._cleanup_dir(dest)
             st.manifest = manifest
@@ -175,7 +229,8 @@ class DemoManager:
                 st.status = "running"
                 st.last_hit = time.monotonic()
                 log.info("demo", extra={"build_id": st.build_id, "action": "started",
-                                        "port": st.port, "ms": int((time.monotonic() - t0) * 1000)})
+                                        "port": st.port, "ref": st.ref,
+                                        "ms": int((time.monotonic() - t0) * 1000)})
                 return
             if self._closed:
                 return
@@ -258,7 +313,7 @@ class DemoManager:
                 await asyncio.to_thread(launcher.stop, st.proc)
                 log.info("demo", extra={"build_id": st.build_id, "action": "stopped",
                                         "port": st.port, "ms": 0, "was": prev})
-            self._cleanup_dir(self.demos_dir / st.build_id)
+            self._cleanup_dir(self.dir_for(st))
         finally:
             st.status = "stopped"
             if self.states.get(st.build_id) is st:

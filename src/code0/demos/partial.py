@@ -1,20 +1,38 @@
 """Partial demos (Phase 3, slice 3C; spec/architecture.md → "Partial demos", spec/data.md → "Partial
 demo").
 
-3A stub with the fixed signatures: ``describe()`` returns ``None`` (no partial demo is offered yet),
-``demo_ref()`` keeps the Phase-2 rule (a ``succeeded`` build with ``demo_status=ready`` serves ``main``,
-anything else has no demo) and ``last_gated_commit()`` is not implemented. 3C replaces all three.
+A failed build — or one being retried and not yet terminal — still serves the last commit that was
+made while the checks were passing ("gated commit") at ``/apps/<id>/``.
+
+- ``last_gated_commit(events)`` is the pure rule: walk the events in ``seq`` order; ``gate_pass`` → ok,
+  ``gate_fail`` → not ok; a ``commit`` with ``detail.sha`` while ok is gated and resets ok. A ``commit``
+  without a (hex) ``detail.sha`` is ignored. The last gated commit wins.
+- ``gated_commit(session, build_id)`` is the same rule as ONE indexed query (``events`` primary key
+  ``(build_id, seq)``): a commit is gated iff the previous relevant event (``gate_pass``/``gate_fail``/
+  ``commit`` with a sha) is a ``gate_pass``. ``tests/integration/demos/test_partial_demo.py`` checks the
+  query against the pure walk on the whole rule table.
+- ``describe()`` is called for every row of ``GET /api/builds`` and inside the notify outbox's
+  transaction, so it runs no query at all unless the build is in a partial-demo status, and then
+  exactly one. No bundle reads, no git: whether the commit really is in the bundle and boots is proven
+  on demand by ``launcher.prepare(ref=…)`` (spec: "No eager verification").
+- ``demo_ref()`` is asked by the demo manager before (re)starting a demo and to notice a ref change.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from code0.db.models import Build, BuildStatus, DemoStatus, Event
+from code0.db.models import TERMINAL_STATUSES, Build, BuildStatus, DemoStatus, Event, EventKind
+
+SHA_RE = re.compile(r"^[0-9a-fA-F]{4,40}$")
+SHA_PG_RE = "^[0-9a-fA-F]{4,40}$"
+COMMIT_PREFIX = "Committed: "
 
 
 @dataclass(frozen=True)
@@ -24,19 +42,90 @@ class GatedCommit:
     seq: int
 
 
-def last_gated_commit(events: Sequence[Event]) -> GatedCommit | None:
-    """The last commit made while the checks were passing (pure walk over events, 3C)."""
-    raise NotImplementedError("demos.partial.last_gated_commit is implemented by slice 3C")
+def _sha(detail: Any) -> str | None:
+    sha = detail.get("sha") if isinstance(detail, dict) else None
+    return sha if isinstance(sha, str) and SHA_RE.fullmatch(sha) else None
+
+
+def subject_of(title: str | None) -> str:
+    """``"Committed: phase-1: grocery MVP"`` → ``"phase-1: grocery MVP"``."""
+    return (title or "").removeprefix(COMMIT_PREFIX).strip()
+
+
+def last_gated_commit(events: Sequence[Any]) -> GatedCommit | None:
+    """The last commit made while the checks were passing (pure walk over events, any order in)."""
+    ok = False
+    last: GatedCommit | None = None
+    for ev in sorted(events, key=lambda e: e.seq):
+        if ev.kind == EventKind.gate_pass:
+            ok = True
+        elif ev.kind == EventKind.gate_fail:
+            ok = False
+        elif ev.kind == EventKind.commit:
+            sha = _sha(ev.detail)
+            if sha is None:
+                continue
+            if ok:
+                last = GatedCommit(sha=sha, subject=subject_of(ev.title), seq=ev.seq)
+            ok = False
+    return last
+
+
+def gated_commit(session: Session, build_id: str) -> GatedCommit | None:
+    """``last_gated_commit`` of the build's events as one indexed query."""
+    sha = Event.detail["sha"]
+    relevant = or_(
+        Event.kind.in_([EventKind.gate_pass.value, EventKind.gate_fail.value]),
+        and_(Event.kind == EventKind.commit.value,
+             func.jsonb_typeof(sha) == "string",
+             Event.detail["sha"].astext.regexp_match(SHA_PG_RE)),
+    )
+    walk = (
+        select(Event.seq, Event.kind, Event.title, Event.detail["sha"].astext.label("sha"),
+               func.lag(Event.kind).over(order_by=Event.seq).label("prev"))
+        .where(Event.build_id == build_id, relevant)
+        .subquery()
+    )
+    row = session.execute(
+        select(walk.c.seq, walk.c.title, walk.c.sha)
+        .where(walk.c.kind == EventKind.commit.value, walk.c.prev == EventKind.gate_pass.value)
+        .order_by(walk.c.seq.desc()).limit(1)
+    ).one_or_none()
+    if row is None:
+        return None
+    return GatedCommit(sha=row.sha, subject=subject_of(row.title), seq=row.seq)
+
+
+def partial_eligible(build: Build) -> bool:
+    """A partial demo may be served: ``failed``, or retrying (``retry_count`` > 0, not terminal),
+    and ``demo_status`` ≠ ``ready``."""
+    if build.demo_status == DemoStatus.ready:
+        return False
+    if build.status == BuildStatus.failed:
+        return True
+    return (build.retry_count or 0) > 0 and build.status not in TERMINAL_STATUSES
+
+
+def demo_url(build_id: str) -> str:
+    return f"/apps/{build_id}/"
 
 
 def describe(session: Session, build: Build) -> dict | None:
-    """``{url, sha, subject}`` when a partial demo is served for ``build``, else None. Stub: None."""
-    return None
+    """``{url, sha, subject}`` when a partial demo is served for ``build``, else None. Cheap: no query
+    unless ``partial_eligible``, then one indexed query."""
+    if not partial_eligible(build):
+        return None
+    gated = gated_commit(session, build.id)
+    if gated is None:
+        return None
+    return {"url": demo_url(build.id), "sha": gated.sha, "subject": gated.subject}
 
 
 def demo_ref(session: Session, build: Build) -> str | None | Literal[False]:
-    """None = serve ``main``; a sha = serve that partial commit; False = no demo.
-    Stub: the Phase-2 rule only (no partial demos)."""
+    """None = serve ``main``; a sha = serve that partial commit; False = no demo."""
     if build.status == BuildStatus.succeeded and build.demo_status == DemoStatus.ready:
         return None
+    if partial_eligible(build):
+        gated = gated_commit(session, build.id)
+        return gated.sha if gated is not None else False
     return False

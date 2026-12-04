@@ -194,3 +194,66 @@ async def test_finished_with_bad_token_sends_nothing(client, zer0_notify, make_b
         queue.finish(s, queue.lock_build(s, b.id), BuildStatus.failed, failure_kind="crashed", reason="x")
     r = await client.post(f"/internal/builds/{b.id}/finished", headers={"Authorization": "Bearer wrong"})
     assert r.status_code == 401 and zer0_notify.requests == []
+
+
+# ---- F3: /finished stays well inside the worker's 10 s timeout ------------------------------------
+
+
+async def test_finished_with_a_slow_zer0_answers_within_budget_and_sends_the_caller_first(
+        client, zer0_notify, make_build, make_user):
+    import time
+
+    from code0.builds import internal_routes
+    from code0.notify import outbox
+    from code0.worker import token as worker_token
+
+    assert internal_routes.NOTIFY_SWEEP_BUDGET_S <= worker_token.NOTIFY_TIMEOUT_S / 2
+    # four older due rows of other builds, each answered after 2 s
+    for i in range(4):
+        u = make_user(email=f"other{i}@smalltech.in")
+        other = make_build(status="running", user=u, notify=True, title=f"Other {i}",
+                           bridge_token_hash=queue.hash_token(f"tok-other-{i}" + "o" * 30))
+        with session_scope() as s:
+            queue.finish(s, queue.lock_build(s, other.id), BuildStatus.failed, failure_kind="crashed",
+                         reason="x")
+    outbox.enqueue_new()
+    with session_scope() as s:
+        from sqlalchemy import update
+
+        s.execute(update(NotificationRow).values(next_attempt_at=utcnow() - timedelta(minutes=5)))
+    user = make_user(email="caller@smalltech.in")
+    b = make_build(status="running", user=user, notify=True, title="Grocery list",
+                   started_at=utcnow() - timedelta(minutes=5), bridge_token_hash=queue.hash_token(TOKEN))
+    with session_scope() as s:
+        queue.finish(s, queue.lock_build(s, b.id), BuildStatus.failed, failure_kind="crashed", reason="x")
+    zer0_notify.delay_s = 2.0
+    t0 = time.monotonic()
+    r = await client.post(f"/internal/builds/{b.id}/finished", headers={"Authorization": f"Bearer {TOKEN}"})
+    elapsed = time.monotonic() - t0
+    assert r.status_code == 200
+    assert elapsed < 7.5, elapsed                     # 5 s budget + bookkeeping, far below 10 s
+    bodies = zer0_notify.bodies()
+    assert bodies[0]["recipient_sub"] == user.sub     # the caller's notification went first
+    assert 1 <= len(bodies) <= 3                      # then only what fit into the budget
+    with session_scope() as s:
+        mine = s.execute(select(NotificationRow).where(NotificationRow.build_id == b.id)).scalar_one()
+        assert mine.status == "sent"
+
+
+async def test_finished_with_a_hanging_zer0_still_answers_in_time(client, zer0_notify, make_build,
+                                                                   make_user):
+    import time
+
+    user = make_user(email="hang@smalltech.in")
+    b = make_build(status="running", user=user, notify=True, title="Grocery list",
+                   bridge_token_hash=queue.hash_token(TOKEN))
+    with session_scope() as s:
+        queue.finish(s, queue.lock_build(s, b.id), BuildStatus.failed, failure_kind="crashed", reason="x")
+    zer0_notify.delay_s = 30.0
+    t0 = time.monotonic()
+    r = await client.post(f"/internal/builds/{b.id}/finished", headers={"Authorization": f"Bearer {TOKEN}"})
+    elapsed = time.monotonic() - t0
+    assert r.status_code == 200 and elapsed < 7.5, elapsed
+    with session_scope() as s:
+        row = s.execute(select(NotificationRow).where(NotificationRow.build_id == b.id)).scalar_one()
+        assert (row.status, row.attempts, row.last_error) == ("pending", 1, "timeout")   # retried later

@@ -4,6 +4,12 @@
 stops every demo subprocess. While a demo starts, HTML requests get the "Starting demo…" page
 (200, ``Refresh: 2``) and other requests 503 ``demo_starting`` with ``Retry-After: 2``. Failures get
 a plain HTML page ("This demo isn't available: …" + log tail).
+
+Phase 3 (3C): what ``/apps/<id>/`` serves is decided by ``demos.partial.demo_ref`` (through the
+manager's ``want_ref``): a ``succeeded`` build with ``demo_status = ready`` serves ``main``; a ``failed``
+build — or one being retried and not yet terminal — serves its last gated commit (partial demo); any
+other build, or one without a gated commit, gets the 404 "No demo for this build" page. When the
+wanted ref changes (e.g. the retried build succeeded) the running partial demo is replaced.
 """
 
 from __future__ import annotations
@@ -17,7 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from code0.config import get_settings
 from code0.demos import launcher, proxy
-from code0.demos.manager import DemoManager, Lookup
+from code0.demos.manager import DemoManager, Lookup, db_demo_ref
 from code0.errors import envelope
 from code0.logging import get_logger
 from code0.storage import get_storage
@@ -32,7 +38,8 @@ _NO_STORE = {"Cache-Control": "no-store"}
 def _new_manager() -> DemoManager:
     s = get_settings()
     return DemoManager(demos_dir=s.data_path / "demos", storage=get_storage(),
-                       max_running=s.demo_max_running, idle_s=s.demo_idle_min * 60)
+                       max_running=s.demo_max_running, idle_s=s.demo_idle_min * 60,
+                       want_ref=db_demo_ref)
 
 
 def get_manager(app: FastAPI) -> DemoManager:

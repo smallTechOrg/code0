@@ -376,3 +376,57 @@ def test_no_token_or_secret_in_logs(zer0_notify, running, caplog, monkeypatch):
         assert secret not in formatted and secret not in caplog.text
     for r in rows():
         assert r.last_error is None or len(r.last_error) <= 60
+
+
+# ---- F1: one row whose message can't be built never blocks the others -------------------------------
+
+
+def test_compose_error_fails_that_row_and_the_sweep_goes_on(zer0_notify, running, monkeypatch, caplog):
+    from sqlalchemy import text
+
+    caplog.set_level(logging.DEBUG)
+    bad, _ = running(email="bad@smalltech.in")
+    good, good_user = running(email="good@smalltech.in")
+    fail(bad.id)
+    fail(good.id)
+    real = outbox.compose
+
+    def compose(s, row, build):
+        if build.id == bad.id:
+            s.execute(text("SELECT 1/0"))     # a real SQL error: the transaction must survive it
+        return real(s, row, build)
+
+    monkeypatch.setattr(outbox, "compose", compose)
+    outbox.enqueue_new()
+    with session_scope() as s:   # the bad row is the oldest due one: it is claimed first
+        s.execute(update(NotificationRow).where(NotificationRow.build_id == bad.id)
+                  .values(next_attempt_at=utcnow() - timedelta(minutes=5)))
+    assert outbox.sweep() == 1
+    [body] = zer0_notify.bodies()
+    assert body["recipient_sub"] == good_user.sub and body["kind"] == "failed"
+    [bad_row] = rows(bad.id)
+    [good_row] = rows(good.id)
+    assert (bad_row.status, bad_row.last_error) == ("failed", "compose_error")
+    assert good_row.status == "sent"
+    assert outbox.sweep() == 0 and len(zer0_notify.requests) == 1   # not retried
+    msgs = [r.getMessage() for r in caplog.records]
+    assert "notify_compose_error" in msgs
+    assert zer0_notify.client_secret not in caplog.text and "1/0" not in caplog.text
+
+
+# ---- F3: sweep(build_id=…) sends the calling build's rows first ------------------------------------
+
+
+def test_sweep_with_build_id_sends_that_build_first(zer0_notify, running):
+    others = [running(email=f"o{i}@smalltech.in")[0] for i in range(3)]
+    mine, me = running(email="me@smalltech.in")
+    for b in others:
+        fail(b.id)
+    outbox.enqueue_new()
+    with session_scope() as s:   # the others are older and due
+        s.execute(update(NotificationRow).values(next_attempt_at=utcnow() - timedelta(minutes=5)))
+    fail(mine.id)
+    assert outbox.sweep(limit=1, budget_s=5, build_id=mine.id) >= 1
+    first = zer0_notify.bodies()[0]
+    assert first["recipient_sub"] == me.sub
+    assert [r.status for r in rows(mine.id)] == ["sent"]

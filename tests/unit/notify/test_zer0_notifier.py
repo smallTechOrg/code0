@@ -129,3 +129,170 @@ def test_zer0_without_secret_refuses_to_start(monkeypatch):
     reset_settings()
     with pytest.raises(ValueError, match="CODE0_NOTIFIER=zer0"):
         get_settings()
+
+
+# ---- F2: a whole send has a wall-clock cap; redirects are never followed ---------------------------
+
+
+class RawServer:
+    """A loopback TCP server answering every connection with ``handler(conn)`` (own thread)."""
+
+    def __init__(self, handler):
+        import threading
+
+        self.handler = handler
+        self.hits: list[bytes] = []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/api/agents/notify"
+
+    def _serve(self):
+        import threading
+
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            threading.Thread(target=self._one, args=(conn,), daemon=True).start()
+
+    def _one(self, conn):
+        with conn:
+            conn.settimeout(5)
+            data = b""
+            try:
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    data += chunk
+                self.hits.append(data)
+                self.handler(conn, self._stop)
+            except OSError:
+                pass
+
+    def close(self):
+        self._stop.set()
+        self.sock.close()
+        self._thread.join(timeout=5)
+
+
+def _drip(prefix: bytes, unit: bytes, every_s: float):
+    def handler(conn, stop):
+        conn.sendall(prefix)
+        while not stop.is_set():
+            conn.sendall(unit)
+            stop.wait(every_s)
+    return handler
+
+
+@pytest.mark.parametrize("prefix,unit", [
+    # headers arrive at once, then the body drips one byte every 0.1 s: each read is "fast"
+    (b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n", b" "),
+    # the status line and headers themselves drip (an endless header)
+    (b"HTTP/1.1 202 Accepted\r\nX-Slow: ", b"a"),
+])
+def test_slow_drip_server_is_cut_off_by_the_total_cap(prefix, unit):
+    import time
+
+    server = RawServer(_drip(prefix, unit, 0.1))
+    try:
+        n = Zer0HubNotifier(server.url, "code0", "x" * 20, timeout_s=10.0, total_s=1.0)
+        t0 = time.monotonic()
+        r = n.send(N)
+        elapsed = time.monotonic() - t0
+    finally:
+        server.close()
+    assert (r.ok, r.permanent, r.reason) == (False, False, "timeout")
+    assert elapsed < 2.5, elapsed      # per-phase timeout is 10 s; the total cap (1 s) wins
+    assert len(server.hits) == 1
+
+
+def test_max_s_lowers_the_cap_for_one_send():
+    import time
+
+    server = RawServer(_drip(b"HTTP/1.1 202 Accepted\r\nX-Slow: ", b"a", 0.1))
+    try:
+        n = Zer0HubNotifier(server.url, "code0", "x" * 20, total_s=30.0)
+        t0 = time.monotonic()
+        r = n.send(N, max_s=0.5)
+        elapsed = time.monotonic() - t0
+    finally:
+        server.close()
+    assert r.reason == "timeout" and elapsed < 2.0
+
+
+def test_total_cap_is_below_the_outbox_lease():
+    from code0.notify import outbox, zer0
+
+    assert zer0.TOTAL_S < outbox.LEASE_S
+    assert Zer0HubNotifier("http://x", "code0", "x" * 20).total_s == zer0.TOTAL_S
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_redirect_is_permanent_and_not_followed(status):
+    target = RawServer(lambda conn, stop: conn.sendall(
+        b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n"
+        b'{"delivered": true}'))
+    location = target.url.encode()
+    redirect = RawServer(lambda conn, stop: conn.sendall(
+        b"HTTP/1.1 " + str(status).encode() + b" Moved\r\nLocation: " + location +
+        b"\r\nContent-Length: 0\r\n\r\n"))
+    secret = "redirect-secret-" + "r" * 20
+    try:
+        r = Zer0HubNotifier(redirect.url, "code0", secret).send(N)
+    finally:
+        redirect.close()
+        target.close()
+    assert (r.ok, r.permanent, r.reason) == (False, True, f"http_{status}")
+    assert len(redirect.hits) == 1 and b"authorization: basic" in redirect.hits[0].lower()
+    assert target.hits == []           # the credentials never reached the redirect target
+
+
+def test_oversized_2xx_body_is_a_bad_response():
+    body = b'{"delivered": true, "pad": "' + b"x" * 70000 + b'"}'
+    server = RawServer(lambda conn, stop: conn.sendall(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+        str(len(body)).encode() + b"\r\n\r\n" + body))
+    try:
+        r = Zer0HubNotifier(server.url, "code0", "x" * 20).send(N)
+    finally:
+        server.close()
+    assert (r.ok, r.permanent, r.reason) == (False, False, "bad_response")
+
+
+def test_deadline_transport_really_routes_through_the_deadline_backend():
+    """``deadline_transport`` swaps httpx's private ``_pool``; if an httpx release renames it, the
+    swap would silently become a no-op and the wall-clock cap would vanish. Fail loudly instead."""
+    import time
+
+    import httpcore
+    import httpx
+
+    from code0.notify.zer0 import _DeadlineBackend, deadline_transport
+
+    transport = deadline_transport(time.monotonic() + 5)
+    pool = transport._pool  # noqa: SLF001
+    assert isinstance(pool, httpcore.ConnectionPool)
+    assert isinstance(pool._network_backend, _DeadlineBackend)  # noqa: SLF001
+
+    # behavioural: an already-expired deadline must stop the request before any byte is sent
+    server = RawServer(lambda conn, stop: conn.sendall(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n"
+        b'{"delivered": true}'))
+    try:
+        with httpx.Client(transport=deadline_transport(time.monotonic() - 1), trust_env=False) as c:
+            with pytest.raises(httpx.ConnectTimeout, match="total send time exceeded"):
+                c.post(server.url, json={})
+    finally:
+        server.close()
+    assert server.hits == []

@@ -6,7 +6,8 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
-    "httpx>=0.27",
+    "httpx>=0.27,<1",
+    "httpcore>=1.0.5,<2",  # notify/zer0.py builds its own httpcore.ConnectionPool
     "pydantic>=2.7",
     "pydantic-settings>=2.4",
     "sqlalchemy>=2.0.30",
