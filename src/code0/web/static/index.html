@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>code0</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar" id="topbar"></header>
+<p class="banner" data-testid="global-error" id="global-error" role="alert" hidden></p>
+<main class="layout">
+  <section class="main-col">
+    <form class="card" data-testid="idea-form" id="idea-form" novalidate hidden>
+      <h2>New build</h2>
+      <label for="idea-input" class="label">What should we build?</label>
+      <textarea id="idea-input" data-testid="idea-input" rows="4" maxlength="4000" placeholder="e.g. a booking page for our meeting rooms" required></textarea>
+      <div class="row between small muted"><span>At least 10 characters.</span><span id="idea-counter" data-testid="idea-counter">0 / 4000</span></div>
+      <fieldset class="scope" data-testid="scope">
+        <legend class="label">How far should code0 go?</legend>
+        <label class="radio"><input type="radio" name="scope" value="phase1" checked data-testid="scope-phase1"> First phase only (recommended)</label>
+        <label class="radio"><input type="radio" name="scope" value="full" data-testid="scope-full"> Keep going through all phases</label>
+      </fieldset>
+      <label class="check"><input type="checkbox" id="skip-intake" data-testid="skip-intake"> Just build it — skip the questions</label>
+      <label class="check stub" aria-disabled="true" data-testid="stub-slack"><input type="checkbox" disabled> Notify me in Slack when it needs me or finishes <span class="chip-stub">Coming in a later phase</span></label>
+      <p class="form-error" id="idea-error" data-testid="idea-error" role="alert" hidden></p>
+      <div class="row"><button type="submit" class="btn btn-primary" id="start-build" data-testid="start-build">Start</button></div>
+    </form>
+    <section class="card" id="viewer-note" data-testid="viewer-note" hidden>
+      <h2>View only</h2>
+      <p class="muted">You can watch every build. Ask a Zer0 admin for editor access to start builds and answer questions.</p>
+    </section>
+    <section class="card">
+      <div class="row between"><h2>Builds</h2><span class="muted small" id="builds-updated"></span></div>
+      <div data-testid="builds-list" id="builds-list" aria-live="polite"><p class="muted">Loading builds…</p></div>
+    </section>
+  </section>
+  <aside class="side-col">
+    <section class="card stub" aria-disabled="true" data-testid="stub-claude-account">
+      <h3>Claude account <span class="chip-stub">Coming in a later phase</span></h3>
+      <p>smallTech owner's Claude Pro</p>
+      <p class="muted small">All builds run on this one account. Changing it will be possible in a later phase.</p>
+    </section>
+    <section class="card">
+      <h3>How it works</h3>
+      <ol class="small steps">
+        <li>Describe your idea in plain words.</li>
+        <li>Answer a few quick questions (or let code0 decide).</li>
+        <li>Watch the build — code0 asks if it needs you.</li>
+        <li>Open the working demo.</li>
+      </ol>
+    </section>
+  </aside>
+</main>
+<script src="/static/app.js"></script>
+<script src="/static/home.js"></script>
+</body>
+</html>

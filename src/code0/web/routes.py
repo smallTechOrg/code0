@@ -1,20 +1,82 @@
-"""Routes for slice 1F — pages /login, /, /b/{id} and /static.
+"""Slice 1F — pages ``/login``, ``/``, ``/b/{id}`` and the zero-build static app under ``/static``.
 
-S0 stub: an empty router plus no-op lifespan hooks. code0.main.create_app includes router,
-calls the optional setup(app) once at app creation (for mounts such as StaticFiles), and
-start(app) / stop(app) (sync or async) from the lifespan. The owning slice replaces this.
+The pages are static HTML shells; all data comes from the JSON API (spec/api.md) via
+``static/app.js`` (CSRF header, 401 → /login redirect) and is rendered with ``textContent`` only —
+no server text ever reaches ``innerHTML``. The only server-side templating is ``/login``: two
+booleans (Zer0 configured, dev login enabled) as ``data-`` attributes on ``<body>``.
+
+Signed-out requests to ``/`` and ``/b/{id}`` get a 302 to ``/login?next=<path>``.
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, FastAPI
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+
+from code0.auth.oidc import is_configured
+from code0.auth.sessions import current_user
+from code0.config import get_settings
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+NO_STORE = {"Cache-Control": "no-store"}
 
 router = APIRouter()
 
 
+def setup(app: FastAPI) -> None:
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
 def start(app: FastAPI) -> None:
-    """Start this slice's background work (no-op in the scaffold)."""
+    """No background work for the pages."""
 
 
 def stop(app: FastAPI) -> None:
-    """Stop this slice's background work (no-op in the scaffold)."""
+    """No background work for the pages."""
+
+
+def _page(name: str) -> str:
+    return (STATIC_DIR / name).read_text(encoding="utf-8")
+
+
+async def _signed_in(request: Request) -> bool:
+    return await run_in_threadpool(current_user, request) is not None
+
+
+def _to_login(path: str) -> RedirectResponse:
+    return RedirectResponse(f"/login?next={quote(path, safe='/')}", status_code=302,
+                            headers=NO_STORE)
+
+
+def render_login() -> str:
+    settings = get_settings()
+    flags = (f'data-zer0="{1 if is_configured(settings) else 0}" '
+             f'data-dev="{1 if settings.dev_login_enabled else 0}"')
+    return _page("login.html").replace('data-zer0="0" data-dev="0"', flags, 1)
+
+
+@router.get("/login", response_class=HTMLResponse)
+async def login_page():
+    return HTMLResponse(render_login(), headers=NO_STORE)
+
+
+@router.get("/", response_class=HTMLResponse)
+async def home_page(request: Request):
+    if not await _signed_in(request):
+        return _to_login("/")
+    return HTMLResponse(_page("index.html"), headers=NO_STORE)
+
+
+@router.get("/b/{build_id}", response_class=HTMLResponse)
+async def build_page(build_id: str, request: Request):
+    if not await _signed_in(request):
+        return _to_login(f"/b/{build_id}")
+    return HTMLResponse(_page("build.html"), headers=NO_STORE)
+
+
+__all__ = ["router", "setup", "start", "stop", "render_login"]

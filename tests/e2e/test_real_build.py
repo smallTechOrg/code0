@@ -1,0 +1,185 @@
+"""Phase 1 gate step 5 (+ step 6 log check) — a REAL build with the real Claude CLI and the installed
+harness, driven over the HTTP API against a live ``python -m code0`` on port 8012.
+
+Skipped unless ``CODE0_REAL_CLAUDE=1`` and ``CODE0_REAL_E2E=1``:
+
+    CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build.py -q -s
+
+The server reads ``.env`` (for the Claude token / harness settings) but uses its own database
+``code0_1f_real_test``, a temp data dir and ``CODE0_INTAKE_MIN_ROUNDS=1 CODE0_INTAKE_MAX_ROUNDS=2``.
+Every question card (intake and in-build) is answered with "let code0 decide".
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+
+import httpx
+import pytest
+
+from e2e_support import db_url, prepare_database, start_server, stop_server
+
+pytestmark = [pytest.mark.real_claude, pytest.mark.real_e2e, pytest.mark.timeout(4 * 3600)]
+
+PORT = 8012
+DB_NAME = "code0_1f_real_test"
+IDEA = "a todo list: an API to add/list/complete todos and one HTML page to use it"
+TIMEOUT_S = 3 * 3600
+POLL_S = 10
+TERMINAL = {"succeeded", "failed", "cancelled"}
+RAW_MARKERS = ('"tool_use"', '"tool_result"', '"parent_tool_use_id"', '"type": "assistant"',
+               '"type":"assistant"', '"thinking"')
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    base = tmp_path_factory.mktemp("real_build")
+    url = db_url(DB_NAME)
+    prepare_database(url)
+    srv = start_server(PORT, {
+        "CODE0_ENV_FILE": None,      # read .env (token, harness) from the project root
+        "CODE0_CLAUDE_BIN": None,    # the real CLI (from .env or the default `claude`)
+        "CODE0_DATABASE_URL": url, "CODE0_INTAKE_MIN_ROUNDS": "1", "CODE0_INTAKE_MAX_ROUNDS": "2",
+    }, data_dir=base / "data", log_path=base / "server.log", timeout=90)
+    print(f"\nserver log: {srv.log_path}\ndata dir:   {srv.data_dir}")
+    yield srv
+    stop_server(srv)
+
+
+def _decide_open_cards(api, build: dict) -> None:
+    for card in build.get("cards", []):
+        if card["status"] == "pending":
+            r = api.post(f"/api/builds/{build['id']}/questions/{card['id']}/answer",
+                         json={"let_code0_decide": True})
+            assert r.status_code in (200, 409), r.text
+            print(f"  answered card {card['source']} round={card['round']} with let_code0_decide")
+
+
+def _wait_terminal(api, build_id: str) -> dict:
+    deadline = time.monotonic() + TIMEOUT_S
+    last = None
+    while True:
+        r = api.get(f"/api/builds/{build_id}")
+        assert r.status_code == 200, r.text
+        build = r.json()
+        _decide_open_cards(api, build)
+        if (build["status"], build["stage"]) != last:
+            last = (build["status"], build["stage"])
+            print(f"  {time.strftime('%H:%M:%S')} status={build['status']} stage={build['stage']}")
+        if build["status"] in TERMINAL:
+            return build
+        if build["status"] == "paused":
+            deadline += POLL_S  # usage-limit pauses extend the budget
+        assert time.monotonic() < deadline, f"build still {build['status']} after {TIMEOUT_S}s"
+        time.sleep(POLL_S)
+
+
+def _events(api, build_id: str) -> list[dict]:
+    out = []
+    with api.client.stream("GET", f"/api/builds/{build_id}/events", params={"since": 0},
+                           timeout=60) as r:
+        assert r.status_code == 200
+        for line in r.iter_lines():
+            if line.startswith("data: "):
+                out.append(json.loads(line[6:]))
+    return out
+
+
+def _get_app(client: httpx.Client, path: str, **kw) -> httpx.Response:
+    """GET under /apps/<id>/, waiting out the on-demand "Starting demo…" phase."""
+    deadline = time.monotonic() + 180
+    while True:
+        r = client.get(path, **kw)
+        starting = r.status_code == 503 or (r.status_code == 200 and "Starting demo" in r.text
+                                             and r.headers.get("refresh"))
+        if not starting or time.monotonic() > deadline:
+            return r
+        time.sleep(2)
+
+
+def _candidate_paths(client: httpx.Client, prefix: str, page_html: str) -> list[str]:
+    """Todo endpoints mentioned by the page (and its scripts) first, then common conventions."""
+    sources = [page_html]
+    for src in re.findall(r"""<script[^>]+src=["']([^"']+)["']""", page_html)[:5]:
+        if src.startswith(("http:", "https:", "//")):
+            continue
+        url = src if src.startswith("/apps/") else prefix + src.lstrip("./").lstrip("/")
+        try:
+            sources.append(client.get(url).text)
+        except httpx.HTTPError:
+            pass
+    found: list[str] = []
+    for text in sources:
+        for m in re.findall(r"""["'`]([./]*[\w\-/]*todos?[\w\-/]*)\/?["'`?]""", text, re.I):
+            path = m.lstrip("./").lstrip("/")
+            if path.startswith(prefix.strip("/")):
+                path = path[len(prefix.strip("/")):].lstrip("/")
+            if path and "{" not in path and path not in found:
+                found.append(path)
+    for path in ("api/todos", "todos", "api/todo", "todo", "api/items", "items", "api/tasks", "tasks"):
+        if path not in found:
+            found.append(path)
+    return found
+
+
+def _round_trip(client: httpx.Client, prefix: str, page_html: str) -> tuple[str, str]:
+    marker = f"buy milk {uuid.uuid4().hex[:8]}"
+    payload = {"title": marker, "text": marker, "name": marker, "content": marker,
+               "description": marker, "task": marker}
+    tried = []
+    for path in _candidate_paths(client, prefix, page_html):
+        url = prefix + path
+        for kind in ("json", "form"):
+            r = (client.post(url, json=payload) if kind == "json" else client.post(url, data=payload))
+            tried.append(f"{kind} POST {url} → {r.status_code}")
+            if r.status_code not in (200, 201):
+                continue
+            listing = _get_app(client, url, headers={"Accept": "application/json"})
+            if listing.status_code == 200 and marker in listing.text:
+                return url, marker
+            listing = _get_app(client, prefix)
+            if marker in listing.text:
+                return url, marker
+    raise AssertionError("no todo add/list round-trip worked:\n" + "\n".join(tried))
+
+
+def test_real_todo_build_end_to_end(server, api_factory):
+    api = api_factory(server.url, "gate@smalltech.in", "editor", "Gate")
+    r = api.post("/api/builds", json={"idea": IDEA, "scope": "phase1"})
+    assert r.status_code == 201, r.text
+    build_id = r.json()["id"]
+    print(f"build {build_id}: {server.url}/b/{build_id}")
+
+    build = _wait_terminal(api, build_id)
+    assert build["status"] == "succeeded", (
+        f"{build['status']}: {build.get('failure_kind')} — {build.get('failure_reason')}\n"
+        f"{build.get('output_tail') or ''}")
+    assert build["brief"], "the intake produced a brief"
+    assert build["demo_url"] == f"/apps/{build_id}/"
+
+    events = _events(api, build_id)
+    kinds = [e["kind"] for e in events]
+    assert "demo_ready" in kinds
+    assert kinds.count("gate_pass") >= 1, kinds
+    assert kinds.count("commit") >= 1, kinds
+
+    # no raw transcript in the build API
+    body = api.get(f"/api/builds/{build_id}").text
+    for marker in RAW_MARKERS:
+        assert marker not in body, marker
+
+    prefix = f"/apps/{build_id}/"
+    with httpx.Client(base_url=server.url, timeout=30, follow_redirects=True) as client:
+        page = _get_app(client, prefix)
+        assert page.status_code == 200, page.text[:500]
+        assert "text/html" in page.headers.get("content-type", "")
+        url, marker = _round_trip(client, prefix, page.text)
+        print(f"  MVP round-trip via {url}: {marker!r} listed back")
+
+    # Phase 1 gate step 6: structured logs for the run
+    log = server.log_text()
+    for event in ("request", "claude_call", "highlight"):
+        assert re.search(rf'"event":\s*"{event}"', log), f"no event={event} log line"

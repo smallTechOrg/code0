@@ -1,0 +1,545 @@
+// Build page: status + timers, stage rail, needs-you cards, brief, highlights timeline (SSE), Q&A
+// history and the result area. All server text goes through textContent (code0.el).
+(function () {
+  "use strict";
+  var c = window.code0, el = c.el;
+  var buildId = decodeURIComponent(window.location.pathname.split("/")[2] || "");
+  var EVENTS_URL = "/api/builds/" + encodeURIComponent(buildId) + "/events";
+
+  var RAIL = [
+    { key: "intake", label: "Questions", stages: ["intake"] },
+    { key: "queued", label: "Queued", stages: ["queued"] },
+    { key: "spec", label: "Spec", stages: ["build_started", "spec"] },
+    { key: "scaffold", label: "Skeleton", stages: ["scaffold"] },
+    { key: "phase", label: "Building", stages: ["phase"] },
+    { key: "gate", label: "Checks", stages: ["gate", "verify"] },
+    { key: "done", label: "Demo", stages: ["done"] },
+  ];
+  var ICONS = {
+    stage: "●", status: "○", progress: "▸", subagent: "◆", gate_pass: "✓", gate_fail: "✗",
+    commit: "⎇", note: "i", intake_round: "?", brief_ready: "≡", needs_you: "!", answered: "✓",
+    assumed: "~", paused: "◷", resumed: "↻", demo_ready: "★", failed: "✗", done: "✓", cancelled: "■",
+  };
+  var QUIET_KINDS = { progress: true, subagent: true, commit: true, gate_pass: true, gate_fail: true };
+
+  var build = null;          // last BuildDetail
+  var fetchedAt = 0;         // Date.now() when `build` was fetched
+  var seen = {};             // seq → true (dedupe across reconnects)
+  var lastSeq = 0;
+  var events = [];           // highlight events in seq order
+  var es = null;
+  var refreshTimer = null;
+  var pollTimer = null;
+  var cardNodes = {};        // card id → {status, node, deadline}
+
+  // ---- data ----------------------------------------------------------------------------------
+  async function load() {
+    try {
+      var b = await c.api("GET", "/api/builds/" + encodeURIComponent(buildId));
+      build = b;
+      fetchedAt = Date.now();
+      render();
+      c.showError("");
+    } catch (e) {
+      if (e.status === 404) {
+        document.getElementById("loading").hidden = true;
+        document.getElementById("not-found").hidden = false;
+        stopAll();
+      } else if (e.status !== 401) {
+        c.showError("Couldn't load the build: " + e.message);
+      }
+    }
+    schedulePoll();
+  }
+
+  function scheduleRefresh() {
+    if (refreshTimer) return;
+    refreshTimer = setTimeout(function () { refreshTimer = null; load(); }, 300);
+  }
+
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    if (build && c.isTerminal(build.status)) return;
+    pollTimer = setTimeout(load, build && build.status === "intake" ? 4000 : 15000);
+  }
+
+  function stopAll() {
+    clearTimeout(pollTimer);
+    if (es) { es.close(); es = null; }
+  }
+
+  // ---- render --------------------------------------------------------------------------------
+  function render() {
+    document.getElementById("loading").hidden = true;
+    document.getElementById("build-root").hidden = false;
+    var title = build.title || "New idea";
+    document.title = title + " — code0";
+    document.getElementById("build-title").textContent = title;
+    var who = (build.created_by && (build.created_by.name || build.created_by.email)) || "someone";
+    document.getElementById("build-meta").textContent =
+      "Started by " + who + " · " + (build.scope === "full" ? "all phases" : "first phase only") +
+      " · created " + c.fmtClock(build.created_at);
+    var st = c.statusInfo(build);
+    var badge = document.getElementById("build-status");
+    badge.className = "badge badge-" + st.tone;
+    badge.textContent = st.text;
+    badge.dataset.status = build.status;
+    var cancel = document.getElementById("cancel-build");
+    cancel.hidden = !(c.isEditor() && !c.isTerminal(build.status));
+    renderTimers();
+    renderRail();
+    renderCards();
+    renderBrief();
+    renderHistory();
+    renderResult();
+  }
+
+  function live() { return build && !c.isTerminal(build.status); }
+  function sinceFetch() { return live() ? Math.max(0, (Date.now() - fetchedAt) / 1000) : 0; }
+
+  function renderTimers() {
+    var t = build.timers || { total_s: 0, active_s: 0, paused_s: 0, stages: [] };
+    var total = document.getElementById("timer-total");
+    var split = document.getElementById("timer-split");
+    if (!build.started_at) {
+      total.textContent = build.status === "cancelled" ? "Not started" : "Not started yet";
+      split.textContent = c.isTerminal(build.status) ? "" : "The clock starts when the build begins";
+      return;
+    }
+    var d = sinceFetch();
+    var paused = build.status === "paused";
+    total.textContent = c.fmtDuration(t.total_s + d);
+    split.textContent = "active " + c.fmtDuration(t.active_s + (paused ? 0 : d)) +
+      " · paused " + c.fmtDuration(t.paused_s + (paused ? d : 0));
+  }
+
+  function railState() {
+    var stages = (build.timers && build.timers.stages) || [];
+    var info = RAIL.map(function (step) {
+      var segs = stages.filter(function (s) { return step.stages.indexOf(s.stage) >= 0; });
+      var open = segs.some(function (s) { return !s.ended_at; });
+      var secs = segs.reduce(function (n, s) { return n + (s.seconds || 0); }, 0);
+      return { step: step, has: segs.length > 0, open: open, secs: secs };
+    });
+    var cur = -1;
+    info.forEach(function (x, i) { if (x.has) cur = i; });
+    return { info: info, cur: cur };
+  }
+
+  function latestProgress() {
+    for (var i = events.length - 1; i >= 0; i--) {
+      if (events[i].kind === "progress" || (events[i].kind === "subagent" && /^Slice \d+/.test(events[i].title))) {
+        return events[i].title;
+      }
+    }
+    return "";
+  }
+
+  function renderRail() {
+    var rail = document.getElementById("stage-rail");
+    c.clear(rail);
+    var rs = railState();
+    var paused = build.status === "paused";
+    var sliced = events.some(function (e) { return e.kind === "subagent" && /^Slice \d+/.test(e.title); });
+    rs.info.forEach(function (x, i) {
+      var cls = "pending", note = "";
+      // slices run inside "Building" even when the agent never names a phase
+      if (i < rs.cur) cls = x.has || (x.step.key === "phase" && sliced) ? "done" : "skipped";
+      else if (i === rs.cur) {
+        if (x.open && live()) cls = paused ? "paused" : "current";
+        else if (build.status === "failed") cls = "failed";
+        else cls = "done";
+      }
+      if (build.status === "succeeded" && x.step.key === "done" && build.demo_url) cls = "done";
+      if (cls === "paused") note = "Paused (usage limit)";
+      else if (x.step.key === "phase" && (cls === "current" || cls === "done")) note = latestProgress();
+      var secs = x.secs + (cls === "current" ? sinceFetch() : 0);
+      var time = x.has ? c.fmtDuration(secs) : (cls === "skipped" ? "—" : "");
+      rail.appendChild(el("li", { class: "rail-step rail-" + cls, testid: "stage-" + x.step.key,
+                                  dataset: { state: cls }, "aria-current": cls === "current" ? "step" : null }, [
+        el("span", { class: "rail-label", text: x.step.label }),
+        el("span", { class: "rail-time", testid: "stage-time-" + x.step.key, text: time }),
+        note ? el("span", { class: "rail-note", text: note }) : null,
+      ]));
+    });
+  }
+
+  // ---- needs-you cards -----------------------------------------------------------------------
+  function openCards() {
+    return (build.cards || []).filter(function (cd) { return cd.status === "pending" || cd.status === "error"; });
+  }
+
+  function renderCards() {
+    var box = document.getElementById("needs-you");
+    var cards = openCards();
+    var keep = {};
+    cards.forEach(function (cd) {
+      keep[cd.id] = true;
+      var existing = cardNodes[cd.id];
+      if (existing && existing.status === cd.status) return;  // keep in-progress selections
+      var node = cardView(cd);
+      if (existing) box.replaceChild(node, existing.node);
+      else box.appendChild(node);
+      cardNodes[cd.id] = { status: cd.status, node: node, deadline: cd.deadline_at };
+    });
+    Object.keys(cardNodes).forEach(function (id) {
+      if (!keep[id]) { cardNodes[id].node.remove(); delete cardNodes[id]; }
+    });
+    box.hidden = cards.length === 0;
+    tickCountdowns();
+  }
+
+  function cardView(cd) {
+    var editor = c.isEditor();
+    var isIntake = cd.source === "intake";
+    var header = isIntake ? "Round " + cd.round + " of the questions" : "The build needs you";
+    var node = el("article", { class: "card needs-card", testid: "needs-you-card",
+                               dataset: { cardId: cd.id, source: cd.source, status: cd.status } });
+    node.appendChild(el("div", { class: "row between wrap" }, [
+      el("h2", { class: "needs-title", text: header }),
+      el("span", { class: "badge badge-amber", text: "Needs you" }),
+    ]));
+    if (cd.status === "error") {
+      node.appendChild(el("p", { class: "form-error", text: "code0 couldn't prepare the next questions." }));
+      if (cd.error) node.appendChild(el("p", { class: "muted small", text: cd.error }));
+      if (editor) {
+        var retry = el("button", { type: "button", class: "btn btn-primary", testid: "intake-retry", text: "Retry" });
+        retry.addEventListener("click", async function () {
+          retry.disabled = true;
+          try {
+            await c.api("POST", "/api/builds/" + encodeURIComponent(buildId) + "/intake/retry");
+            node.appendChild(el("p", { class: "muted small", text: "Trying again…" }));
+            scheduleRefresh();
+          } catch (e) {
+            retry.disabled = false;
+            node.appendChild(el("p", { class: "form-error", text: e.message }));
+          }
+        });
+        node.appendChild(retry);
+      }
+      return node;
+    }
+    if (isIntake && cd.ack) node.appendChild(el("p", { class: "ack", testid: "card-ack", text: cd.ack }));
+    if (!isIntake && cd.context) node.appendChild(el("p", { class: "ack", testid: "card-context", text: cd.context }));
+
+    var qviews = [];
+    (cd.questions || []).forEach(function (q) {
+      var selected = {};
+      var chips = el("div", { class: "chips", role: q.multi ? "group" : "radiogroup", "aria-label": q.text });
+      (q.options || []).forEach(function (opt) {
+        var chip = el("button", {
+          type: "button", class: "chip", testid: "option-chip", "aria-pressed": "false",
+          disabled: !editor, dataset: { question: q.id, label: opt.label },
+        }, [
+          el("span", { class: "chip-label", text: opt.label }),
+          opt.default ? el("span", { class: "chip-suggested", text: "suggested" }) : null,
+          opt.description ? el("span", { class: "chip-desc", text: opt.description }) : null,
+        ]);
+        chip.addEventListener("click", function () {
+          var on = !selected[opt.label];
+          if (!q.multi) {
+            Object.keys(selected).forEach(function (k) { delete selected[k]; });
+            chips.querySelectorAll(".chip").forEach(function (b) { b.setAttribute("aria-pressed", "false"); });
+          }
+          if (on) selected[opt.label] = true; else delete selected[opt.label];
+          chip.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+        chips.appendChild(chip);
+      });
+      var other = el("input", { type: "text", class: "other", maxlength: "500", placeholder: "Other…",
+                                testid: "answer-other", "aria-label": "Other answer for: " + q.text,
+                                disabled: !editor });
+      node.appendChild(el("fieldset", { class: "question", testid: "card-question" }, [
+        el("legend", { class: "q-text", text: q.text }),
+        el("p", { class: "muted small", text: q.multi ? "Pick any that apply." : "Pick one." }),
+        chips, other,
+      ]));
+      qviews.push({ q: q, selected: selected, other: other });
+    });
+
+    if (cd.deadline_at) {
+      node.appendChild(el("p", { class: "muted small countdown", testid: "answer-countdown",
+                                 dataset: { deadline: cd.deadline_at } }));
+    }
+    var err = el("p", { class: "form-error", role: "alert", hidden: true });
+    node.appendChild(err);
+    if (!editor) {
+      node.appendChild(el("p", { class: "muted small", testid: "card-readonly",
+                                 text: "View only — an editor answers these questions." }));
+      return node;
+    }
+    var send = el("button", { type: "button", class: "btn btn-primary", testid: "answer-submit", text: "Send answers" });
+    var decide = el("button", { type: "button", class: "btn", testid: "answer-default", text: "Let code0 decide" });
+    async function submit(body) {
+      send.disabled = decide.disabled = true;
+      err.hidden = true;
+      try {
+        await c.api("POST", "/api/builds/" + encodeURIComponent(buildId) + "/questions/" +
+                    encodeURIComponent(cd.id) + "/answer", body);
+        node.classList.add("sent");
+        node.appendChild(el("p", { class: "muted small", testid: "answer-sent", text: "Thanks — sent." }));
+        scheduleRefresh();
+      } catch (e) {
+        err.textContent = e.status === 409 ? "This card was already answered." : e.message;
+        err.hidden = false;
+        send.disabled = decide.disabled = false;
+        if (e.status === 409) scheduleRefresh();
+      }
+    }
+    send.addEventListener("click", function () {
+      var answers = [], missing = false;
+      qviews.forEach(function (v) {
+        var sel = Object.keys(v.selected);
+        var other = v.other.value.trim();
+        if (!sel.length && !other) missing = true;
+        var a = { question_id: v.q.id, selected: sel };
+        if (other) a.other = other;
+        answers.push(a);
+      });
+      if (missing) {
+        err.textContent = "Pick at least one option for every question (or type your own under “Other…”).";
+        err.hidden = false;
+        return;
+      }
+      submit({ answers: answers });
+    });
+    decide.addEventListener("click", function () { submit({ let_code0_decide: true }); });
+    node.appendChild(el("div", { class: "row" }, [send, decide]));
+    return node;
+  }
+
+  function tickCountdowns() {
+    document.querySelectorAll(".countdown").forEach(function (p) {
+      var dl = p.dataset.deadline;
+      var left = (c.parseTime(dl) - Date.now()) / 1000;
+      p.textContent = "If nobody answers by " + c.fmtClock(dl) + ", code0 will use the suggested answers" +
+        (left > 0 ? " (in " + c.fmtDuration(left) + ")." : " (any moment now).");
+    });
+  }
+
+  // ---- brief / history / result --------------------------------------------------------------
+  function renderBrief() {
+    var box = document.getElementById("brief");
+    var bodyEl = document.getElementById("brief-body");
+    if (!build.brief) { box.hidden = true; return; }
+    box.hidden = false;
+    c.clear(bodyEl);
+    bodyEl.appendChild(el("h3", { testid: "brief-title", text: build.title || "" }));
+    bodyEl.appendChild(el("div", { class: "brief-text", testid: "brief-text", text: build.brief }));
+    if (build.phase1_path) {
+      bodyEl.appendChild(el("p", { class: "phase1" }, [el("strong", { text: "Phase 1 delivers: " }), build.phase1_path]));
+    }
+    if ((build.assumptions || []).length) {
+      bodyEl.appendChild(el("ul", { class: "assumptions", testid: "brief-assumptions" },
+        build.assumptions.map(function (a) { return el("li", { text: "Assumed: " + a }); })));
+    }
+  }
+
+  function renderHistory() {
+    var box = document.getElementById("qa-history");
+    var bodyEl = document.getElementById("qa-body");
+    var done = (build.cards || []).filter(function (cd) { return cd.status === "answered" || cd.status === "assumed"; });
+    box.hidden = done.length === 0;
+    c.clear(bodyEl);
+    done.forEach(function (cd) {
+      var byId = {};
+      (cd.answers || []).forEach(function (a) { byId[a.question_id] = a; });
+      var who = cd.status === "assumed" ? "assumed — nobody answered in time"
+        : (cd.answered_by && cd.answered_by.name ? "answered by " + cd.answered_by.name : "answered");
+      var head = cd.source === "intake" ? "Round " + cd.round : "During the build";
+      var items = (cd.questions || []).map(function (q) {
+        var a = byId[q.id] || {};
+        var chosen = (a.selected || []).slice();
+        if (a.other) chosen.push("Other: " + a.other);
+        return el("li", {}, [
+          el("span", { class: "q-text", text: q.text }), " → ",
+          el("strong", { text: chosen.join(", ") || "(no answer)" }),
+          a.assumed ? el("span", { class: "muted small", text: " (assumed)" }) : null,
+        ]);
+      });
+      bodyEl.appendChild(el("div", { class: "qa-card", testid: "qa-card" }, [
+        el("p", { class: "small muted" }, [el("strong", { text: head }), " · " + who]),
+        el("ul", {}, items),
+      ]));
+    });
+  }
+
+  function cancelledBy() {
+    for (var i = events.length - 1; i >= 0; i--) if (events[i].kind === "cancelled") return events[i].title;
+    return "Cancelled";
+  }
+
+  function failedStage() {
+    for (var i = events.length - 1; i >= 0; i--) {
+      if (events[i].kind === "failed" && events[i].detail && events[i].detail.stage) return events[i].detail.stage;
+    }
+    return build.stage;
+  }
+
+  function renderResult() {
+    var box = document.getElementById("result");
+    c.clear(box);
+    if (build.status === "succeeded") {
+      var panel = el("section", { class: "card result-ok", testid: "result-ok" });
+      panel.appendChild(el("h2", { text: build.demo_url ? "Your demo is ready" : "Build finished" }));
+      var summary = (build.result_summary || "").split("\n")
+        .filter(function (ln) { return !/^\s*CODE0_[A-Z_]+/.test(ln); }).join("\n").trim();
+      if (summary) panel.appendChild(el("p", { class: "brief-text", testid: "result-summary", text: summary }));
+      if (build.demo_url) {
+        var abs = window.location.origin + build.demo_url;
+        var copy = el("button", { type: "button", class: "btn", testid: "copy-demo-link", text: "Copy link" });
+        copy.addEventListener("click", async function () {
+          try { await navigator.clipboard.writeText(abs); copy.textContent = "Copied"; }
+          catch (e) { copy.textContent = abs; }
+        });
+        panel.appendChild(el("div", { class: "row wrap" }, [
+          el("a", { href: build.demo_url, target: "_blank", rel: "noopener", class: "btn btn-primary btn-big",
+                    testid: "demo-link", text: "Open demo" }),
+          copy,
+        ]));
+      }
+      panel.appendChild(el("div", { class: "row wrap stubs" }, [
+        c.stubButton("Export to GitHub", "stub-export-github"),
+        c.stubButton("Download repo", "stub-download-repo"),
+      ]));
+      panel.appendChild(el("div", { class: "iterate stub", "aria-disabled": "true", testid: "stub-iterate" }, [
+        el("label", { class: "label" }, ["Iterate on this build ", c.stubChip()]),
+        el("textarea", { rows: "2", disabled: true, placeholder: "e.g. add a dark mode — coming in a later phase" }),
+        el("button", { type: "button", class: "btn stub", disabled: true, "aria-disabled": "true", text: "Send" }),
+      ]));
+      box.appendChild(panel);
+    } else if (build.status === "failed") {
+      var tail = (build.output_tail || "").split("\n").slice(-40).join("\n");
+      var f = el("section", { class: "card result-failed", testid: "failure" }, [
+        el("h2", { text: "The build failed" }),
+        el("p", { class: "failure-reason", testid: "failure-reason", text: build.failure_reason || "Something went wrong." }),
+        failedStage() ? el("p", { class: "muted small", text: "Stopped during: " + c.stageLabel(failedStage()) }) : null,
+      ]);
+      if (tail.trim()) {
+        f.appendChild(el("h3", { text: "Last output" }));
+        f.appendChild(el("pre", { class: "tail", testid: "output-tail", text: tail }));
+      }
+      f.appendChild(el("div", { class: "row wrap stubs" }, [c.stubButton("Give a hint & retry", "stub-hint-retry")]));
+      box.appendChild(f);
+    } else if (build.status === "cancelled") {
+      box.appendChild(el("section", { class: "card result-cancelled", testid: "cancelled" }, [
+        el("h2", { text: cancelledBy() }),
+      ]));
+    }
+  }
+
+  // ---- timeline ------------------------------------------------------------------------------
+  function timelineRow(ev) {
+    var isGate = ev.kind === "gate_pass";
+    var label = isGate ? "Gate passed" : ev.kind === "gate_fail" ? "Gate failed" : null;
+    var row = el("li", { class: "timeline-item k-" + ev.kind, testid: "timeline-item",
+                         dataset: { kind: ev.kind, seq: String(ev.seq) } }, [
+      el("span", { class: "t-icon", "aria-hidden": "true", text: ICONS[ev.kind] || "•" }),
+      el("span", { class: "t-body" }, [
+        label ? el("span", { class: "t-label", text: label }) : null,
+        el("span", { class: "t-title", text: ev.title }),
+        ev.kind === "progress" && ev.detail && ev.detail.current
+          ? el("span", { class: "muted small", text: " — " + ev.detail.current }) : null,
+      ]),
+      el("time", { class: "t-time muted small", datetime: ev.created_at, title: new Date(ev.created_at).toLocaleString(),
+                   text: c.fmtAgo(ev.created_at) }),
+    ]);
+    if (ev.kind === "demo_ready") {
+      var url = ev.detail && typeof ev.detail.url === "string" && /^\/apps\/[A-Za-z0-9_-]+\/$/.test(ev.detail.url)
+        ? ev.detail.url : "/apps/" + encodeURIComponent(buildId) + "/";
+      row.querySelector(".t-body").appendChild(
+        el("a", { href: url, target: "_blank", rel: "noopener", class: "btn btn-small", testid: "timeline-demo-link",
+                  text: "Open demo" }));
+    }
+    return row;
+  }
+
+  function addEvent(ev) {
+    if (!ev || typeof ev.seq !== "number" || seen[ev.seq]) return;
+    seen[ev.seq] = true;
+    lastSeq = Math.max(lastSeq, ev.seq);
+    events.push(ev);
+    var list = document.getElementById("timeline");
+    var stick = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+    var row = timelineRow(ev);
+    // keep seq order even if an older event arrives late
+    var after = null;
+    for (var n = list.lastElementChild; n; n = n.previousElementSibling) {
+      if (Number(n.dataset.seq) < ev.seq) { after = n; break; }
+    }
+    if (after) after.after(row); else list.prepend(row);
+    document.getElementById("timeline-empty").hidden = true;
+    if (stick) list.scrollTop = list.scrollHeight;
+    if (!QUIET_KINDS[ev.kind]) scheduleRefresh();
+    else if (build) renderRail();
+  }
+
+  function connect() {
+    if (es) es.close();
+    var banner = document.getElementById("reconnecting");
+    es = new EventSource(EVENTS_URL + "?since=" + lastSeq);
+    es.addEventListener("open", function () { banner.hidden = true; });
+    es.addEventListener("highlight", function (msg) {
+      try { addEvent(JSON.parse(msg.data)); } catch (e) { /* ignore a malformed frame */ }
+    });
+    es.addEventListener("error", function () {
+      var finished = build && c.isTerminal(build.status);
+      if (es.readyState === EventSource.CLOSED) {
+        banner.hidden = true;
+        if (!finished) {  // e.g. a proxy hiccup or 5xx: retry from the last seq
+          banner.hidden = false;
+          setTimeout(function () { load().then(function () {
+            if (!(build && c.isTerminal(build.status))) connect(); else banner.hidden = true;
+          }); }, 3000);
+        }
+      } else {
+        banner.hidden = !!finished;
+      }
+    });
+  }
+
+  // ---- clocks --------------------------------------------------------------------------------
+  function tick() {
+    if (!build) return;
+    renderTimers();
+    if (live()) renderRail();
+    tickCountdowns();
+  }
+
+  function tickAgo() {
+    document.querySelectorAll("#timeline time").forEach(function (t) { t.textContent = c.fmtAgo(t.getAttribute("datetime")); });
+  }
+
+  // ---- cancel --------------------------------------------------------------------------------
+  function setupCancel() {
+    var btn = document.getElementById("cancel-build");
+    btn.addEventListener("click", async function () {
+      if (!window.confirm("Cancel this build? code0 will stop working on it.")) return;
+      btn.disabled = true;
+      try {
+        await c.api("POST", "/api/builds/" + encodeURIComponent(buildId) + "/cancel");
+        await load();
+      } catch (e) {
+        c.showError(e.message);
+      }
+      btn.disabled = false;
+    });
+  }
+
+  async function main() {
+    try {
+      await c.boot();
+    } catch (e) {
+      if (e.status !== 401) c.showError("Couldn't load your account: " + e.message);
+      return;
+    }
+    setupCancel();
+    await load();
+    if (!build) return;
+    connect();
+    setInterval(tick, 1000);
+    setInterval(tickAgo, 30000);
+  }
+
+  main();
+})();

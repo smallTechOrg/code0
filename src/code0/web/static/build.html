@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Build — code0</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar" id="topbar"></header>
+<p class="banner" data-testid="reconnecting" id="reconnecting" role="status" hidden>Reconnecting…</p>
+<p class="banner" data-testid="global-error" id="global-error" role="alert" hidden></p>
+<main class="build-page">
+  <p class="muted" id="loading" data-testid="build-loading">Loading the build…</p>
+  <section class="card" id="not-found" data-testid="build-not-found" hidden>
+    <h2>Build not found</h2>
+    <p class="muted">It may belong to another workspace or never existed. <a href="/">Back to all builds</a></p>
+  </section>
+  <div id="build-root" hidden>
+    <section class="card build-head">
+      <div class="row between wrap">
+        <div>
+          <a href="/" class="small">← All builds</a>
+          <h1 id="build-title" data-testid="build-title">New idea</h1>
+          <p class="muted small" id="build-meta"></p>
+        </div>
+        <div class="head-right">
+          <span class="badge" id="build-status" data-testid="build-status"></span>
+          <div class="timer"><span class="timer-total" id="timer-total" data-testid="timer-total">0s</span>
+            <span class="muted small" id="timer-split" data-testid="timer-split"></span></div>
+          <button type="button" class="btn btn-danger" id="cancel-build" data-testid="cancel-build" hidden>Cancel build</button>
+        </div>
+      </div>
+      <ol class="stage-rail" id="stage-rail" data-testid="stage-rail" aria-label="Build stages"></ol>
+    </section>
+    <section id="needs-you" data-testid="needs-you" aria-live="polite"></section>
+    <section id="result" data-testid="result"></section>
+    <details class="card" id="brief" data-testid="brief" open hidden>
+      <summary><h2 class="inline">The brief</h2></summary>
+      <div id="brief-body"></div>
+    </details>
+    <section class="card">
+      <h2>Highlights</h2>
+      <ol class="timeline" id="timeline" data-testid="timeline"></ol>
+      <p class="muted small" id="timeline-empty">Nothing yet — highlights appear here as code0 works.</p>
+    </section>
+    <details class="card" id="qa-history" data-testid="qa-history" hidden>
+      <summary><h2 class="inline">Questions &amp; answers</h2></summary>
+      <div id="qa-body"></div>
+    </details>
+  </div>
+</main>
+<script src="/static/app.js"></script>
+<script src="/static/build.js"></script>
+</body>
+</html>

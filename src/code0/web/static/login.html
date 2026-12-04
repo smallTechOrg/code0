@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — code0</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="login-page" data-zer0="0" data-dev="0">
+<main class="login-card">
+  <h1 class="logo">code0</h1>
+  <p class="tagline">smallTech's build agent — describe an idea, get a working demo.</p>
+  <p class="error-banner" data-testid="login-error" hidden></p>
+  <a class="btn btn-primary btn-wide" data-testid="signin-zer0" id="signin-zer0" href="/auth/zer0/start" hidden>Sign in with Google</a>
+  <p class="muted" data-testid="signin-not-configured" id="signin-not-configured" hidden>Sign-in is not configured</p>
+  <form class="dev-box" method="post" action="/auth/dev" data-testid="dev-login-form" id="dev-login-form" hidden>
+    <h2>DEV SIGN-IN — local only</h2>
+    <p class="muted small">For running code0 on this laptop. Not available in production.</p>
+    <label>Email <input name="email" type="email" required autocomplete="email" data-testid="dev-email" placeholder="you@smalltech.in"></label>
+    <label>Name <input name="name" autocomplete="name" data-testid="dev-name" placeholder="Your name"></label>
+    <label>Role
+      <select name="role" data-testid="dev-role">
+        <option value="viewer">viewer — can watch</option>
+        <option value="editor" selected>editor — can start and answer</option>
+        <option value="admin">admin</option>
+      </select>
+    </label>
+    <input type="hidden" name="next" id="dev-next" value="/">
+    <button type="submit" class="btn" data-testid="dev-submit">Dev sign-in</button>
+  </form>
+</main>
+<script src="/static/login.js"></script>
+</body>
+</html>
