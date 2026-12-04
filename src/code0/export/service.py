@@ -184,7 +184,7 @@ def start_export(session: Session, build: Build, user_id: Any, settings: Setting
         has_code = storage.exists(bundle_key(build.id))
     except (StorageError, OSError):
         log.error("export_bundle_check_failed", extra={"build_id": build.id}, exc_info=True)
-        raise AppError("internal", STORAGE_DOWN, status=503) from None
+        raise AppError("unavailable", STORAGE_DOWN, status=503) from None
     if not has_code:
         raise AppError("conflict", NO_CODE, detail={"reason": "no_code"})
     row = Export(id=uuid.uuid4(), build_id=build.id, root_build_id=root,
@@ -312,6 +312,7 @@ def _export(job: _Job, client: GitHubClient | None, settings: Settings) -> tuple
     work = Path(tmp_root) / f"export-{job.export_id.hex}"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
+    owned: GitHubClient | None = None
     try:
         bundle = work / "repo.bundle"
         try:
@@ -339,6 +340,7 @@ def _export(job: _Job, client: GitHubClient | None, settings: Settings) -> tuple
 
         if client is None:
             client = make_client(settings)
+            owned = client          # we made it, so we close it (its httpx pool) when done
         try:
             info = _resolve_repo(client, settings, job, previous)
         except GitHubError as exc:
@@ -348,7 +350,19 @@ def _export(job: _Job, client: GitHubClient | None, settings: Settings) -> tuple
               max(1.0, deadline - time.monotonic()))
         return info.full_name, info.html_url, sha
     finally:
+        _close_client(owned)
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _close_client(client: object | None) -> None:
+    """Close a client the job made (``HttpGitHubClient`` holds an httpx pool); never raises."""
+    close = getattr(client, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception:  # noqa: BLE001 — closing must never turn a finished export into a failure
+        log.warning("export_client_close_failed", exc_info=True)
 
 
 def _resolve_repo(client: GitHubClient, settings: Settings, job: _Job, previous: str | None):
@@ -416,6 +430,15 @@ def run_git(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float
                           timeout=timeout, check=False, stdin=subprocess.DEVNULL)
 
 
+# GitHub (or the network) being down, as git reports it: a 5xx HTTP status from the remote
+# ("The requested URL returned error: 503"), a DNS/connect failure, or a timeout. Deliberately not a
+# bare " 50" substring, which also matched e.g. "50 objects" or "Writing objects: 50%".
+_UNAVAILABLE_RE = re.compile(
+    r"(?i)(the requested url returned error:\s*5\d\d\b"
+    r"|\bHTTP\s+5\d\d\b"
+    r"|could not resolve|failed to connect|connection (?:timed out|refused|reset)"
+    r"|operation timed out|timed out after)")
+
 _AUTH_RE = re.compile(r"(authorization:\s*)\S+(\s+\S+)?", re.IGNORECASE)
 
 
@@ -466,8 +489,7 @@ def _push(client: GitHubClient, repo: Path, clone_url: str, sha: str, revision: 
     if ("authentication failed" in low or "could not read username" in low or " 401" in low
             or " 403" in low or "permission" in low):
         raise ExportFailed(PUSH_REFUSED_TOKEN)
-    if "could not resolve" in low or "failed to connect" in low or " 50" in low \
-            or "timed out" in low:
+    if _UNAVAILABLE_RE.search(text):
         raise ExportFailed(PUSH_UNAVAILABLE)
     raise ExportFailed(PUSH_FAILED)
 

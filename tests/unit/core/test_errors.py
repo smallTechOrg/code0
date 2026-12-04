@@ -19,3 +19,11 @@ async def test_unknown_path_is_still_404_not_found(client):
 def test_every_code_has_its_status():
     assert STATUS_CODES["method_not_allowed"] == 405
     assert STATUS_CODES["not_found"] == 404
+    assert STATUS_CODES["unavailable"] == 503
+
+
+def test_unavailable_defaults_to_503_and_explicit_status_still_wins():
+    from code0.errors import AppError
+    assert AppError("unavailable", "x").status == 503
+    assert AppError("unavailable", "x", status=503).status == 503
+    assert AppError("internal", "x", status=503).status == 503

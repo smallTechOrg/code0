@@ -107,3 +107,58 @@ def test_parse_ls_tree_keeps_only_safe_regular_files():
     assert [(e.path, e.mode, e.size) for e in entries] == [
         ("code0.json", "100644", 12), ("run.sh", "100755", 5), ("src/.code0/kept.txt", "100644", 3)]
     assert skipped == 6
+
+
+# ---- 4F follow-ups from the 4E audit ------------------------------------------------------------
+
+
+class _Out:
+    def __init__(self, stdout: str = "", stderr: str = "", returncode: int = 1):
+        self.stdout, self.stderr, self.returncode = stdout, stderr, returncode
+
+
+class _Client:
+    def push_env(self) -> dict[str, str]:
+        return {}
+
+
+def _push_with(monkeypatch, tmp_path, settings, stderr: str) -> str:
+    monkeypatch.setattr(service, "run_git", lambda *a, **k: _Out(stderr=stderr))
+    with pytest.raises(service.ExportFailed) as exc:
+        service._push(_Client(), tmp_path, "https://x/r.git", "a" * 40, 1, tmp_path, settings, 5)
+    return exc.value.message
+
+
+@pytest.mark.parametrize("stderr,expected", [
+    # a 5xx HTTP status from the remote → "unavailable"
+    ("error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502\n"
+     "fatal: the remote end hung up unexpectedly", service.PUSH_UNAVAILABLE),
+    ("fatal: unable to access 'https://x/r.git/': The requested URL returned error: 503",
+     service.PUSH_UNAVAILABLE),
+    ("fatal: unable to access 'https://x/': Could not resolve host: x", service.PUSH_UNAVAILABLE),
+    ("fatal: unable to access 'https://x/': Failed to connect to x port 443", service.PUSH_UNAVAILABLE),
+    # progress counters that merely contain " 50" are NOT an outage (the old substring check said so)
+    ("Enumerating objects: 50, done.\nWriting objects:  50% (25/50)\nerror: some odd failure",
+     service.PUSH_FAILED),
+    ("error: pack-objects died of signal 9 after 50 objects", service.PUSH_FAILED),
+    ("fatal: unable to access 'https://x/': The requested URL returned error: 404", service.PUSH_FAILED),
+    # the other classes are unchanged
+    ("fatal: Authentication failed for 'https://x/'", service.PUSH_REFUSED_TOKEN),
+    (" ! [rejected]        main -> main (fetch first)", service.PUSH_REJECTED),
+])
+def test_push_failure_classification_is_precise(monkeypatch, tmp_path, settings, stderr, expected):
+    assert _push_with(monkeypatch, tmp_path, settings, stderr) == expected
+
+
+def test_close_client_closes_and_never_raises():
+    calls = []
+
+    class Closable:
+        def close(self):
+            calls.append("closed")
+            raise RuntimeError("pool already gone")
+
+    service._close_client(Closable())       # must not raise
+    service._close_client(object())         # no close() → ignored
+    service._close_client(None)
+    assert calls == ["closed"]

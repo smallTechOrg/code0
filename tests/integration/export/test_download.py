@@ -225,6 +225,7 @@ async def test_concurrent_download_cap(client, sign_in_tenant, lineage, monkeypa
     try:
         resp = await _get(client, viewer, r1.build.id)
         assert resp.status_code == 503
+        assert resp.json()["error"]["code"] == "unavailable"   # code and status agree
         assert resp.json()["error"]["message"].startswith("Too many downloads")
     finally:
         for _ in held:

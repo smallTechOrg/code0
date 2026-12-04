@@ -127,7 +127,7 @@ def prepare(build: Build, storage, settings: Settings | None = None) -> Prepared
     """Fetch + clone the bundle and list HEAD. Raises ``AppError`` (404 / 409 / 503)."""
     settings = settings or get_settings()
     if not _slots.acquire(blocking=False):
-        raise AppError("internal", BUSY, status=503, detail={"reason": "busy"})
+        raise AppError("unavailable", BUSY, status=503, detail={"reason": "busy"})
     tmp_root = settings.data_path / "tmp"
     work = tmp_root / f"download-{uuid.uuid4().hex}"
     ok = False
@@ -138,7 +138,7 @@ def prepare(build: Build, storage, settings: Settings | None = None) -> Prepared
             found = build.status != "intake" and storage.get_file(bundle_key(build.id), bundle)
         except (StorageError, OSError):
             log.error("download_bundle_fetch_failed", extra={"build_id": build.id}, exc_info=True)
-            raise AppError("internal", STORAGE_DOWN, status=503) from None
+            raise AppError("unavailable", STORAGE_DOWN, status=503) from None
         if not found:
             raise AppError("not_found", NO_CODE)
         repo = work / "repo.git"
@@ -147,7 +147,7 @@ def prepare(build: Build, storage, settings: Settings | None = None) -> Prepared
             out = run_git(["git", "clone", "--bare", "--quiet", "--no-hardlinks", str(bundle),
                            str(repo)], cwd=work, env=env, timeout=CLONE_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            raise AppError("internal", BROKEN, status=503) from None
+            raise AppError("unavailable", BROKEN, status=503) from None
         bundle.unlink(missing_ok=True)
         if out.returncode != 0:
             log.warning("download_clone_failed", extra={"build_id": build.id})

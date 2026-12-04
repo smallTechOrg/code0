@@ -70,7 +70,12 @@ def get_export(build_id: str, export_id: str, user: CurrentUser = Depends(requir
         raise AppError("not_found", "Export not found.") from None
     with session_scope() as s:
         build = _load(s, user, build_id)
+        # A crashed export must not read "pending" forever: expire this lineage's stale rows first.
+        service.expire_stale(s, build.root_build_id or build.id)
+        s.flush()
         row = s.get(Export, eid)
+        if row is not None:
+            s.refresh(row)
         if row is None or row.root_build_id != (build.root_build_id or build.id):
             raise AppError("not_found", "Export not found.")
         return export_out(row)
@@ -93,11 +98,19 @@ def download_zip(build_id: str, user: CurrentUser = Depends(require_viewer)):
 
 
 def start(app: FastAPI) -> None:
-    """Remove temp clones a crash left behind; stale pending/running exports are expired lazily."""
+    """Remove temp clones a crash left behind, and fail the exports a crashed process left
+    pending/running (older than ``service.STALE_AFTER``) so they don't read "pending" forever."""
     try:
         download.cleanup_stale()
     except OSError:
         log.warning("export_tmp_cleanup_failed", exc_info=True)
+    try:
+        with session_scope() as s:
+            expired = service.expire_stale(s)
+        if expired:
+            log.info("export_stale_expired", extra={"count": expired})
+    except Exception:  # noqa: BLE001 — a DB hiccup at boot must not stop the service starting
+        log.warning("export_stale_expire_failed", exc_info=True)
 
 
 def stop(app: FastAPI) -> None:

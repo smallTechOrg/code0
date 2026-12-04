@@ -361,6 +361,90 @@ async def test_stale_running_export_is_expired_and_the_lineage_unblocked(
     assert stale[0].finished_at is not None
 
 
+async def test_get_export_expires_a_stale_pending_row(client, sign_in_tenant, lineage, github_on):
+    """4E audit follow-up: a crashed export must not read "pending" forever — GET expires it."""
+    editor = sign_in_tenant("editor")
+    r1 = lineage.root()
+    stale_id = uuid.uuid4()
+    fresh_id = uuid.uuid4()
+    other = lineage.root(title="Other")
+    with session_scope() as s:
+        s.add(Export(id=stale_id, build_id=r1.build.id, root_build_id=r1.build.id, status="pending",
+                     created_by=editor.user_id,
+                     created_at=utcnow() - service.STALE_AFTER - timedelta(minutes=1)))
+        s.add(Export(id=fresh_id, build_id=other.build.id, root_build_id=other.build.id,
+                     status="running", created_by=editor.user_id, created_at=utcnow()))
+    resp = await client.get(f"/api/builds/{r1.build.id}/exports/{stale_id}", headers=editor.h)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert (body["status"], body["error"]) == ("failed", "The export was interrupted. Try again.")
+    assert body["finished_at"] is not None
+    fresh = await client.get(f"/api/builds/{other.build.id}/exports/{fresh_id}", headers=editor.h)
+    assert fresh.json()["status"] == "running"     # a young running export is left alone
+
+
+def test_service_start_expires_stale_exports(sign_in_tenant, lineage):
+    """4E audit follow-up: at service start every stale pending/running export becomes failed."""
+    from code0.export import routes
+
+    editor = sign_in_tenant("editor")
+    r1 = lineage.root()
+    r2 = lineage.root(title="Second")
+    with session_scope() as s:
+        s.add(Export(build_id=r1.build.id, root_build_id=r1.build.id, status="running",
+                     created_by=editor.user_id,
+                     created_at=utcnow() - service.STALE_AFTER - timedelta(minutes=5)))
+        s.add(Export(build_id=r2.build.id, root_build_id=r2.build.id, status="pending",
+                     created_by=editor.user_id, created_at=utcnow()))
+    routes.start(None)
+    by_root = {r.root_build_id: r for r in _rows()}
+    assert (by_root[r1.build.id].status, by_root[r1.build.id].error) == (
+        "failed", "The export was interrupted. Try again.")
+    assert by_root[r2.build.id].status == "pending"
+
+
+async def test_job_closes_the_http_github_client(client, sign_in_tenant, lineage, github_on,
+                                                 wait_export, monkeypatch):
+    """4E audit follow-up: the job closes the ``HttpGitHubClient`` it made, success or failure."""
+    from code0.export import github
+
+    closed = []
+    original = github.HttpGitHubClient.close
+
+    def recording_close(self):
+        closed.append(self)
+        original(self)
+
+    monkeypatch.setattr(github.HttpGitHubClient, "close", recording_close)
+    editor = sign_in_tenant("editor")
+    r1 = lineage.root()
+    ex = (await _export(client, editor, r1.build.id)).json()["export"]
+    assert (await wait_export(r1.build.id, ex["id"], editor))["status"] == "done"
+    assert len(closed) == 1
+    github_on.token = "a-different-token"          # a failing job closes it too
+    r2 = lineage.root(title="Again")
+    ex = (await _export(client, editor, r2.build.id)).json()["export"]
+    assert (await wait_export(r2.build.id, ex["id"], editor))["status"] == "failed"
+    assert len(closed) == 2
+
+
+async def test_storage_down_is_503_unavailable(client, sign_in_tenant, lineage, github_on,
+                                               monkeypatch):
+    """4E audit follow-up: 503s carry the ``unavailable`` code, not ``internal``."""
+    from code0.storage import StorageError
+    from code0.storage.local import LocalBucket
+
+    def boom(self, key):
+        raise StorageError("down")
+
+    editor = sign_in_tenant("editor")
+    r1 = lineage.root()
+    monkeypatch.setattr(LocalBucket, "exists", boom)
+    resp = await _export(client, editor, r1.build.id)
+    assert resp.status_code == 503
+    assert resp.json()["error"]["code"] == "unavailable"
+
+
 async def test_concurrent_requests_make_one_export(client, sign_in_tenant, lineage, github_on):
     import asyncio
 
