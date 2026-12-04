@@ -54,6 +54,7 @@ from code0.db.models import (
     utcnow,
 )
 from code0.logging import get_logger
+from code0.usertext import USER_TAG_RE, strip_user_tags
 
 from .schema import (
     MUST_BRIEF_DECIDE,
@@ -93,7 +94,7 @@ _AUTH_RE = re.compile(r"(?i)(invalid api key|please run /login|not logged in|"
 # ---- pure helpers --------------------------------------------------------------------------------
 
 
-_USER_TAG_RE = re.compile(r"(?i)<\s*/?\s*user[\s_-]*text\b[^>]*>")
+_USER_TAG_RE = USER_TAG_RE   # shared with hint & retry (code0/usertext.py)
 
 
 def user_text(text: str) -> str:
@@ -105,7 +106,9 @@ def user_text(text: str) -> str:
 
 
 def clean_user_text(text: str) -> str:
-    return " ".join(_USER_TAG_RE.sub(" ", text or "").split())
+    # Repeat to a fixed point: removing an inner tag can splice a new one together
+    # (``</user <user_text>text>`` → ``</user  text>``, which the whitespace-tolerant regex matches).
+    return " ".join(strip_user_tags(text or "", " ").split())
 
 
 def _flat(text: str) -> str:

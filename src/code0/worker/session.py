@@ -14,6 +14,12 @@
    (once more as a fresh session if ``--resume`` dies before its ``init``); every stream line goes
    verbatim to storage, into the readable output tail, through ``limits.detect`` and the highlight ``Extractor``; each
    highlight becomes an event, a ``commit`` highlight triggers a checkpoint;
+   **Hint & retry** (Phase 3, spec/agent.md §4.7): a build with ``retry_pending`` restores the
+   checkpoint (or reuses / starts an empty workspace when it failed before its first commit), clears
+   ``retry_pending``, writes ``resumed`` "Retrying with your hint" and runs — CLI call kind ``retry`` —
+   ``--resume <session_id>`` with ``retry_with_hint.md`` for a session-level failure kind
+   (``failures.SESSION_LEVEL_KINDS``) with a usable transcript, else a fresh session with ``build.md``
+   followed by ``retry_with_hint.md`` (also the once-only fallback when ``--resume`` dies before init);
 3. acts on the outcome:
    - usage limit → status ``paused`` + ``paused`` highlight + ``claude_status`` limited; waits until the
      reset + 60 s (cancel checked every 2 s); status ``running``; ``--resume`` with
@@ -32,6 +38,7 @@ records the outcome.
 
 from __future__ import annotations
 
+import shutil
 import threading
 import time
 from dataclasses import dataclass
@@ -60,7 +67,8 @@ from code0.db.models import (
 from code0.demos import manifest
 from code0.logging import get_logger
 from code0.storage import Storage, StorageError, get_storage
-from code0.worker import checkpoint, failures, workspace
+from code0.usertext import strip_user_tags
+from code0.worker import checkpoint, claude_session, failures, workspace
 from code0.worker.checkpoint import Checkpointer
 from code0.worker.highlights import Extractor, Highlight
 
@@ -96,6 +104,27 @@ class Resume:
 
 
 @dataclass
+class RetryInfo:
+    """The hint & retry the server queued (spec/agent.md §4.7): the newest ``hints`` entry."""
+    attempt: int
+    hint: str
+    failure_kind: str | None
+    failure_reason: str | None
+
+
+@dataclass
+class Plan:
+    """How the first CLI call of this worker run goes, and what a fresh (re)start sends."""
+    prompt: str
+    kind: str
+    resume_id: str | None
+    initial: str                   # prompt of a fresh session (fallback / restart after a limit)
+    fresh_fallback: bool = False   # `--resume` dying before its init → one fresh session
+    fallback_kind: str = "build"
+    fallback_from: str = "checkpoint"
+
+
+@dataclass
 class Outcome:
     kind: str                      # success | usage_limit | transient | error | stopped
     result: cli.StreamResult
@@ -112,6 +141,31 @@ def render_build_prompt(build: Any, settings: Settings | None = None) -> str:
         assumptions=workspace.format_assumptions(build.assumptions),
         scope_rule=SCOPE_RULES.get(build.scope, SCOPE_RULES["phase1"]))
     return f"{cli.harness_first_line(settings)}\n{body}"
+
+
+def retry_info(build: Any) -> RetryInfo | None:
+    """The pending retry of ``build`` (``retry_pending`` set by ``POST /api/builds/{id}/retry``)."""
+    if not getattr(build, "retry_pending", False):
+        return None
+    entries = [h for h in getattr(build, "hints", None) or [] if isinstance(h, dict)]
+    last = entries[-1] if entries else {}
+    return RetryInfo(attempt=int(build.retry_count or len(entries) or 1),
+                     hint=str(last.get("hint") or ""), failure_kind=last.get("failure_kind"),
+                     failure_reason=last.get("failure_reason"))
+
+
+def render_retry_prompt(build_id: str, retry: RetryInfo, commits: str) -> str:
+    """``retry_with_hint.md``: the hint goes inside ``<user_text>`` — tags stripped, ≤ 2000 chars,
+    newlines kept (spec/agent.md §4.7). The failure reason and the commit subjects come from the
+    agent's own output / the repo, so they get the same tag strip: the rendered prompt always holds
+    exactly one ``<user_text>`` and one ``</user_text>``."""
+    hint = queue.clean_hint(retry.hint)[:queue.HINT_MAX] or "(no hint)"
+    kind = strip_user_tags(str(retry.failure_kind or "")).strip() or "unknown"
+    reason = " ".join(strip_user_tags(str(retry.failure_reason or "")).split()).rstrip(".") \
+        or "no reason recorded"
+    commits = strip_user_tags(str(commits or ""))
+    return prompts.render("retry_with_hint", build_id=build_id, attempt=retry.attempt,
+                          failure_kind=kind, failure_reason=reason, hint=hint, commits=commits)
 
 
 def resume_label(paused_until: datetime, tz: str | None) -> str:
@@ -176,12 +230,17 @@ class BuildWorker:
             if not self.token:
                 log.error("worker_no_token", extra={"build_id": self.build_id})
                 return self._fail(FailureKind.internal)
-            resume = self._restore(b)
-            if resume is None:
-                self.ws = workspace.prepare(b, self.token, self.settings)
+            retry = retry_info(b)
+            if retry is not None:
+                plan = self._retry_start(b, retry)
+            else:
+                resume = self._restore(b)
+                if resume is None:
+                    self.ws = workspace.prepare(b, self.token, self.settings)
+                plan = self._plan(b, resume)
             self.extractor.workspace = self.ws
             self.checkpointer = Checkpointer(self.ws, self.build_id, self.storage, self._state)
-            return self._loop(b, resume)
+            return self._loop(b, plan)
         except _Stop:
             return self._stopped()
         except WorkerTerminated:
@@ -231,26 +290,69 @@ class BuildWorker:
                                           "commits": n_commits})
         return Resume(sid if session_ok else None, commits)
 
+    # ---- hint & retry (spec/agent.md §4.7) ----------------------------------------------------------
+    def _retry_start(self, b: Build, retry: RetryInfo) -> Plan:
+        """Workspace + session for a retried build; clears ``retry_pending`` as the session starts.
+
+        Workspace: checkpoint bundle → the §4.6 restore; no bundle (failed before the first commit) →
+        the existing local workspace if it is a git repo, else an empty one. Session: a
+        session-level failure kind with a usable transcript → ``--resume <session_id>`` with
+        ``retry_with_hint.md``; otherwise a fresh session with the build prompt followed by it."""
+        state = checkpoint.read_state(self.storage, self.build_id) or {}
+        ws = workspace.workspace_dir(self.build_id, self.settings)
+        bundled = checkpoint.load_state(self.storage, self.build_id) is not None
+        if bundled:
+            checkpoint.restore_repo(ws, self.storage, self.build_id)
+        elif ws.exists() and not (ws / ".git").is_dir():
+            shutil.rmtree(ws)
+        self.ws = workspace.prepare(b, self.token, self.settings)
+        sid = state.get("claude_session_id") or b.claude_session_id
+        session_ok = False
+        if failures.is_session_level(retry.failure_kind) and claude_session.valid_session_id(sid):
+            session_ok = checkpoint.restore_session(self.ws, self.storage, self.build_id, sid) \
+                or claude_session.find_transcript(sid, self.ws) is not None
+        commits = checkpoint.commit_log(self.ws)
+        with session_scope() as s:
+            seen = [events.to_dict(e) for e in events.since(s, self.build_id, 0)]
+        self.extractor = Extractor(resuming=True, workspace=self.ws)
+        self.extractor.seed(seen)
+        self.extractor.quiet_next_init = True
+        self.extractor.resume_reason = "Resumed"
+        self._resume_attempts = 0
+        n_commits = len([ln for ln in commits.splitlines() if ln and not ln.startswith("(")])
+        with session_scope() as s:
+            s.execute(update(Build).where(Build.id == self.build_id).values(retry_pending=False))
+            events.append(s, self.build_id, EventKind.resumed, "Retrying with your hint",
+                          {"from": "retry", "retry": retry.attempt, "session": session_ok,
+                           "commits": n_commits})
+        log.info("worker_retry", extra={"build_id": self.build_id, "attempt": retry.attempt,
+                                        "session": session_ok, "commits": n_commits,
+                                        "restored": bundled, "failure_kind": retry.failure_kind})
+        context = render_retry_prompt(self.build_id, retry, commits)
+        initial = f"{render_build_prompt(b, self.settings)}\n\n{context}"
+        if session_ok:
+            return Plan(context, "retry", sid, initial, fresh_fallback=True, fallback_kind="retry",
+                        fallback_from="retry")
+        return Plan(initial, "retry", None, initial, fallback_kind="retry", fallback_from="retry")
+
     # ---- main loop (spec/agent.md §4.5) -----------------------------------------------------------
-    def _loop(self, b: Build, resume: Resume | None = None) -> str:
+    def _plan(self, b: Build, resume: Resume | None) -> Plan:
         initial = render_build_prompt(b, self.settings)
-        fresh_fallback = False
         if resume is not None:
             context = prompts.render("resume_from_checkpoint", build_id=self.build_id,
                                      commits=resume.commits)
             initial = f"{initial}\n\n{context}"  # a restart (no session) carries the resume context
-            resume_id = resume.session_id
-            if resume_id:
-                prompt, kind, fresh_fallback = context, "resume", True
-            else:
-                prompt, kind = initial, "build"
-        else:
-            resume_id = self.session_id
-            if resume_id:
-                self.extractor = Extractor(resuming=True, workspace=self.ws)
-                prompt, kind = prompts.render("resume_after_limit"), "resume"
-            else:
-                prompt, kind = initial, "build"
+            if resume.session_id:
+                return Plan(context, "resume", resume.session_id, initial, fresh_fallback=True)
+            return Plan(initial, "build", None, initial)
+        if self.session_id:
+            self.extractor = Extractor(resuming=True, workspace=self.ws)
+            return Plan(prompts.render("resume_after_limit"), "resume", self.session_id, initial)
+        return Plan(initial, "build", None, initial)
+
+    def _loop(self, b: Build, plan: Plan) -> str:
+        prompt, kind, resume_id, initial = plan.prompt, plan.kind, plan.resume_id, plan.initial
+        fresh_fallback = plan.fresh_fallback
         repairs = transient = fallbacks = 0
         while True:
             out = self._session(prompt, resume_id, kind)
@@ -258,10 +360,12 @@ class BuildWorker:
                 fresh_fallback = False
                 if out.kind == "error" and not out.result.init_event:
                     # `--resume` could not load the restored session: start fresh on the restored repo
-                    log.warning("resume_session_unusable", extra={"build_id": self.build_id})
+                    log.warning("resume_session_unusable", extra={"build_id": self.build_id,
+                                                                  "from": plan.fallback_from})
                     self._append(Highlight("note", "Couldn't reopen the Claude session — "
-                                                   "continuing in a new one", {"from": "checkpoint"}))
-                    resume_id, prompt, kind = None, initial, "build"
+                                                   "continuing in a new one",
+                                           {"from": plan.fallback_from}))
+                    resume_id, prompt, kind = None, initial, plan.fallback_kind
                     continue
             resume_id = out.result.session_id or self.session_id or resume_id
             if out.kind == "stopped":
@@ -494,7 +598,7 @@ class BuildWorker:
         if self.checkpointer is None:
             return
         try:
-            self.checkpointer.snapshot()
+            self.checkpointer.snapshot(final=True)  # Phase 3: state + session even before a commit
         except Exception:  # noqa: BLE001 — best effort on the way out
             log.warning("final_snapshot_failed", extra={"build_id": self.build_id}, exc_info=True)
 

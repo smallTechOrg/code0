@@ -37,6 +37,12 @@ status highlight "Interrupted — resuming from the last checkpoint", ``resume_a
 build cards cancelled and an open pause accounted. The next dispatch starts a new worker, which
 restores the checkpoint. No checkpoint, or attempts used up → ``failed interrupted`` as before.
 
+**Hint & retry (Phase 3, spec/agent.md §4.7):** ``retry(session, build, hint, user_id=, user_name=)``
+moves a ``failed`` build back to ``queued`` (``retry_pending``, ``queued_at = now`` — the back of the
+tenant's queue). The retry's dispatch sets ``attempt_started_at`` (null before any retry → ``started_at``;
+kept across interruption resumes) and titles it "Retrying the build"; the watchdog's active-time cap counts from
+``attempt_started_at`` (``timers.active_seconds(..., since=)``).
+
 ``Dispatcher.dispatch_next()`` is what ``POST /internal/builds/<id>/finished`` calls (the worker's
 "I'm done" nudge, so the next build starts even when the service was scaled to zero).
 """
@@ -77,6 +83,7 @@ from code0.db.models import (
 )
 from code0.errors import AppError
 from code0.logging import get_logger
+from code0.usertext import USER_TAG_RE, strip_user_tags
 
 from . import timers
 from .runner import BuildRunner, RunnerError
@@ -91,6 +98,12 @@ CANCEL_GRACE_S = 15.0       # worker's own cancel path (agent.md §4: ≤2 s pol
                             # must finish first; module-level so tests monkeypatch it down
 
 IDEA_MIN, IDEA_MAX = 10, 4000
+HINT_MIN, HINT_MAX = 3, 2000            # hint & retry (spec/api.md → POST /api/builds/{id}/retry)
+HINT_EXCERPT_MAX = 80
+RETRY_TITLE = "Retrying with your hint"
+RETRY_DISPATCH_TITLE = "Retrying the build"
+_USER_TAG_RE = USER_TAG_RE              # shared with intake (code0/usertext.py)
+HINT_RAW_MAX = 4 * HINT_MAX              # raw hint size rejected before any cleaning (ReDoS / lock-time bound)
 
 ON_BUILD_CREATED: list[Callable[[str], Any]] = []
 
@@ -270,6 +283,76 @@ def _cancel_requested_by(session: Session, build_id: str) -> str | None:
     return (ev.detail or {}).get("cancel_requested_by") if ev else None
 
 
+# ---- hint & retry (Phase 3, slice 3D; spec/data.md → Build lifecycle) -------------------------------
+
+
+def clean_hint(text: str | None) -> str:
+    """A person's retry hint as stored and prompted: ``<user_text>`` tags removed (so it can't close
+    its own wrapper in ``retry_with_hint.md``), line endings normalised, outer whitespace trimmed.
+    Newlines inside are kept (spec/agent.md §4.7)."""
+    text = str(text or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    return strip_user_tags(text).strip()
+
+
+def hint_excerpt(hint: str, limit: int = HINT_EXCERPT_MAX) -> str:
+    flat = " ".join((hint or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
+
+
+def retry(session: Session, build: Build, hint: str, *, user_id: Any, user_name: str,
+          max_retries: int | None = None) -> Build:
+    """``failed`` ──retry(hint)──► ``queued``, in the caller's transaction (``build`` locked).
+
+    The current failure is appended to ``hints`` with the hint; ``retry_count`` + 1,
+    ``retry_pending``; failure fields / ``finished_at`` cleared; ``cancel_requested`` off,
+    ``resume_attempts`` 0; ``queued_at = now`` (back of the tenant's queue); ``attempt_started_at``
+    cleared (the next dispatch starts the new attempt's clock); then a ``retry`` event and a
+    ``status`` event "Retrying with your hint". The id, demo URL, events, timers and storage stay.
+    ``demo_status`` is left alone (a failed build's partial demo keeps being served while retrying).
+
+    Raises ``AppError`` 422 ``validation`` on the hint, 409 ``conflict`` unless the build is
+    ``failed`` with retries left."""
+    if isinstance(hint, str) and len(hint) > HINT_RAW_MAX:
+        raise AppError("validation", f"Write a hint of {HINT_MIN}–{HINT_MAX} characters.",
+                       detail={"field": "hint", "length": len(hint)})
+    hint = clean_hint(hint)
+    if not HINT_MIN <= len(hint) <= HINT_MAX:
+        raise AppError("validation", f"Write a hint of {HINT_MIN}–{HINT_MAX} characters.",
+                       detail={"field": "hint", "length": len(hint)})
+    if build.status != BuildStatus.failed:
+        raise AppError("conflict", "Only a failed build can be retried.",
+                       detail={"status": build.status})
+    limit = get_settings().max_retries if max_retries is None else max_retries
+    used = build.retry_count or 0
+    if used >= limit:
+        raise AppError("conflict", f"This build has used its {limit} retries — start a new build",
+                       detail={"retry_count": used, "max_retries": limit})
+    now = utcnow()
+    attempt = used + 1
+    entry = {"hint": hint, "by": str(user_id) if user_id is not None else None,
+             "by_name": user_name, "at": now.astimezone(UTC).isoformat(),
+             "failure_kind": build.failure_kind, "failure_reason": build.failure_reason}
+    build.hints = [*(h for h in build.hints or [] if isinstance(h, dict)), entry]
+    build.retry_count = attempt
+    build.retry_pending = True
+    build.failure_kind = None
+    build.failure_reason = None
+    build.output_tail = None
+    build.finished_at = None
+    build.cancel_requested = False
+    build.resume_attempts = 0
+    build.queued_at = now
+    build.attempt_started_at = None
+    build.heartbeat_at = None
+    build.paused_until = None
+    build.stage = Stage.queued.value
+    events.append(session, build.id, EventKind.retry, f"Retry {attempt} — hint from {user_name}",
+                  {"attempt": attempt, "hint_excerpt": hint_excerpt(hint)})
+    set_status(session, build, BuildStatus.queued, RETRY_TITLE, reason="retry", retry=attempt)
+    log.info("dispatch", extra={"build_id": build.id, "action": "retry_queued", "attempt": attempt})
+    return build
+
+
 # ---- question cards (build ↔ person) ---------------------------------------------------------------
 
 
@@ -418,7 +501,9 @@ class Dispatcher:
         with session_scope() as s:
             builds = list(s.execute(select(Build).where(
                 Build.status.in_([st.value for st in SLOT_STATUSES]))).scalars())
-            active = {b.id: timers.active_seconds(b, _pause_events(s, b.id), now)
+            # per-attempt cap: counts from the current attempt's dispatch (hint & retry, Phase 3)
+            active = {b.id: timers.active_seconds(b, _pause_events(s, b.id), now,
+                                                  since=b.attempt_started_at)
                       for b in builds}
             for b in builds:
                 s.expunge(b)
@@ -549,8 +634,15 @@ class Dispatcher:
             build.heartbeat_at = now
             build.runner_ref = None
             resuming = (build.resume_attempts or 0) > 0
-            set_status(s, build, BuildStatus.running,
-                       "Resuming the build" if resuming else "Build starting")
+            if build.retry_pending:
+                # A retry's attempt starts at its dispatch (``retry`` cleared the field; a re-dispatch
+                # of the same attempt keeps it). Before any retry it stays null → the cap counts from
+                # ``started_at`` (= the first dispatch).
+                build.attempt_started_at = build.attempt_started_at or now
+                title = RETRY_DISPATCH_TITLE
+            else:
+                title = "Resuming the build" if resuming else "Build starting"
+            set_status(s, build, BuildStatus.running, title)
             build_id = build.id
         try:
             ref = self.runner.start(build_id, {"CODE0_BUILD_TOKEN": token})

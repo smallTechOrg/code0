@@ -14,6 +14,9 @@ ended_at|null, seconds}]}``:
   where the next begins (an intake/queued segment also ends at the next status event that leaves
   it, e.g. → running); the last one ends at finished_at (terminal) or is open (``ended_at`` null,
   live). ``seconds`` excludes paused time inside the segment.
+
+``active_seconds(build, events, now, since=attempt_started_at)`` (Phase 3) is the per-attempt active
+time the watchdog's cap uses; ``compute``'s displayed totals are unchanged by a retry.
 """
 
 from __future__ import annotations
@@ -131,8 +134,25 @@ def compute(build: Any, events: Iterable[Any], now: datetime | None = None) -> d
             "stages": out_stages}
 
 
-def active_seconds(build: Any, events: Iterable[Any], now: datetime | None = None) -> float:
-    return float(compute(build, events, now)["active_s"])
+def active_seconds(build: Any, events: Iterable[Any], now: datetime | None = None, *,
+                   since: datetime | None = None) -> float:
+    """Active (unpaused) seconds of the build — the displayed ``active_s`` when ``since`` is None.
+
+    ``since`` (Phase 3, hint & retry: ``builds.attempt_started_at``) limits the count to the current
+    attempt, for the per-attempt active-time cap (``CODE0_BUILD_MAX_HOURS``): only the window
+    ``[since, finished_at or now]`` counts, minus the paused intervals inside it. The displayed
+    totals (``compute``) are not affected — total time keeps counting across retries."""
+    if since is None:
+        return float(compute(build, events, now)["active_s"])
+    now = now or utcnow()
+    end = getattr(build, "finished_at", None) or now
+    started_at = getattr(build, "started_at", None)
+    start = max(since, started_at) if started_at is not None else since
+    if end <= start:
+        return 0.0
+    closed, open_ = paused_intervals([_as_view(e) for e in events], end)
+    paused = _overlap(start, end, closed + ([open_] if open_ else []))
+    return max(0.0, _secs(start, end) - paused)
 
 
 def open_pause_seconds(events: Iterable[Any], end: datetime) -> float:

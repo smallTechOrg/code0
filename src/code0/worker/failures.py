@@ -43,6 +43,24 @@ SENTENCES: dict[FailureKind, str] = {
 }
 
 
+# Hint & retry (spec/agent.md §4.7): for these kinds the Claude session itself is sound — only its
+# course was wrong — so a retry ``--resume``s it with the hint. Every other kind (``crashed``,
+# ``interrupted``, ``internal``, ``storage_error``, ``cli_missing``) retries in a fresh session.
+SESSION_LEVEL_KINDS: frozenset[FailureKind] = frozenset({
+    FailureKind.agent_blocked, FailureKind.max_turns, FailureKind.execution_error,
+    FailureKind.timeout, FailureKind.no_manifest, FailureKind.demo_boot_failed,
+    FailureKind.transient_exhausted, FailureKind.usage_limit_stuck, FailureKind.auth,
+})
+
+
+def is_session_level(kind: FailureKind | str | None) -> bool:
+    """True when a retry after a failure of ``kind`` should ``--resume`` the session."""
+    try:
+        return kind is not None and FailureKind(kind) in SESSION_LEVEL_KINDS
+    except ValueError:
+        return False
+
+
 def sentence(kind: FailureKind | str, **values: Any) -> str:
     kind = FailureKind(kind)
     text = SENTENCES[kind]

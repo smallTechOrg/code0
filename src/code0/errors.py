@@ -27,12 +27,13 @@ STATUS_CODES: dict[str, int] = {
     "method_not_allowed": 405,
     "conflict": 409,
     "validation": 422,
+    "payload_too_large": 413,
     "demo_starting": 503,
     "internal": 500,
 }
 
 _HTTP_TO_CODE = {401: "unauthenticated", 403: "forbidden", 404: "not_found",
-                 405: "method_not_allowed", 409: "conflict", 422: "validation",
+                 405: "method_not_allowed", 409: "conflict", 413: "payload_too_large", 422: "validation",
                  503: "demo_starting"}
 
 

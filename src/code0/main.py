@@ -14,7 +14,7 @@ from code0 import __version__
 from code0.claude.cli import claude_available
 from code0.config import get_settings
 from code0.db.engine import ping
-from code0.errors import install_error_handlers
+from code0.errors import envelope, install_error_handlers
 from code0.logging import RequestLoggingMiddleware, get_logger, setup_logging
 
 log = get_logger("code0.main")
@@ -29,6 +29,81 @@ SLICE_MODULES = (
     "code0.demos.routes",
     "code0.web.routes",
 )
+
+# ---- request body cap ---------------------------------------------------------------------------
+
+MAX_BODY_BYTES = 1024 * 1024    # 1 MiB: every JSON body code0 accepts is a few KB at most
+# Capped: the JSON API, auth and the worker bridge. Not capped: ``/apps/`` (the demo proxy forwards a
+# demo app's own requests, which may legitimately upload more) and the HTML pages (GET only).
+BODY_CAP_PREFIXES = ("/api/", "/auth/", "/internal/")
+BODY_TOO_LARGE_MESSAGE = "That request is too large."
+
+
+class BodySizeLimitMiddleware:
+    """Pure-ASGI cap on request bodies under ``BODY_CAP_PREFIXES``.
+
+    ``Content-Length`` above the cap → 413 ``payload_too_large`` (the standard error envelope) without
+    reading the body. A body without a usable ``Content-Length`` (chunked) is read here, at most
+    ``max_bytes + 1`` bytes, then replayed to the app; past the cap → the same 413."""
+
+    def __init__(self, app, max_bytes: int = MAX_BODY_BYTES,
+                 prefixes: tuple[str, ...] = BODY_CAP_PREFIXES):
+        self.app = app
+        self.max_bytes = max_bytes
+        self.prefixes = prefixes
+
+    async def _reject(self, send, declared: int | None) -> None:
+        detail = {"max_bytes": self.max_bytes}
+        if declared is not None:
+            detail["content_length"] = declared
+        body = JSONResponse(envelope("payload_too_large", BODY_TOO_LARGE_MESSAGE, detail),
+                            status_code=413, headers={"connection": "close"})
+        await send({"type": "http.response.start", "status": 413, "headers": body.raw_headers})
+        await send({"type": "http.response.body", "body": body.body})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope.get("path", "").startswith(self.prefixes):
+            await self.app(scope, receive, send)
+            return
+        declared: int | None = None
+        for name, value in scope.get("headers") or ():
+            if name == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    declared = None
+                break
+        if declared is not None and declared >= 0:
+            if declared > self.max_bytes:
+                await self._reject(send, declared)
+                return
+            await self.app(scope, receive, send)   # the server enforces a declared length
+            return
+        # No usable Content-Length (chunked or absent): buffer up to the cap, then replay.
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                chunks = []
+                replay = [message]
+                break
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > self.max_bytes:
+                await self._reject(send, None)
+                return
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                replay = [{"type": "http.request", "body": b"".join(chunks), "more_body": False}]
+                break
+
+        async def replay_receive():
+            if replay:
+                return replay.pop(0)
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
 
 
 async def _call_hook(hook, app: FastAPI) -> None:
@@ -63,6 +138,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="code0", version=__version__, lifespan=lifespan, docs_url=None,
                   redoc_url=None, openapi_url=None)
+    app.add_middleware(BodySizeLimitMiddleware)    # inner: the request log records its 413s
     app.add_middleware(RequestLoggingMiddleware)
     install_error_handlers(app)
     if settings.session_secret_ephemeral:

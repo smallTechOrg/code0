@@ -11,6 +11,10 @@ A bundle/state write is tried 3× (``StorageError`` after that → the worker fa
 The worker calls it after every ``commit`` highlight, at most every ``PERIODIC_S`` seconds while lines
 stream, and at the end.
 
+Phase 3 (hint & retry): the worker's final snapshot (``snapshot(final=True)``) writes ``state.json`` and
+the session snapshot even before the first commit (no bundle then); ``read_state`` reads that
+``state.json`` without requiring a bundle.
+
 ``load_state`` / ``has_checkpoint`` tell whether a build can resume; ``restore_repo`` rebuilds a fresh
 workspace from the bundle (HEAD ``main``, every committed phase intact, no remote) and
 ``restore_session`` puts the transcript back under the new cwd's project dir.
@@ -67,12 +71,16 @@ class Checkpointer:
     def due(self) -> bool:
         return time.monotonic() - self.last_at >= PERIODIC_S
 
-    def snapshot(self, force: bool = False) -> bool:
-        """True if anything was written. Raises ``StorageError`` after 3 failed bundle/state writes."""
+    def snapshot(self, force: bool = False, final: bool = False) -> bool:
+        """True if anything was written. Raises ``StorageError`` after 3 failed bundle/state writes.
+
+        ``final`` (the worker's last snapshot, Phase 3): before the first commit there is no bundle,
+        but ``state.json`` and the session snapshot are still written, so a hint & retry can
+        ``--resume`` the session (spec/agent.md §4.7)."""
         self.last_at = time.monotonic()
         fp = refs_fingerprint(self.ws)
         if fp is None:
-            return False
+            return self._pre_commit_snapshot() if final else False
         state = dict(self.state())
         sid = state.get("claude_session_id")
         sig = claude_session.signature(sid, self.ws) if sid else None
@@ -103,6 +111,29 @@ class Checkpointer:
         self.count += 1
         log.info("checkpoint", extra={"build_id": self.build_id, "n": self.count,
                                       "repo": repo_changed, "session": session_changed})
+        return True
+
+    def _pre_commit_snapshot(self) -> bool:
+        """No commit yet: session snapshot (if the transcript exists) + ``state.json`` (``head``
+        null); no bundle, so ``has_checkpoint`` stays False (no resume after an interruption)."""
+        state = dict(self.state())
+        sid = state.get("claude_session_id")
+        sig = claude_session.signature(sid, self.ws) if sid else None
+        if sig is not None and sig != self.last_session:
+            tmp_dir = get_settings().data_path / "tmp"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tarball = tmp_dir / f"session-{self.build_id}-{uuid.uuid4().hex[:8]}.tar.gz"
+            try:
+                self._save_session(sid, sig, tarball)
+            finally:
+                tarball.unlink(missing_ok=True)
+        state.update(head=None, session_snapshot=self.session_saved, cwd=str(self.ws),
+                     updated_at=utcnow().isoformat())
+        self._put(lambda: self.storage.put_bytes(state_key(self.build_id),
+                                                 json.dumps(state).encode()))
+        self.count += 1
+        log.info("checkpoint", extra={"build_id": self.build_id, "n": self.count, "repo": False,
+                                      "session": self.session_saved, "pre_commit": True})
         return True
 
     def _save_session(self, sid: str, sig: tuple, tarball: Path) -> None:
@@ -138,6 +169,22 @@ def load_state(storage: Storage, build_id: str) -> dict[str, Any] | None:
     """The checkpoint's state.json when both it and the bundle exist; else None."""
     raw = storage.get_bytes(state_key(build_id))
     if raw is None or not storage.exists(bundle_key(build_id)):
+        return None
+    try:
+        state = json.loads(raw)
+    except ValueError:
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def read_state(storage: Storage, build_id: str) -> dict[str, Any] | None:
+    """``state.json`` alone (Phase 3: it may exist without a bundle when the build failed before its
+    first commit — a hint & retry still finds the session id there); None when missing/unreadable."""
+    try:
+        raw = storage.get_bytes(state_key(build_id))
+    except OSError:
+        return None
+    if raw is None:
         return None
     try:
         state = json.loads(raw)

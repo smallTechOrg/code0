@@ -102,8 +102,10 @@ def _enqueue_build(s: Session, build_id: str) -> int:
                 status=NotificationStatus.pending.value, attempts=0, next_attempt_at=now,
                 created_at=now,
             ).on_conflict_do_nothing(index_elements=["build_id", "event_seq"])
+            .returning(NotificationRow.id)
         )
-        added += result.rowcount or 0
+        # count RETURNING rows: psycopg reports ``rowcount == -1`` for this one-row insert
+        added += len(result.all())
     build.notify_cursor = build.last_seq
     return added
 
