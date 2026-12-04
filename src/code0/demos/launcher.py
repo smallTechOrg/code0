@@ -375,9 +375,11 @@ def stop(proc: DemoProcess, grace_s: float = 5.0) -> None:
     # start_new_session=True made the child a group leader: its pid IS the group id, even after uv
     # itself exited (os.getpgid would raise then and the server left in the group would survive).
     pgid = popen.pid
+    # An already-exiting group answers ESRCH (ProcessLookupError) — or, on macOS, EPERM
+    # (PermissionError) once its leader is a zombie: both mean "already gone".
     try:
         os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     try:
         popen.wait(timeout=grace_s)
@@ -385,7 +387,7 @@ def stop(proc: DemoProcess, grace_s: float = 5.0) -> None:
         pass
     try:  # the group may still hold the server even after uv itself exited
         os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     try:
         popen.wait(timeout=grace_s)

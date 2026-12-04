@@ -16,7 +16,9 @@ the build holds its tenant slot, the code matches and is unexpired, and ``runner
 stored), clears the claim (single use), clears ``retry_pending`` (returned as ``build.retry``) and
 returns the build, the Claude env (``ClaudeCredentialProvider.env_for(tenant)`` — the only way Claude
 credentials reach a worker) and the config. Anything else → ``ClaimRefused`` (the route answers 403
-without saying which check failed).
+without saying which check failed). A tenant with no Claude login (source ``none``) is refused too,
+after the build is failed (``auth``) and committed — the one place here that commits itself; a
+credential store that can't be read → 503 (rolled back, the claim stays redeemable).
 """
 
 from __future__ import annotations
@@ -142,6 +144,7 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
                                                    "execution": execution if isinstance(execution, str)
                                                    else None})
         raise ClaimRefused(reason)
+    claude_env = _claude_env_or_refuse(s, build, execution)
     token = queue.new_bridge_token()
     build.bridge_token_hash = queue.hash_token(token)
     clear_claim(build)
@@ -156,9 +159,6 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
                  "failure_reason": last.get("failure_reason")}
         build.retry_pending = False
     settings = get_settings()
-    from code0.claude.credentials import get_credential_provider
-
-    claude_env = dict(get_credential_provider().env_for(build.tenant))
     payload = {
         "token": token,
         "build": worker_build(s, build, retry),
@@ -175,6 +175,41 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
                                       "retry": retry is not None,
                                       "claude_env": sorted(claude_env)})  # names only, never values
     return payload
+
+
+NO_LOGIN_FAILURE = ("This team has no Claude login, so the build couldn't start. A code0 admin can add "
+                    "one in Settings; then retry the build.")
+
+
+def _claude_env_or_refuse(s: Session, build: Build, execution: str) -> dict[str, str]:
+    """The tenant's Claude credential env for the claim (4C audit follow-up).
+
+    - A tenant without a login (source ``none`` — exactly what ``tenants.service.require_claude_login``
+      refuses; the home tenant's owner fallback is a login) never gets ``{}`` handed to a worker,
+      which locally would fall through to the developer's own logged-in CLI: the build is failed
+      (``auth``, plain reason) and **committed here**, then the claim is refused (403; the worker exits
+      without touching the build).
+    - The credential store can't be read (``CredentialStoreError``) → 503 ``unavailable``; the
+      transaction rolls back, so the claim stays unused and the worker's retrying client can try again.
+    """
+    from code0.claude.credentials import get_credential_provider
+    from code0.tenants.store import CredentialStoreError
+
+    try:
+        provider = get_credential_provider()
+        if provider.source(build.tenant) == "none":
+            queue.finish(s, build, BuildStatus.failed, failure_kind=FailureKind.auth,
+                         reason=NO_LOGIN_FAILURE)
+            s.commit()
+            log.warning("worker_claim_refused", extra={"build_id": build.id, "reason": "no_claude_login",
+                                                       "tenant": build.tenant, "execution": execution})
+            raise ClaimRefused("no_claude_login")
+        return dict(provider.env_for(build.tenant))
+    except CredentialStoreError as e:
+        log.error("worker_claim_store_error", extra={"build_id": build.id, "tenant": build.tenant,
+                                                     "reason": e.code})
+        raise AppError("unavailable", "code0 couldn't read this team's Claude login. Try again shortly.",
+                       status=503, detail={"reason": e.code}) from None
 
 
 def worker_build(s: Session, build: Build, retry: dict[str, Any] | None) -> dict[str, Any]:

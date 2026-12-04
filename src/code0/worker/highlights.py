@@ -22,6 +22,8 @@ Rule → highlight (titles are plain language, ≤ 120 chars):
 19 Write/Edit/Bash redirect → spec/…  stage spec "Writing the spec" (fallback; once, before any commit)
 20 commit "scaffold: …" (first)  stage spec "Spec written" (if not yet) + stage scaffold "Skeleton built"
 21 commit "phase-N: …"           stage phase "Phase N committed" (once per N); "spec…" → "Spec written"
+22 commit "iterate-N: …"         stage phase "Change committed" (detail revision N; once per build;
+                                 Phase 4 revisions, spec/agent.md §4.8); rule 6 re-arms
 14 Write code0.json              note "Run manifest written" (first time)
 15 mcp__code0__ask_user          nothing (the server writes ``needs_you``)
 17 result success                stage verify "Agent finished (N turns, 1h 12m) — checking the demo"
@@ -50,6 +52,8 @@ COMMIT_SHA_RE = re.compile(r"^\[[^\]\s]+(?: \([^)]*\))? ([0-9a-f]{5,40})\] ", re
 PHASE_COMMIT_RE = re.compile(r"(?i)^phase[-\s_]*(\d+)\b")
 SPEC_COMMIT_RE = re.compile(r"(?i)^spec\b")
 SCAFFOLD_COMMIT_RE = re.compile(r"(?i)^scaffold\b")
+ITERATE_COMMIT_RE = re.compile(r"(?i)^iterate[-\s_]*(\d+)\b")
+CHANGE_MILESTONE = "change_committed"
 PHASE_RE = re.compile(r"[Pp]hase\s*(\d+)")
 SCAFFOLD_RE = re.compile(r"(?i)scaffold")
 COUNT_RE = re.compile(r"\b(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)\b")
@@ -367,11 +371,20 @@ class Extractor:
         return [self._stage("spec", "Writing the spec", fallback=True)]
 
     def _commit_stages(self, subject: str) -> list[Highlight]:
-        """20/21: milestone stages from the commit subject (``scaffold: …``, ``phase-N: …``, ``spec…``)."""
+        """20/21/22: milestone stages from the commit subject (``scaffold: …``, ``phase-N: …``,
+        ``iterate-N: …``, ``spec…``)."""
         ms = self.state.milestones
         out: list[Highlight] = []
         first_commit = "committed" not in ms
         ms.add("committed")
+        m = ITERATE_COMMIT_RE.match(subject)
+        if m:
+            if CHANGE_MILESTONE not in ms:
+                ms.add(CHANGE_MILESTONE)
+                out.append(self._stage("phase", "Change committed", revision=int(m.group(1)),
+                                       milestone=CHANGE_MILESTONE))
+                self.state.gate_phase = None
+            return out
         if SCAFFOLD_COMMIT_RE.match(subject):
             if "skeleton_built" in ms:
                 return out

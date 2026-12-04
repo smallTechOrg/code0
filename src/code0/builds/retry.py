@@ -9,7 +9,8 @@ answers 202 with the BuildDetail. The dispatcher starts it like any queued build
 
 Errors: 404 ``not_found`` (other tenant / unknown id), 403 for a viewer (``require_editor``), 422
 ``validation`` for a hint outside 3–2000 characters after trimming and tag stripping, 409 ``conflict``
-when the build is not ``failed`` or has used ``CODE0_MAX_RETRIES`` retries. A raw hint longer than
+when the build is not ``failed`` or has used ``CODE0_MAX_RETRIES`` retries, or the tenant has no
+Claude login (``tenants.service.require_claude_login``, checked before the transition). A raw hint longer than
 ``4 × 2000`` characters is rejected with the same 422 before any cleaning or locking.
 """
 
@@ -25,6 +26,7 @@ from code0.auth.routes import require_editor
 from code0.auth.sessions import CurrentUser
 from code0.db.engine import session_scope
 from code0.errors import AppError
+from code0.tenants.service import require_claude_login
 
 from . import queue
 
@@ -48,6 +50,7 @@ def retry_build(build_id: str, body: RetryBody, user: CurrentUser = Depends(requ
                        detail={"field": "hint", "length": len(body.hint)})
     with session_scope() as s:
         build = _load(s, user, build_id, for_update=True)
+        require_claude_login(build.tenant)   # 4C: 409 "No Claude login…" before the transition
         queue.retry(s, build, body.hint, user_id=user.user_id, user_name=user.name or user.email)
         s.flush()
         out = detail_dict(s, build)

@@ -259,18 +259,6 @@ def test_phase4_stub_modules_are_registered():
     assert MOUNT_MODULES == ("code0.zer0.server",)
 
 
-def test_iterate_stubs_raise_not_implemented(make_build):
-    from code0.builds import iterate
-    from code0.worker import iterate as worker_iterate
-
-    with pytest.raises(NotImplementedError):
-        iterate.create_revision(None, make_build(), None, "add a footer", None)
-    with pytest.raises(NotImplementedError):
-        worker_iterate.prepare_workspace(None, "token", None, None)
-    with pytest.raises(NotImplementedError):
-        worker_iterate.render_prompt(None, None)
-
-
 def test_worker_iterate_never_imports_the_db_engine():
     import subprocess
     import sys

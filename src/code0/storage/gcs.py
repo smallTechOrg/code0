@@ -152,6 +152,30 @@ class GcsBucket(ChunkedLog):
         blob = self._blob(key)
         return self._call("exists", key, lambda: blob.exists(retry=self.retry, timeout=self.timeout))
 
+    def copy(self, src_key: str, dest_key: str) -> bool:
+        """Server-side copy (iterate's ``repo.bundle`` → ``base.bundle``, slice 4D); False if
+        ``src_key`` is missing. Uses the JSON API ``rewrite`` (looping on its token), which — unlike
+        ``copyTo`` — also completes for large objects; the bytes never pass through code0. Rewriting
+        the same source again is idempotent, so the call is retried like an overwrite."""
+        src = self._blob(src_key)
+        dest = self._blob(dest_key)
+
+        def run() -> None:
+            token = None
+            while True:
+                token, _done_bytes, _total = dest.rewrite(
+                    src, token=token, retry=self.retry, timeout=max(self.timeout, BUNDLE_TIMEOUT_S))
+                if token is None:
+                    return
+
+        try:
+            self._call("copy", src_key, run)
+            return True
+        except StorageError as e:
+            if isinstance(e.__cause__, gexc.NotFound):
+                return False
+            raise
+
     def list_keys(self, prefix: str) -> list[str]:
         if prefix:
             validate_key(prefix.rstrip("/"))

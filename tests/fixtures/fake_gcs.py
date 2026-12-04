@@ -19,7 +19,11 @@ Knobs:
 - ``fail_next(n, status=503, methods=None)`` — the next ``n`` matching requests answer ``status``;
 - ``page_size`` — max items per list page (exercises ``nextPageToken``);
 - ``requests`` — recorded ``(method, path, query)`` tuples;
-- ``objects`` — ``{(bucket, name): (data, generation)}``.
+- ``objects`` — ``{(bucket, name): (data, generation)}``;
+- ``rewrites`` / ``rewrite_chunk`` (slice 4D) — server-side copies (``POST …/o/<src>/rewriteTo/b/<b>/o/
+  <dest>``, what ``GcsBucket.copy`` uses) are recorded as ``(source, destination, rewriteToken)``;
+  ``rewrite_chunk = n`` makes each call copy at most ``n`` bytes and answer ``done: false`` with a
+  ``rewriteToken`` until the object is complete, like GCS does for large objects.
 """
 
 from __future__ import annotations
@@ -50,6 +54,8 @@ class FakeGcs:
         self._thread: threading.Thread | None = None
         self._public_keys: dict[str, object] = {}       # signer e-mail → RSA public key
         self.xml_requests: list[tuple[str, str, int]] = []
+        self.rewrites: list[tuple[str, str, str | None]] = []   # (source, destination, token in)
+        self.rewrite_chunk = 0                                   # > 0: rewrite answers in pieces
 
     # ---- lifecycle ------------------------------------------------------------------------------------
     def start(self) -> "FakeGcs":
@@ -268,6 +274,25 @@ class FakeGcs:
             md5 = base64.b64encode(hashlib.md5(data).digest()).decode()
             return 200, data, {"Content-Type": "application/octet-stream", "x-goog-hash": f"crc32c={_crc(data)},md5={md5}",
                                "x-goog-generation": str(gen)}
+        m = re.fullmatch(r"/storage/v1/b/([^/]+)/o/([^/]+)/rewriteTo/b/([^/]+)/o/([^/]+)", path)
+        if m and h.command == "POST":
+            # server-side copy (slice 4D). ``rewrite_chunk`` > 0 answers in several calls with a
+            # ``rewriteToken`` (like GCS for large objects), so the client's token loop is exercised.
+            sb, sn, db, dn = m.group(1), unquote(m.group(2)), m.group(3), unquote(m.group(4))
+            data, _ = self.objects[(sb, sn)]           # KeyError → 404
+            done = len(data)
+            if self.rewrite_chunk:
+                done = min(len(data), int(q.get("rewriteToken") or 0) + self.rewrite_chunk)
+            self.rewrites.append((sn, dn, q.get("rewriteToken")))
+            if done < len(data):
+                return 200, {"kind": "storage#rewriteResponse", "totalBytesRewritten": str(done),
+                             "objectSize": str(len(data)), "done": False,
+                             "rewriteToken": str(done)}, {}
+            status, resource = self._store(db, dn, data, q)
+            if status != 200:
+                return status, resource, {}
+            return 200, {"kind": "storage#rewriteResponse", "totalBytesRewritten": str(len(data)),
+                         "objectSize": str(len(data)), "done": True, "resource": resource}, {}
         m = re.fullmatch(r"/storage/v1/b/([^/]+)/o/(.+)", path)
         if m:
             bucket, name = m.group(1), unquote(m.group(2))
