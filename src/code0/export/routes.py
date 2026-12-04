@@ -1,19 +1,107 @@
-"""Export routes (slice 4E): ``POST /api/builds/{id}/export/github``,
-``GET /api/builds/{id}/exports/{export_id}``, ``GET /api/builds/{id}/download.zip``.
+"""Export routes (slice 4E; spec/api.md → "Phase 4 — iterate, export, tenant settings"):
 
-Slice 4A stub: registered in ``main.SLICE_MODULES`` with no routes yet.
+- ``POST /api/builds/{id}/export/github`` (editor) → 202 ``{export: {id, status: "pending", …}}``; the
+  job runs on a background thread (``service.submit``) after the row is committed. 409 ``conflict``
+  for the rules in ``service.start_export`` (incl. "GitHub export isn't set up yet.").
+- ``GET /api/builds/{id}/exports/{export_id}`` (viewer) → ``{id, status, repo_full_name, repo_url,
+  pushed_sha, error, created_at, finished_at}``; the export must belong to the build's lineage.
+- ``GET /api/builds/{id}/download.zip`` (viewer) → a streamed zip of HEAD (``download.py``).
+
+All three are tenant-isolated: a build of another tenant is 404 ``not_found`` (``builds.routes._load``).
+Responses never carry the token (the service never reads it outside ``make_client``).
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, FastAPI
+import uuid
+
+from fastapi import APIRouter, Depends, FastAPI
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict
+from starlette.background import BackgroundTask
+
+from code0.auth.routes import require_editor, require_viewer
+from code0.auth.sessions import CurrentUser
+from code0.db.engine import session_scope
+from code0.db.models import Export
+from code0.errors import AppError
+from code0.logging import get_logger
+from code0.storage import get_storage
+
+from . import download, service
+
+log = get_logger("code0.export.routes")
 
 router = APIRouter()
 
 
+class ExportBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def export_out(row: Export) -> dict:
+    from code0.builds.routes import _iso, export_dict
+
+    return {**export_dict(row), "finished_at": _iso(row.finished_at)}
+
+
+@router.post("/api/builds/{build_id}/export/github")
+def export_github(build_id: str, body: ExportBody | None = None,
+                  user: CurrentUser = Depends(require_editor)):
+    from code0.builds.routes import _load
+
+    with session_scope() as s:
+        build = _load(s, user, build_id, for_update=True)
+        row = service.start_export(s, build, user.user_id)
+        s.flush()
+        out = export_out(row)
+        export_id = row.id
+    service.submit(export_id)   # after commit: the thread must see the row
+    return JSONResponse({"export": out}, status_code=202)
+
+
+@router.get("/api/builds/{build_id}/exports/{export_id}")
+def get_export(build_id: str, export_id: str, user: CurrentUser = Depends(require_viewer)):
+    from code0.builds.routes import _load
+
+    try:
+        eid = uuid.UUID(export_id)
+    except ValueError:
+        raise AppError("not_found", "Export not found.") from None
+    with session_scope() as s:
+        build = _load(s, user, build_id)
+        row = s.get(Export, eid)
+        if row is None or row.root_build_id != (build.root_build_id or build.id):
+            raise AppError("not_found", "Export not found.")
+        return export_out(row)
+
+
+@router.get("/api/builds/{build_id}/download.zip")
+def download_zip(build_id: str, user: CurrentUser = Depends(require_viewer)):
+    from code0.builds.routes import _load
+
+    with session_scope() as s:
+        build = _load(s, user, build_id)
+        s.expunge(build)
+    prep = download.prepare(build, get_storage())
+    log.info("download_started", extra={"build_id": build.id, "user_id": str(user.user_id)})
+    return StreamingResponse(
+        download.stream_zip(prep), media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{prep.filename}"',
+                 "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        background=BackgroundTask(prep.cleanup))
+
+
 def start(app: FastAPI) -> None:
-    """No lifespan work."""
+    """Remove temp clones a crash left behind; stale pending/running exports are expired lazily."""
+    try:
+        download.cleanup_stale()
+    except OSError:
+        log.warning("export_tmp_cleanup_failed", exc_info=True)
 
 
 def stop(app: FastAPI) -> None:
-    """No lifespan work."""
+    """Running export threads are daemons; their rows are expired as stale if the process dies."""
+
+
+__all__ = ["router", "start", "stop", "export_github", "get_export", "download_zip"]
