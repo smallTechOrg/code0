@@ -19,13 +19,15 @@ Lets a code0 admin give their team its own Claude login (a `claude setup-token` 
 ## External Calls
 | System | Operation | On Failure |
 |---|---|---|
-| Secret Manager | add version, read latest, disable versions | 409 "Ask the operator to provision the tenant's secret" / 503 |
+| Secret Manager | add version, read latest, disable versions (secret `code0-claude-token-<tenant>`; characters a secret id can't hold become `_`) | 409 "Ask the operator to provision the tenant's secret" / 503 `unavailable` |
 | Claude CLI | one tiny `-p` call for "Test login" | result shown ("Claude isn't signed in…"), nothing else changes |
 
 ## Business Rules
-- Admins only; the token is never shown, logged or returned after saving.
-- A tenant's own token wins; the home tenant falls back to the owner's login; any other tenant without a token cannot start builds (clear message).
-- The token reaches a build only through the worker's one-time claim; the build job holds no Claude secret (requires the B3 fix, slice 4B).
+- Admins only; the token is never shown, logged or returned after saving. A pasted token is trimmed before it is checked.
+- Saving or removing a token clears the last "Test login" result. "Test login" with no login at all is refused without calling Claude.
+- With the owner-only store (`CODE0_CREDENTIALS_STORE=env`) there is nothing to save or remove (409); a store that can't be read gives 503 and the page shows the problem as a sentence.
+- A tenant's own token wins; the home tenant falls back to the owner's login; any other tenant without a token cannot start, iterate or retry builds (clear message).
+- The token reaches a build only through the worker's one-time claim; the build job holds no Claude secret (requires the B3 fix, slice 4B). A queued build whose team has lost its login by the time it starts fails with a plain "no Claude login" reason (failure kind `auth`).
 
 ## Success Criteria
 - [ ] Viewer/editor calls to the settings API → 403; admin save → status shows "This team's own Claude login".

@@ -20,11 +20,12 @@ Turns a finished build into a living project: an editor describes a change in a 
 ## External Calls
 | System | Operation | On Failure |
 |---|---|---|
-| Storage | copy parent bundle → `base.bundle` | 503 `internal`; no revision row is left behind |
+| Storage | check + copy parent bundle → `base.bundle` (server-side copy) | 503 (code `internal`); no revision row is left behind |
 | Claude CLI | fresh harness session with `prompts/iterate.md` (spec/agent.md §4.8) | the normal failure taxonomy; hint & retry works on revisions too |
 
 ## Business Rules
-- Only from a terminal build that has code; only on the lineage's latest revision; one unfinished revision per lineage at a time.
+- Only from a terminal build that has code; only on the lineage's latest revision; one unfinished revision per lineage at a time (the same rule refuses a hint & retry of a revision while another revision of its lineage is unfinished). Refusals are 409s, checked in the order: no Claude login, not finished, not the latest revision, another revision running, no code.
+- A revision keeps the parent's brief (or the parent's idea when it has none) and takes the requester's "Notify me in Slack" default without changing it.
 - The parent and its demo are never changed.
 - No intake rounds: the change request is final; the agent may still ask a blocking question.
 - Works on any repo with a `main` branch and a `code0.json`, built by code0 or not; a repo without `spec/` first gets a short spec of the app as it is. Importing an outside repo is out of scope in Phase 4.

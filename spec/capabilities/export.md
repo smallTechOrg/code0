@@ -24,8 +24,9 @@ Lets the team take a build's code out of code0: download it as a zip, or push it
 | git | push `main` + tag over HTTPS, token in git env config only | `failed` with a plain reason |
 
 ## Business Rules
-- Every revision of a lineage goes to the same repo; only forward (an older revision after a newer one is refused).
-- One export per lineage at a time.
+- Every revision of a lineage goes to the same repo (the one its latest export used, whatever that export's status; recreated under the same name if deleted on GitHub); only forward (an older revision after a newer one is refused).
+- One export per lineage at a time; an export stuck pending/running for over 15 min (its process died) is marked failed so the lineage is never blocked.
+- The zip holds only the repo's regular files: no `.git`, no top-level `.code0/`, no symlinks or submodules, no unsafe paths; a repo over 512 MiB or 50 000 files is refused (409), and more than 4 simultaneous downloads get 503 "try again".
 - The token never appears on a command line, in a URL, in logs or in API responses; it is held by the service only.
 - Without a token, export is visibly disabled ("GitHub export isn't set up yet"); download always works.
 

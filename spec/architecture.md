@@ -125,12 +125,14 @@ def demo_ref(session: Session, build: Build) -> str | None | Literal[False]: ...
 # ---- Phase 4 ----------------------------------------------------------------------------------
 # storage/base.py — added to Storage (4B):
     def grant(self, key: str, method: Literal["GET", "PUT"], *, ttl_s: int,
-              create_only: bool = False) -> Grant: ...          # service side only
+              create_only: bool = False) -> Grant: ...          # service side only; LocalBucket.grant also
+                                                                # takes base_url= (the grants request's own base URL)
 @dataclass(frozen=True)
 class Grant: key: str; method: str; url: str; headers: dict[str, str]; expires_at: datetime; exists: bool
 # storage/service.py — ServiceBucket(build_id, api: WorkerApi) implements Storage for the worker:
 #   put/get via grants + httpx (600 s for bundles), log lines buffered and flushed as create-only chunks
-#   (same buffering rules as GcsBucket), any key outside builds/<build_id>/ → StorageError before any call.
+#   (same buffering rules as GcsBucket — both share storage/chunklog.py), any key outside
+#   builds/<build_id>/ → StorageError before any call.
 
 # claude/credentials.py (4C)
 class ClaudeCredentialProvider(Protocol):
@@ -158,7 +160,7 @@ class GitHubClient(Protocol):
 # zer0/identity.py (4F)
 @dataclass(frozen=True)
 class Zer0Identity: sub: str; tenant: str; email: str | None; name: str; role: Role | None
-                    linked: bool; slack_user_id: str | None; jti: str
+                    linked: bool; slack_user_id: str | None; jti: str; exp: int = 0
 class IdentityRefused(Exception): reason: str; decision: str   # reason = the plain sentence for the tool result
 async def verify_identity(header: str | None, settings: Settings, oidc: OidcClient) -> Zer0Identity: ...
 
@@ -243,7 +245,7 @@ src/code0/
   __init__.py
   __main__.py             # uvicorn.run("code0.main:app", host=CODE0_HOST, port=CODE0_PORT)
   main.py                 # create_app(), app; BodySizeLimitMiddleware (1 MiB, BODY_CAP_PREFIXES)
-  usertext.py             # Phase 3 (3D): strip_user_tags / USER_TAG_RE — shared by intake, retry API, worker
+  usertext.py             # Phase 3 (3D): strip_user_tags / USER_TAG_RE — shared by intake, retry API, iterate, worker; 4B: clean_hint / HINT_MIN / HINT_MAX moved here (DB-free for the worker)
   config.py
   logging.py              # REUSED from ontheroad/logging.py (JsonFormatter, RequestLoggingMiddleware minus the request_errors audit)
   errors.py               # AppError(code, message, status, detail) + handlers → error envelope
@@ -262,8 +264,9 @@ src/code0/
     base.py
     local.py
     gcs.py                # GcsBucket (Phase 2)
+    chunklog.py           # 4B: the chunked raw-log buffer shared by GcsBucket and ServiceBucket
     service.py            # 4B: ServiceBucket — the worker's Storage, via service-issued grants
-    grants.py             # 4B: grant issuing + key-prefix check + local blob HMAC
+    grants.py             # 4B: grant issuing + key-prefix check + local blob HMAC + /internal/blob routes
   notify/                 # 3B (3A stubs): base.py zer0.py log.py outbox.py messages.py loop.py routes.py
   tenants/                # 4C (4A stub routes): store.py service.py routes.py
   export/                 # 4E (4A stub routes): github.py service.py download.py routes.py
@@ -323,7 +326,7 @@ src/code0/
     __init__.py
     routes.py             # (S0 stub)
     static/
-      login.html  index.html  build.html  settings.html (4G)
+      login.html  index.html  build.html  settings.html (4G)  forbidden.html (4G: /settings 403 page)
       app.css
       app.js              # shared: api() with CSRF + 401 redirect, formatting, timers
       login.js  home.js  build.js  settings.js (4G)
@@ -408,9 +411,8 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_STORAGE` | (adds) `service` | (Phase 4) worker only: `ServiceBucket`; the runner sets it on every worker it starts |
 | `CODE0_BUILD_CLAIM` | — (runtime, set by the runner) | (Phase 4) the one-time claim code; not a config setting, popped from the env at worker start |
 | `CODE0_SIGNED_URL_TTL_S` | `900` | (Phase 4) storage grant lifetime |
-| `CODE0_SERVICE_ACCOUNT_EMAIL` | unset (from the metadata server on Cloud Run) | (Phase 4) the SA whose IAM `signBlob` signs GCS V4 URLs |
-| `CODE0_CREDENTIALS_STORE` | `env` | (Phase 4) `env` (owner login only, Phases 1–3 behaviour) \| `db` \| `secretmanager` |
-| `CODE0_CREDENTIALS_KEY` | unset → local: `{CODE0_DATA_DIR}/credentials.key` (generated, 0600, warning) | (Phase 4) Fernet key for the `db` store; required in production with `db` |
+| `CODE0_SERVICE_ACCOUNT_EMAIL` | unset (from the metadata server on Cloud Run) | (Phase 4) the SA whose IAM `signBlob` signs GCS V4 URLs; `deploy.sh` sets it on the service to `code0-run@…` |
+| `CODE0_CREDENTIALS_STORE` | `env` | (Phase 4) `env` (owner login only, Phases 1–3 behaviour) \| `db` \| `secretmanager` (needs `CODE0_GCP_PROJECT`; without it every store call fails `unavailable`) || `CODE0_CREDENTIALS_KEY` | unset → local: `{CODE0_DATA_DIR}/credentials.key` (generated, 0600, warning) | (Phase 4) Fernet key for the `db` store; required in production with `db` |
 | `CODE0_GITHUB_TOKEN` | unset (export disabled) | (Phase 4) secret; service only |
 | `CODE0_GITHUB_ORG` / `CODE0_GITHUB_API_URL` / `CODE0_GITHUB_PRIVATE` | `smallTechOrg` / `https://api.github.com` / `true` | (Phase 4) |
 | `CODE0_MCP_TOKEN` | unset (`/mcp` → 404) | (Phase 4) secret; the bearer Zer0 sends to code0's MCP endpoint |
@@ -568,7 +570,7 @@ metadata server — can reach only **its own build**.
   execution identity; the service checks the slot, expiry and `runner_ref` (the 2B guard), mints the
   bridge token and returns it with the build, the Claude env and the config. A claim is single-use: a
   second claim (another execution, or the build session replaying the code it read from
-  `/proc/<pid>/environ`) is refused. > **Assumed:** the claim code is visible in the Cloud Run execution's
+  `/proc/<pid>/environ`) is refused; a refusal is a 403 that never says which check failed. > **Assumed:** the claim code is visible in the Cloud Run execution's
   overrides to project viewers for the seconds before the worker claims it; that is acceptable (project
   viewers are smallTech operators, the code is single-use and dies with the claim) — the raw bridge token
   never appears there.
@@ -578,18 +580,43 @@ metadata server — can reach only **its own build**.
 - **Storage scoped per build by signed URLs.** The service (which keeps `roles/storage.objectAdmin`)
   issues short-lived grants for keys under `builds/<id>/` only. GCS: V4 signed URLs signed through the
   IAM Credentials `signBlob` API as `code0-run` (no key file) — hence `code0-run` gets
-  `roles/iam.serviceAccountTokenCreator` **on itself only**. Local: `/internal/blob/…` HMAC URLs (4B
-  exempts `/internal/blob/` from the app-wide 1 MiB body cap, or gives it its own larger limit, in
-  `main.py` — Conventions → "Request body cap").
-  The worker's `ServiceBucket` keeps the `GcsBucket` chunked-log design (create-only chunks via
-  `create_only` grants). Bundles stream with 600 s timeouts; no size goes through the service.
+  `roles/iam.serviceAccountTokenCreator` **on itself only**; every PUT grant also signs
+  `x-goog-content-length-range: 0,2147483648` (one object ≤ 2 GiB). Local: `/internal/blob/…` HMAC URLs
+  whose base is the base URL of the grants request itself (`/internal/blob/` is exempt from the
+  app-wide 1 MiB body cap and has its own 2 GiB per-object cap → 413; Conventions → "Request body
+  cap"; contract in spec/api.md).
+  The worker's `ServiceBucket` keeps the `GcsBucket` chunked-log design (`storage/chunklog.py`,
+  shared by both; create-only chunks via `create_only` grants). Bundles stream with 600 s timeouts;
+  with GCS no byte goes through the service. The worker flushes its buffered log before every terminal
+  transition (the transition retires the token, and its storage grants die with it).
+- **Slot-holding writes only.** Every worker write endpoint (heartbeat, events, session, claude-status,
+  transition, storage grants) answers 409 unless the build holds its tenant slot (`running`/`waiting`/
+  `paused`); the ask bridge's endpoints answer 401 in that case. Re-queueing an interrupted build and a
+  hint & retry both clear `bridge_token_hash` (re-queueing also clears the claim; every dispatch issues
+  a fresh one), so a lingering old execution can never write to the attempt that follows; the next
+  claim mints a fresh token. The claim itself refreshes
+  `heartbeat_at`, and its `config.internal_url` is the URL the worker's ask bridge calls.
+- **Bounded tenant-wide effect.** `claude-status` and the `paused` transition act on the build's tenant
+  (its Claude status, hence its queue): the service clamps a reported `resets_at` / `paused_until` to
+  `[now, now + 8 days]`, and a `limited` report without a reset time means now + 5 h — a build session
+  can hold back its tenant's dispatch for a bounded time, never indefinitely. The `paused` highlight's
+  title is written by the server, not taken from the worker.
 - **Iterate base bundles** are copied by the service (`builds/<parent>/repo.bundle` →
-  `builds/<child>/base.bundle`), so a worker never needs another build's prefix.
+  `builds/<child>/base.bundle`), so a worker never needs another build's prefix. `GcsBucket.copy` is a
+  server-side JSON-API `rewrite` loop (looping on its token, so large objects complete; no bytes pass
+  through code0); `LocalBucket.copy` copies the file.
 - **Network:** the job no longer needs the VPC (no Cloud SQL), so Direct VPC egress is removed from the
   job: it reaches only the public internet (Anthropic, PyPI for `uv sync`, the service URL).
-- **What stays reachable** (the new accepted surface): the build's own bridge token (it is in
-  `.code0/mcp.json` anyway) and therefore its own build's API and objects; its tenant's Claude token
-  (inherent); the job SA's metadata token (no roles at all); the public internet.
+- **What a build session can still reach after B3** (the new accepted surface — PENDING-HUMAN owner
+  acceptance, Security notes): the build's own bridge token (it is in `.code0/mcp.json` anyway) and
+  therefore its own build's internal API and `builds/<id>/` objects (each object ≤ 2 GiB), only while
+  the build holds its slot; through that API, the **bounded tenant-wide effect** above (it can report
+  its tenant `limited` or pause its build, holding back its tenant's queue for at most now + 8 days); its
+  tenant's Claude token (inherent: the CLI needs it); the job SA's metadata token (no roles at all); the
+  public internet. On Cloud Run the one-time claim code is also visible in the execution's overrides
+  (to project viewers, not to other tenants' sessions) until the worker redeems it, which it does within
+  seconds of starting. It cannot reach the database, other builds' objects, the session secret, the Zer0
+  client secret, the GitHub token, the MCP token or other tenants' Claude logins.
 
 ### Tenant Claude logins (`tenants/`, `claude/credentials.py`, Phase 4, slice 4C)
 
@@ -598,47 +625,89 @@ metadata server — can reach only **its own build**.
 - Resolution for tenant T: T's stored token → `{"CLAUDE_CODE_OAUTH_TOKEN": token}` (source `tenant`);
   else, if T == `CODE0_ZER0_TENANT` (the home tenant), the owner provider (source `owner`; locally `{}` =
   the logged-in CLI); else `{}` with source `none` — and `intake.service.create_build` /
-  `builds.iterate` / MCP `start_build` refuse with 409 before any CLI call.
+  `builds.iterate` / `builds.retry` / MCP `start_build` / "Test login" refuse with 409 before any CLI
+  call (`tenants.service.require_claude_login`). A store that can't be read
+  (`CredentialStoreError`) → 503 `unavailable`.
+- **At the claim:** a build whose tenant has source `none` (e.g. its login was removed while it was
+  queued) is never handed `{}` (which locally would fall through to the developer's own CLI login): the
+  service fails it — `failure_kind = auth`, reason "This team has no Claude login, so the build couldn't
+  start. A code0 admin can add one in Settings; then retry the build." — commits, and refuses the claim
+  (403). A `CredentialStoreError` at the claim → 503 `unavailable`, rolled back, so the claim stays
+  redeemable and the worker's retrying client tries again.
 - **DbEncryptedStore:** `cryptography.fernet.Fernet(CODE0_CREDENTIALS_KEY)`; ciphertext in
   `tenant_settings`. Locally a missing key is generated into `{CODE0_DATA_DIR}/credentials.key` (0600)
   with a WARNING; production + `db` + no key → refuse to start. Rotating the key is out of scope.
-- **SecretManagerStore** (`google-cloud-secret-manager`, ADC): secret `code0-claude-token-<tenant>` must
+- **SecretManagerStore** (`google-cloud-secret-manager`, ADC; project `CODE0_GCP_PROJECT`, required):
+  secret `code0-claude-token-<tenant>` (characters a secret id can't hold — anything outside
+  `[A-Za-z0-9_-]` — become `_`) must
   already exist (provisioned by `deploy.sh`, PENDING-DEPLOY) — `put` = `add_secret_version` then disable
   older enabled versions; `get` = access `latest` (cached 60 s; `NotFound`/no enabled version → None);
   `delete` = disable all versions. Tests run the real client with REST transport against
   `tests/fixtures/fake_secretmanager.py`.
-- The token is accepted only from the admin API, never logged (the `SecretStr` pattern of `config.py`),
-  never returned; "Test login" runs the CLI with that env and records only ok/message.
+- The token is accepted only from the admin API (surrounding whitespace trimmed before validation),
+  never logged (the `SecretStr` pattern of `config.py`), never returned; "Test login" runs the CLI with
+  that env (the intake argv, `cli.intake_argv`, kind `credential_check`) and records only ok/message.
+  Saving or removing a token clears the last "Test login" result. With `CODE0_CREDENTIALS_STORE=env`
+  there is nothing to save: PUT/DELETE answer 409.
 
 ### GitHub export and download (`export/`, Phase 4, slice 4E)
 
-- Export job (background thread in the service, one per lineage): clone the revision's `repo.bundle` into
-  a temp dir; repo name = previous `done` export of the lineage's `repo_full_name`, else create
+- Export job (background thread in the service, one per lineage): clone the revision's `repo.bundle`
+  bare (fsck on, hooks off) into a temp dir; the repo is the one named by the lineage's **latest export
+  that has a `repo_full_name`, whatever its status** (looked up with `get_repo`; a repo deleted on
+  GitHub is created again under the same name), else a new
   `<CODE0_GITHUB_ORG>/<slug(title)[:40]>-<root id without "b_">` (private per `CODE0_GITHUB_PRIVATE`,
   description = title + "— built by code0"; on `name_taken` try `-2`, `-3` once each); `git push` of
-  `main` and tag `code0-rev-<revision>` with `push_env()`; a non-fast-forward (an older revision after a
-  newer one) is refused up front by comparing revisions with the lineage's last `done` export. Status in
-  `exports`. Timeout 10 min.
-- `HttpGitHubClient` uses httpx; the token comes from `CODE0_GITHUB_TOKEN` (fine-grained PAT).
+  `<sha>:refs/heads/main` and `<sha>:refs/tags/code0-rev-<revision>` (no force) with `push_env()`; a
+  non-fast-forward (an older revision after a newer one) is refused up front by comparing revisions
+  with the lineage's `done` exports, and again in the job just before the push. Status in `exports`.
+  Timeout 10 min.
+- **Stale exports:** a `pending`/`running` export older than 15 min (its process died) is marked
+  `failed` ("The export was interrupted. Try again.") at service start, on `GET …/exports/{id}`, and when
+  the lineage is next exported — a crash never blocks a lineage for good.
+- **Cloud Run caveat (background thread):** the service runs `min-instances 0` with request-based CPU
+  (CPU throttled outside requests), so an export thread only gets CPU while some request is in flight.
+  **Decision: accept it, with the mitigation above — no `--no-cpu-throttling`.** The UI polls the export
+  every 2 s while the person waits, which keeps the instance up and its CPU allocated for the whole push
+  (a push of one bundle takes seconds); if the person leaves and the instance is throttled or scaled
+  away, the 15-min stale rule fails the export and "Export again" re-runs it (the push is a fast-forward
+  to the same repo, so a repeat is harmless). Instance-based CPU would bill every idle instance-minute
+  for a rare, short, user-attended action.
+- `HttpGitHubClient` uses httpx; the token comes from `CODE0_GITHUB_TOKEN` (fine-grained PAT). The
+  `http.<origin>.extraHeader` carrying it is scoped to the git host (`https://github.com/` for the
+  public API; the API's own origin for GitHub Enterprise or the test fake).
   > **Assumed:** a token secret now, a GitHub App later — the `GitHubClient` interface hides which; only
   `push_env()` and the auth header would change.
-- Download: `git archive --format=zip --prefix=<slug>/ HEAD` streamed from a temp clone (no `.git`, no
-  `.code0/`). Viewer role: the code is team-internal, like the build page.
+- Download (`export/download.py`): the zip is built from git objects, not `git archive` — a bare
+  `transfer.fsckObjects` clone of the bundle (no checkout), `git ls-tree -r -l -z HEAD` sized up front
+  (over 512 MiB uncompressed or 50 000 files → 409 "This repo is too big to download here."), blobs
+  streamed through one `git cat-file --batch` in 64 KiB chunks into a streaming zip under `<slug>/`.
+  Only regular files go in: symlinks, submodules, unsafe paths (absolute, `..`/`.`/empty parts,
+  backslash, control chars, drive letters), any `.git` part and the top-level `.code0/` are left out.
+  At most 4 concurrent downloads per process (beyond → 503 `unavailable`); the temp clone is removed
+  when the stream ends. Viewer role: the code is team-internal, like the build page.
 
 ### Zer0 MCP surface (`zer0/`, Phase 4, slice 4F)
 
 - Mounted at `/mcp` by `zer0/server.mount(app)`: the `mcp` SDK's `MCPServer` streamable-HTTP app in
   stateless, JSON-response mode, behind an ASGI middleware that checks `Authorization: Bearer
-  <CODE0_MCP_TOKEN>` (constant time; 401 before MCP) and exposes the raw `X-Zer0-Identity` header to the
-  tool handlers through the request context.
+  <CODE0_MCP_TOKEN>` (constant time; 401 before MCP), caps the request body at 256 KiB (413
+  `payload_too_large`; `/mcp` is outside the app-wide `BODY_CAP_PREFIXES`) and exposes the raw
+  `X-Zer0-Identity` header to the tool handlers through the request context.
 - `verify_identity` — exactly zer0 `spec/identity.md` §A: RS256 signature with the key from Zer0's JWKS
   (discovery of `CODE0_ZER0_ISSUER`, cached ≤ 1 h, one refetch on an unknown `kid` — the existing
-  `auth.oidc.OidcClient` caches are reused); `iss` = issuer; `aud` = `code0` (the agent's own name);
-  `exp`/`iat` required, leeway 60 s, `exp - iat ≤ 300`; `typ == "zer0-identity"`; `tenant ==
-  CODE0_ZER0_TENANT`; role = `roles[0]` mapped with the `viewer < editor < admin` order (unknown/missing →
-  no access). Extra claims `linked`, `slack_user_id`, `email` (absent when unlinked) are read. `jti`s of
-  accepted `start_build` calls are remembered for 10 min (in memory; a replay is refused). Never logs the
-  token; logs `event=auth` with `sub`, `tenant`, `tool`, `decision`.
+  `auth.oidc.OidcClient` caches are reused; such refetches are rate-limited to one per 10 s per process,
+  so made-up `kid`s cannot hammer Zer0); `iss` = issuer; `aud` must **equal** `code0` (the agent's own
+  name, `CODE0_ZER0_CLIENT_ID`) as a string — strict: a list containing it is refused;
+  `exp`/`iat`/`sub`/`jti` required, leeway 60 s, `exp - iat ≤ 300`; `typ == "zer0-identity"`; `tenant ==
+  CODE0_ZER0_TENANT`; role = `roles[0]` only, mapped with the `viewer < editor < admin` order
+  (unknown/missing → no access). Extra claims: `linked` (only `true` counts — a missing claim means
+  unlinked, and a `slack:` subject is never linked whatever the claim says), `slack_user_id`, `email`
+  (read only for linked identities). `jti`s of accepted `start_build` calls are remembered for 10 min (in
+  memory, per process); a replay is refused ("That request was already used once. Ask Zer0 again."). The
+  `jti` is consumed **before** the Claude-login check, so a refused start cannot be replayed either.
+  Never logs the token; logs `event=auth` with `sub`, `tenant`, `tool`, `decision`, plus `role` on
+  allowed calls (and `build_id` on an allowed `start_build`).
 - Rollout switch: the contract's `<AGENT>_REQUIRE_IDENTITY` has no "legacy" mode to fall back to here —
   every code0 tool acts for a person — so code0 behaves as `REQUIRE_IDENTITY=true` always (a missing
   header is refused). With no `CODE0_ZER0_ISSUER` the header cannot be verified: every tool call is
@@ -648,18 +717,23 @@ metadata server — can reach only **its own build**.
   claims); `linked: false` (`slack:<team>:<user>` subs) may use read tools but get no durable row and
   cannot start builds (zer0 identity.md: no durable per-person data for unlinked tokens).
 - `start_build` calls the same `intake.service` path as the web form with `skip_intake=true`,
-  `notify=true`, `origin='mcp'`; Zer0 shows its Confirm/Cancel buttons because the tool is not
-  `readOnlyHint` (zer0 spec/agent.md → "Actions need confirmation").
+  `notify=true`, `origin='mcp'` — without touching the person's `notify_default`; Zer0 shows its
+  Confirm/Cancel buttons because the tool is not `readOnlyHint` (zer0 spec/agent.md → "Actions need
+  confirmation").
+- Read tools never expose emails: `list_builds` gives the creator's name only. Its `failed` filter is
+  status `failed` alone (cancelled builds appear only under `all`).
+- Zer0-side registration (PENDING-HUMAN): spec/capabilities/zer0-agent.md → "Registration in Zer0".
 
 ## Conventions
 
 - **Naming:** modules `snake_case`; ORM classes singular `CamelCase` (`Build`, `QuestionCard`), tables plural `snake_case`; build ids `b_xxxxxxxxxx`; event kinds and statuses lower `snake_case` strings (spec/data.md), defined once as `StrEnum`s in `db/models.py`.
-- **Error envelope** at every API boundary: `{"error": {"code": "<snake_case>", "message": "<plain English>", "detail": {}}}`. Codes: `unauthenticated` 401, `forbidden` 403, `csrf` 403, `not_found` 404, `method_not_allowed` 405, `conflict` 409, `payload_too_large` 413, `validation` 422, `demo_starting` 503, `internal` 500 (never a stack trace). HTML routes render a plain error page instead.
+- **Error envelope** at every API boundary: `{"error": {"code": "<snake_case>", "message": "<plain English>", "detail": {}}}`. Codes: `unauthenticated` 401, `forbidden` 403, `csrf` 403, `not_found` 404, `method_not_allowed` 405, `conflict` 409, `payload_too_large` 413, `validation` 422, `demo_starting` 503, `unavailable` 503 (Phase 4: a dependency — credential store, storage, download slots — is down or busy; try again), `internal` 500 (never a stack trace; a few Phase 4 storage failures send `internal` with status 503). The local blob route also answers `precondition_failed` 412 (create-only PUT on an existing object). HTML routes render a plain error page instead.
 - **Request body cap:** `main.py`'s pure-ASGI `BodySizeLimitMiddleware` refuses any body over 1 MiB
   (`MAX_BODY_BYTES`) under `BODY_CAP_PREFIXES = ("/api/", "/auth/", "/internal/")` with 413
   `payload_too_large` — by `Content-Length` without reading, or for a chunked body after reading at most
-  cap + 1 bytes (then replayed). `/apps/` (the demo proxy) is not capped. Phase 4 (4B) must exempt
-  `/internal/blob/` (multi-MB log chunks and bundles) or give it its own larger limit (spec/api.md).
+  cap + 1 bytes (then replayed). `/apps/` (the demo proxy) is not capped. Phase 4 (4B):
+  `BODY_CAP_EXEMPT_PREFIXES = ("/internal/blob/",)` — that route (multi-MB log chunks and bundles)
+  enforces its own 2 GiB per-object cap while streaming (spec/api.md); `/mcp` has its own 256 KiB cap.
 - **Logging:** one JSON object per line to stdout: `ts`, `level`, `event`, plus fields. Required events: `request` (method, path, status, latency_ms), `claude_call` (spec/agent.md §10), `highlight`, `limit`, `dispatch` (build_id, action), `demo` (build_id, action, port, ms), `auth` (sub, tenant, decision). Never log tokens, cookies, prompts, or raw stream lines.
 - **Settings/singletons** expose reset seams: `reset_settings()`, `db.engine.reset_engine()`, `storage.reset_storage()`.
 - **Time:** `datetime.now(UTC)` only via `code0.db.models.utcnow()` (monkeypatchable).
@@ -707,10 +781,12 @@ metadata server — can reach only **its own build**.
   > builds.
   >
   > **Scheduled:** Phase 4 slice **4B**, built and verified before 4C (per-tenant logins). Design:
-  > "Worker isolation (B3 structural fix)" above; IAM: "Phase 4 deploy plan" below. After 4B the build
-  > session can reach only its own build's API + objects, its tenant's Claude token, the job SA's
-  > role-less metadata token and the public internet — **PENDING-HUMAN:** the owner accepts that
-  > remaining surface.
+  > "Worker isolation (B3 structural fix)" above; IAM: "Phase 4 deploy plan" below. **Built (4B).**
+  > After B3 the build session can reach only what "Worker isolation" → "What a build session can still
+  > reach after B3" lists: its own build's API + objects while the build holds its slot (incl. the
+  > bounded tenant-wide Claude-status effect), its tenant's Claude token, the job SA's role-less
+  > metadata token, the public internet, and — on Cloud Run, until redeemed — the one-time claim code
+  > in the execution's overrides. **PENDING-HUMAN:** the owner accepts that remaining surface.
 - Demo responses are served on the same origin as code0: the proxy never forwards `code0_session`, and
   code0's cookies are `Path=/` but `HttpOnly`; state-changing code0 APIs require the CSRF header, so a demo
   page's scripts cannot act as the user. > **Assumed:** same-origin demos are acceptable for an internal tool.
@@ -792,13 +868,25 @@ Changes to the Phase 2 plan above — the dry-run output must show exactly these
 | Job `code0-worker` secrets | `CLAUDE_CODE_OAUTH_TOKEN` ← `code0-claude-oauth-token`, `CODE0_DATABASE_URL` ← `code0-database-url` | **none** (`--clear-secrets`): the Claude env comes from the claim response; no DB |
 | Job `code0-worker` network | Direct VPC egress, private ranges | **none** (`--clear-network`): public egress only; nothing private to reach |
 | Job `code0-worker` env | … `CODE0_STORAGE=gcs`, `CODE0_GCS_BUCKET` | `CODE0_ENV=production`, `CODE0_STORAGE=service`, `CODE0_INTERNAL_URL`, `CODE0_HARNESS_DIR` (baked); no bucket name, no Zer0 settings (the runner also passes `CODE0_STORAGE=service` + the claim per execution) |
-| SA `code0-worker` | `storage.objectAdmin` on the bucket; `secretAccessor` on the two secrets | **no roles at all** — `deploy.sh` step `iam` **removes** the three old bindings (`remove-iam-policy-binding`, idempotent: a missing binding is not an error). The SA stays as the job's identity |
+| SA `code0-worker` | `storage.objectAdmin` on the bucket; `secretAccessor` on the two secrets | **no roles at all** — `deploy.sh` step `iam` **removes** the three old bindings (`remove-iam-policy-binding`). Only gcloud's "policy binding … not found" answer (already removed) is tolerated; any other failure (an API status such as `NOT_FOUND` for a missing secret/bucket, `PERMISSION_DENIED`, network) aborts the deploy with gcloud's error. The SA stays as the job's identity |
 | SA `code0-run` | `storage.objectAdmin` on the bucket; `secretAccessor` per service secret; run roles on the job; `serviceAccountUser` on `code0-worker` | unchanged **plus** `roles/iam.serviceAccountTokenCreator` on **itself** (`iam.serviceAccounts.signBlob` for V4 signed URLs); `secretAccessor` on `code0-github-token` and `code0-mcp-token`; `secretAccessor` + `secretVersionAdder` + `secretVersionManager` on each `code0-claude-token-<tenant>` |
-| Service `code0` secrets | session secret, Zer0 client secret, DB URL, Claude token | + `CODE0_GITHUB_TOKEN` ← `code0-github-token`, `CODE0_MCP_TOKEN` ← `code0-mcp-token`; env `CODE0_CREDENTIALS_STORE=secretmanager` |
+| Service `code0` secrets | session secret, Zer0 client secret, DB URL, Claude token | + `CODE0_MCP_TOKEN` ← `code0-mcp-token`; + `CODE0_GITHUB_TOKEN` ← `code0-github-token` **only once that secret has a version** (Cloud Run refuses a reference to a versionless secret; until then the service deploys without it and export stays off); env `CODE0_CREDENTIALS_STORE=secretmanager`, `CODE0_SERVICE_ACCOUNT_EMAIL=code0-run@…` |
 | New secrets (step `secrets`) | — | `code0-mcp-token` (generated, 64 hex), `code0-github-token` (created empty; value is PENDING-HUMAN), `code0-claude-token-<tenant>` for each tenant in `TENANTS` (default `smalltech`; created empty; value set from `/settings`) |
 | `code0-claude-oauth-token` | service + job | **service only** (owner fallback for the home tenant and intake) |
 | `code0-database-url` | service + job + migrate | service + migrate |
+| Migrate job `code0-migrate` | runs as `code0-worker` | runs as **`code0-run`** (the only SA that may still read `code0-database-url`); keeps the VPC for Cloud SQL |
+
+Knobs (env of `deploy.sh`): `B3` (default `1` = the Phase 4 plan above; `0` = rollback: restores the
+Phase 2 job settings and bindings) and `TENANTS` (space-separated tenant names, default `smalltech`,
+each `^[a-z0-9][a-z0-9-]{0,40}$`; one `code0-claude-token-<tenant>` secret each).
+
+Step `verify` (B3): reads the IAM policy of the bucket, `code0-database-url` and
+`code0-claude-oauth-token`; a policy that cannot be read is a failed check (reported loudly, never
+"ok"), and the step exits 1 if any read failed or the job SA is still listed.
 
 `deploy/README.md` (4B) documents the change, the verification commands (spec/roadmap.md → Phase 4
 PENDING items) and the rollback (re-deploying the Phase 3 image needs the old job config: `IMAGE_TAG=<old>
-deploy.sh --apply --only iam,job,service` with `B3=0`, a switch that restores the Phase 2 job settings).
+B3=0 deploy.sh --apply --only iam,job,service`). **Rollback caveat:** a Phase 3 image cannot insert
+builds on the `0004` schema (`builds.root_build_id` is `NOT NULL` without a server default), so a full
+rollback also needs a deliberate `alembic downgrade 0003_away_mode` through the migrate job (it drops
+the Phase 4 columns and tables).

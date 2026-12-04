@@ -230,7 +230,7 @@ per-build answer timeout), `demo-serving` (serving a chosen commit). Contracts: 
   hint history), partial-demo link on failed builds. Notifications go out through the `Notifier` chosen
   by `CODE0_NOTIFIER`; locally `log` (a JSON log line) or the fake Zer0 endpoint in tests.
 - Still labelled stubs: "Export to GitHub", "Download repo", "Iterate on this build" chat box,
-  "Settings" / Claude account panel.
+  "Settings" / Claude account panel (all real since Phase 4; no labelled stubs remain).
 
 **Build order (strictly sequential):** 3A → 3B → 3C → 3D → 3E.
 
@@ -266,10 +266,12 @@ per-build answer timeout), `demo-serving` (serving a chosen commit). Contracts: 
   in spec/api.md → "Outbound: Zer0 notify" (HTTP Basic with the agent's OIDC client credentials,
   recipient by Zer0 `sub`, delivery as a Slack DM through the person's `slack_user_link`, dedupe by
   `dedupe_key`). code0 never edits Zer0.
-- **PENDING-DEPLOY:** new image + `code0-migrate` run for `0003_away_mode`; service env
+- **PENDING-DEPLOY:** new image + `code0-migrate` run for `0003_away_mode` (now subsumed by the Phase 4
+  deploy: `alembic upgrade head` applies `0003` and `0004` in one run); service env
   `CODE0_NOTIFIER=zer0` (and `CODE0_ZER0_NOTIFY_URL` only if Zer0 picks another path) once the Zer0
   endpoint is live. The service already holds `CODE0_ZER0_CLIENT_SECRET`; no new secret.
-- **PENDING-HUMAN:** apply `0003_away_mode` to the local dev DB `code0` (`uv run alembic upgrade head`).
+- **PENDING-HUMAN:** apply `0003_away_mode` to the local dev DB `code0` (`uv run alembic upgrade head`;
+  after Phase 4 the same command goes straight to `0004_living_projects`).
 
 **How the user tests it:** apply the migration (above), run with `CODE0_NOTIFIER=log`, sign in (dev),
 tick "Notify me in Slack" and pick "Decide for me after 5 minutes", start a build; the server log shows
@@ -319,7 +321,7 @@ login panel. No labelled stubs remain.
 | Slice | Owns (no other Phase-4 slice edits these) | Depends on |
 |---|---|---|
 | **4A Foundations** | `src/code0/db/migrations/versions/0004_living_projects.py` (new), `src/code0/db/models.py`, `src/code0/config.py`, `.env.example`, `pyproject.toml` + `uv.lock` (adds `cryptography` explicitly, `google-cloud-secret-manager`), `src/code0/main.py` (registers 4B–4F routers/mounts), `src/code0/builds/routes.py` (BuildSummary/BuildDetail Phase-4 fields: revision, lineage, origin, exports), **stubs** with the signatures in spec/architecture.md: `src/code0/builds/iterate.py` (empty router + `create_revision` raising `NotImplementedError`), `src/code0/worker/iterate.py` (`prepare_workspace`, `render_prompt` raising `NotImplementedError`), `src/code0/export/__init__.py`, `export/routes.py` (empty router), `src/code0/tenants/__init__.py`, `tenants/routes.py` (empty router), `src/code0/zer0/__init__.py`, `zer0/server.py` (`mount(app)` no-op → `/mcp` 404); tests `tests/unit/core/test_migration_0004.py`, `tests/integration/builds/test_phase4_fields.py` | Phase 3 |
-| **4B B3 structural fix: worker → internal API only** | `src/code0/worker/**` **except** `worker/iterate.py` and `worker/highlights.py` (`__main__.py` claim instead of token/mint, `api.py` new internal-API client, `session.py`, `checkpoint.py`, `token.py` (finished nudge only), `workspace.py`, `claude_session.py`, `failures.py` (`done_line` also accepts `CODE0_DONE revision=N`)), `src/code0/builds/internal_routes.py`, `src/code0/builds/worker_ops.py` (new: the state transitions the worker used to do in SQL), `src/code0/builds/queue.py` (dispatch issues a one-time claim code), `src/code0/builds/runner.py`, `src/code0/builds/runner_cloudrun.py`, `src/code0/storage/**` (new `service.py` ServiceBucket, new `grants.py`, `local.py` numbered chunks + local blob signing, `gcs.py` V4 signed URLs, `base.py`, `__init__.py`), `src/code0/claude/cli.py` (`child_env(..., credential_env=)`; call kinds `iterate`, `credential_check`), `src/code0/demos/launcher.py` (verify uses whatever `Storage` it is given; no DB import), `src/code0/main.py` (only the request body cap: exempt `/internal/blob/` from `BODY_CAP_PREFIXES` / `BodySizeLimitMiddleware`, or give it its own larger limit sized for a checkpoint bundle — a multi-MB blob PUT must not get 413 `payload_too_large`; 4A owns the rest of `main.py`, and the order is sequential), `src/code0/usertext.py` (only if 4B moves `queue.clean_hint` / `HINT_MAX` there: the worker's `render_retry_prompt` uses them today and must stop importing `code0.builds.queue`, which imports the DB engine; `strip_user_tags` stays as is). 4B also moves the Phase-3 retry hand-over into the claim (`retry_pending` cleared server-side, `WorkerBuild.retry`) and wires the iterate seam: `session.py` calls `worker.iterate.prepare_workspace` / `render_prompt` (4A stubs; 4B's tests monkeypatch them) when `parent_build_id` is set and the build has no checkpoint of its own. Files: `deploy/deploy.sh`, `deploy/README.md`, `tests/unit/deploy/test_deploy_static.py`, `tests/fixtures/fake_gcs.py` (XML-API signed PUT/GET), `tests/fixtures/stub_worker.py`, `tests/unit/worker/**`, `tests/integration/worker/**`, `tests/unit/storage/**`, `tests/integration/builds/test_worker_api.py` (new), `tests/integration/builds/test_token_guard.py`, `tests/integration/builds/test_cloudrun_flow.py` | 4A |
+| **4B B3 structural fix: worker → internal API only** | `src/code0/worker/**` **except** `worker/iterate.py` and `worker/highlights.py` (`__main__.py` claim instead of token/mint, `api.py` new internal-API client, `session.py`, `checkpoint.py`, `token.py` (finished nudge only), `workspace.py`, `claude_session.py`, `failures.py` (`done_line` also accepts `CODE0_DONE revision=N`)), `src/code0/builds/internal_routes.py`, `src/code0/builds/worker_ops.py` (new: the state transitions the worker used to do in SQL), `src/code0/builds/queue.py` (dispatch issues a one-time claim code), `src/code0/builds/runner.py`, `src/code0/builds/runner_cloudrun.py`, `src/code0/storage/**` (new `service.py` ServiceBucket, new `grants.py`, new `chunklog.py` (the chunked-log buffer shared by `GcsBucket` and `ServiceBucket`), `local.py` numbered chunks + local blob signing, `gcs.py` V4 signed URLs, `base.py`, `__init__.py`), `src/code0/claude/cli.py` (`child_env(..., credential_env=)`; call kinds `iterate`, `credential_check`), `src/code0/demos/launcher.py` (verify uses whatever `Storage` it is given; no DB import), `src/code0/main.py` (only the request body cap: exempt `/internal/blob/` from `BODY_CAP_PREFIXES` / `BodySizeLimitMiddleware` — built as `BODY_CAP_EXEMPT_PREFIXES`, with the blob route's own 2 GiB per-object cap — so a multi-MB blob PUT never gets the 1 MiB 413; 4A owns the rest of `main.py`, and the order is sequential), `src/code0/usertext.py` (4B moved `clean_hint` there, so the worker's `render_retry_prompt` no longer imports `code0.builds.queue`, which imports the DB engine; `strip_user_tags` stays as is). 4B also moves the Phase-3 retry hand-over into the claim (`retry_pending` cleared server-side, `WorkerBuild.retry`) and wires the iterate seam: `session.py` calls `worker.iterate.prepare_workspace` / `render_prompt` (4A stubs; 4B's tests monkeypatch them) when `parent_build_id` is set and the build has no checkpoint of its own. Files: `deploy/deploy.sh`, `deploy/README.md`, `tests/unit/deploy/test_deploy_static.py`, `tests/fixtures/fake_gcs.py` (XML-API signed PUT/GET), `tests/fixtures/stub_worker.py`, `tests/unit/worker/**`, `tests/integration/worker/**`, `tests/unit/storage/**`, `tests/integration/builds/test_worker_api.py` (new), `tests/integration/builds/test_token_guard.py`, `tests/integration/builds/test_cloudrun_flow.py` | 4A |
 | **4C Per-tenant Claude logins** | `src/code0/tenants/**` (replaces the stub: `store.py` TenantCredentialStore + DbEncryptedStore + SecretManagerStore, `service.py` incl. `require_claude_login(tenant)` raising the 409 `AppError` — also called by 4D's `create_revision` and 4F's `start_build`, `routes.py`), `src/code0/claude/credentials.py` (TenantCredentialProvider), `src/code0/intake/service.py` + `src/code0/intake/routes.py` (refuse a build when the tenant has no Claude login), `tests/fixtures/fake_secretmanager.py` (new, REST), `tests/unit/tenants/**`, `tests/integration/tenants/**` | 4B (**hard**: the claim response is the only way a worker gets Claude credentials) |
 | **4D Iterate** | `src/code0/builds/iterate.py` (replaces the stub), `src/code0/worker/iterate.py` (replaces the stub), `src/code0/worker/highlights.py` (rule 22), `src/code0/prompts/iterate.md` (new), `src/code0/prompts/_rules.md` (new: the BINDING STACK / BASE PATH / RUN MANIFEST blocks moved out of `build.md`), `src/code0/prompts/build.md` (renders `{{rules}}`; text otherwise unchanged), `src/code0/prompts/__init__.py` (`render()` supplies `rules` from `_rules.md`), `tests/unit/iterate/**`, `tests/integration/iterate/**`, `tests/fixtures/streams/iterate_*.jsonl` | 4B (worker seam), 4C (`require_claude_login`), 4A |
 | **4E GitHub export + Download repo** | `src/code0/export/**` (`github.py` GitHubClient + HttpGitHubClient, `service.py`, `download.py`, `routes.py` replaces the stub), `tests/fixtures/fake_github.py` (new), `tests/unit/export/**`, `tests/integration/export/**` | 4A |
@@ -349,17 +351,24 @@ login panel. No labelled stubs remain.
 5. Working tree clean, `phase-4: …` committed and pushed; README documents iterate, export (token), download, the MCP surface (bearer + Zer0 registration) and tenant settings; the human steps below are listed.
 
 **PENDING items (Phase 4)**
-- **PENDING-DEPLOY (B3):** deploy the new image and run `code0-migrate` for `0004_living_projects`;
-  `deploy.sh --apply --only iam,job,service` applies the new IAM plan (spec/architecture.md → "Phase 4
-  deploy plan"): job without secrets and without VPC egress, job SA without bucket or secret roles,
-  `code0-run` with `roles/iam.serviceAccountTokenCreator` on itself. Then verify:
-  `gcloud storage buckets get-iam-policy gs://code0-builds-ai-agent-boilerplate0` and
-  `gcloud secrets get-iam-policy code0-database-url` / `code0-claude-oauth-token` list no
-  `code0-worker` member, and re-run the Phase 2 deployed e2e (`test_real_build.py` with
-  `CODE0_E2E_BASE_URL` + `CODE0_E2E_SESSION_COOKIE`).
+- **PENDING-DEPLOY (B3):** `deploy.sh --apply --only secrets,image,migrate` (new image; `code0-migrate`
+  — now running as `code0-run` — applies `0004_living_projects`), then `deploy.sh --apply --only
+  iam,job,service,verify` applies the new IAM plan (spec/architecture.md → "Phase 4 deploy plan"; knobs
+  `B3=1` default, `TENANTS`): job without secrets and without VPC egress, job SA without bucket or
+  secret roles (removals tolerate only "binding not found"), `code0-run` with
+  `roles/iam.serviceAccountTokenCreator` on itself, service env `CODE0_SERVICE_ACCOUNT_EMAIL`. Step
+  `verify` checks that `gcloud storage buckets get-iam-policy gs://code0-builds-ai-agent-boilerplate0`
+  and `gcloud secrets get-iam-policy code0-database-url` / `code0-claude-oauth-token` list no
+  `code0-worker` member (an unreadable policy fails loudly; exit 1 if the member is still listed). Then
+  re-run the Phase 2 deployed e2e (`test_real_build.py` with `CODE0_E2E_BASE_URL` +
+  `CODE0_E2E_SESSION_COOKIE`). Rollback: `IMAGE_TAG=<old> B3=0 deploy.sh --apply --only
+  iam,job,service` — a Phase 3 image cannot insert builds on the `0004` schema, so a full rollback also
+  needs `alembic downgrade 0003_away_mode` through the migrate job.
 - **PENDING-HUMAN (owner):** accept the remaining, narrower build-session reach after B3 (its own
-  build's token and objects, its tenant's Claude token, public internet; spec/architecture.md →
-  Security notes).
+  build's token, API and objects while it holds its slot, incl. the bounded tenant-wide Claude-status
+  effect; its tenant's Claude token; the public internet; the one-time claim code visible in the
+  execution overrides until redeemed — spec/architecture.md → "Worker isolation" → "What a build
+  session can still reach after B3").
 - **PENDING-DEPLOY (tenant logins):** `CODE0_CREDENTIALS_STORE=secretmanager` on the service; `deploy.sh`
   step `secrets` creates (empty) `code0-claude-token-<tenant>` for each tenant in `TENANTS` (default
   `smalltech`) and grants `code0-run` `secretAccessor` + `secretVersionAdder` + `secretVersionManager` on
@@ -367,12 +376,14 @@ login panel. No labelled stubs remain.
 - **PENDING-HUMAN (GitHub):** a smallTechOrg owner creates a fine-grained token (resource owner
   smallTechOrg; repository permissions Administration: read/write, Contents: read/write, Metadata: read)
   and stores it: `printf %s "$TOKEN" | gcloud secrets versions add code0-github-token --data-file=-`.
-  **PENDING-DEPLOY:** `deploy.sh` mounts `code0-github-token` → `CODE0_GITHUB_TOKEN` on the service only.
-- **PENDING-HUMAN (Zer0 MCP registration):** a Zer0 operator adds code0 to Zer0's configured MCP
-  servers (`AgentRegistry`): name `code0`, URL `<PUBLIC_URL>/mcp` (Streamable HTTP, JSON responses),
-  bearer = the value of secret `code0-mcp-token`; gives people `editor` on code0 in
-  `/admin/t/smalltech`. **PENDING-DEPLOY:** `deploy.sh` creates `code0-mcp-token` (generated) and mounts
-  it as `CODE0_MCP_TOKEN` on the service only.
+  **PENDING-DEPLOY:** `deploy.sh` mounts `code0-github-token` → `CODE0_GITHUB_TOKEN` on the service only,
+  and only once the secret has a version (re-run `--only service` after storing the token).
+- **PENDING-HUMAN (Zer0 MCP registration):** the five steps in spec/capabilities/zer0-agent.md →
+  "Registration in Zer0": bearer (`openssl rand -hex 32`) stored as `code0-mcp-token` and
+  `zer0-mcp-token-code0`; `MCP_AGENTS` entry `code0|https://<url>/mcp` (or `ZER0_MCP_SERVERS`); Zer0
+  OIDC client named `code0`; code0 roles given in Zer0 admin; `CODE0_ZER0_ISSUER` / `CODE0_ZER0_TENANT`
+  set on code0. **PENDING-DEPLOY:** `deploy.sh` creates `code0-mcp-token` (generated, only when it has
+  no version) and mounts it as `CODE0_MCP_TOKEN` on the service only.
 - **PENDING-HUMAN:** apply `0004_living_projects` to the local dev DB `code0`.
 
 **How the user tests it:** apply the migration; on a succeeded build, type a change in "Iterate on

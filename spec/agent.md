@@ -558,16 +558,20 @@ HOW TO WORK
 ### 4.9 The worker over the internal API (Phase 4, slice 4B — the B3 structural fix)
 
 The worker's behaviour (§4.5–4.8) is unchanged; only **how it touches state** changes. It holds no
-database URL, no storage credentials and no secrets; `code0.db.engine`, `code0.builds.queue`,
-`code0.events` and `code0.questions` are never imported in the worker process (enforced by
-`tests/unit/worker/test_no_db_imports.py`). Everything goes through `worker/api.py` → the endpoints in
-spec/api.md → "Phase 4 — the worker's whole interface":
+database URL, no storage credentials and no secrets. The worker process never imports the DB engine
+(`code0.db.engine`), `code0.builds.queue` or `code0.builds.worker_ops`, nor any database driver
+(enforced by `tests/unit/worker/test_no_db_imports.py`; `python -m code0.worker` also seals the engine
+import). `code0.events` (`clip_title`, via `worker/highlights.py`) and `code0.questions` (the
+`ask_user` schema, via the ask bridge) **are** imported: they load SQLAlchemy and the ORM models but no
+engine and no driver, and only touch the database through a session a caller hands them — which the
+worker never has. Everything goes through
+`worker/api.py` → the endpoints in spec/api.md → "Phase 4 — the worker's whole interface":
 
 | Before (Phases 1–3, direct SQL) | After (4B) |
 |---|---|
 | `mint_build_token` / `CODE0_BUILD_TOKEN` | `POST …/claim` with the one-time `CODE0_BUILD_CLAIM` → bridge token + `WorkerBuild` + `claude_env` + config |
 | load `Build` | `WorkerBuild` from the claim |
-| `events.append` + `builds.stage` | `POST …/events` (batched per stream line, idempotency key `<execution>:<n>`) |
+| `events.append` + `builds.stage` | `POST …/events` (batched per stream line, idempotency key `<execution>:<uuid4>:<n>` — the uuid4 drawn once per worker run, so two executions never collide even when a `local:<pid>` is reused) |
 | `events.since` (resume seeding) | `GET …/events?since=0` |
 | `_save_session_id` | `POST …/session` |
 | `limits.apply_signal` | `POST …/claude-status` |
@@ -583,7 +587,12 @@ memory (bounded at 1000 highlights, oldest `progress`/`note` dropped first) and 
 `idem` keys; a failed `transition` or `heartbeat` streak of 5 min makes the worker stop the CLI and
 exit 1 — the service's watchdog then treats the build as interrupted and resumes it from the checkpoint
 (§4.6). A 401/409 from any call (token retired: the build ended server-side) stops the worker like a
-cancel.
+cancel. The 5-min budget can be shortened only through `CODE0_WORKER_API_RETRY_BUDGET_S` in the
+worker's env — a **test-only** knob (worker subprocess tests), not a setting and never set in deploys.
+
+**Log before the end.** The worker flushes its buffered raw log (`storage.flush_log`) before every
+terminal transition (`succeeded`, `failed`, `cancelled`): the transition retires the token, and the
+storage grants die with it.
 
 ## 5. Question round-trip (headless session → UI → answer)
 

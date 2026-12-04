@@ -10,7 +10,9 @@ All interactive elements carry `data-testid` attributes named below (used by the
 
 Stub schedule: Phase 3 makes "Notify me in Slack" and "Give a hint & retry" real; Phase 4 makes
 "Iterate on this build", "Export to GitHub", "Download repo" and "Settings" real. A stub becomes real
-only together with its coverage in `tests/e2e/test_ui_fake.py`.
+only together with its coverage in `tests/e2e/test_ui_fake.py`. **After Phase 4 (4G) no labelled stubs
+remain:** no page shows a "Coming in a later phase" chip (the `stub` styles are kept but unused). The
+stub descriptions below are the Phase 1–3 history.
 
 ## Screen 1 — Sign in (`/login`)
 - code0 logo + one line: "smallTech's build agent — describe an idea, get a working demo."
@@ -23,6 +25,8 @@ Header: logo, **Claude status pill** (`claude-status`): green "Claude ready" / a
 red "Usage limit — resumes ~14:30" (local time), refreshed every 30 s; user name + role; Sign out;
 stub link "Settings" (`stub`, tooltip "Claude account: smallTech owner's Claude Pro") — **Phase 4:** a
 real link **Settings** (`settings-link`) → `/settings`, shown to admins only (others see no link).
+(Phase 4) Side card **Claude account** (`claude-account`): "Builds run on this team's Claude login." +
+"Change it in Settings" (`claude-account-settings`, admins) or "A code0 admin manages it." (others).
 
 **New build card** (`idea-form`, editors only):
 - Textarea "What should we build?" (`idea-input`, placeholder "e.g. a booking page for our meeting rooms"), 10–4000 chars with counter.
@@ -52,8 +56,9 @@ each second client-side from timestamps; shows "active 42m · paused 1h 05m" und
 (Phase 3) Switch **"Slack notifications"** (`notify-toggle`) — the creator and admins can flip it, in any
 status; others see "Notifications go to <creator name>". Small text "Decides after 30 min if nobody
 answers" (`answer-timeout-info`, the build's effective timeout).
-(Phase 4) Under the title: "Revision 2 of <title>" (`revision-label`) with a link to the previous
-revision, and "Started from Slack" when `origin = mcp`.
+(Phase 4) Under the title, on revisions 2 and later: "Revision N of <title>" (`revision-label`; "this
+build" when there is no title) with a "previous revision" link (`revision-parent-link`), and
+"Started from Slack" when `origin = mcp`.
 
 **Stage rail** (`stage-rail`): Questions → Queued → Spec → Skeleton → Building → Checks → Demo. Done
 stages show their duration (`stage-time-<stage>`), the current stage pulses with its live timer, a
@@ -121,7 +126,9 @@ answered or "assumed".
   (`claude-token-save`); **Test login** (`claude-token-test`) with the result line ("Claude login works ·
   just now" / the failure sentence); **Remove** (`claude-token-remove`, confirm dialog). The token is
   never shown again after saving.
-- Non-admins opening `/settings` get a plain 403 page "Only code0 admins can change settings".
+- Non-admins opening `/settings` get a plain 403 HTML page "Only code0 admins can change settings"
+  (`forbidden-message`, `static/forbidden.html`); signed-out visitors are sent to `/login?next=/settings`.
+- When the store can't be read, the API's `problem` sentence is shown and saving again stays possible.
 
 ## States & errors
 - Network loss: small banner "Reconnecting…"; events resume from the last seq.

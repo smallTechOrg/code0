@@ -57,7 +57,7 @@ surface gets a row from the verified identity claims (`linked: true` only — sp
 | stage | text, nullable | latest stage highlight value (spec/agent.md §6) |
 | claude_session_id | text, nullable | the build session, for `--resume` |
 | runner_ref | text, nullable | `local:<pid>` (Phase 2: Cloud Run execution name) |
-| bridge_token_hash | text, nullable | SHA-256 of the per-build ask-bridge token; at the terminal transition it becomes `retired:<sha256>` (dead for the ask bridge, still accepted by `POST /internal/builds/{id}/finished` for 1 h) |
+| bridge_token_hash | text, nullable | SHA-256 of the per-build ask-bridge token; at the terminal transition it becomes `retired:<sha256>` (dead for the ask bridge, still accepted by `POST /internal/builds/{id}/finished` for 1 h and by `GET …/state`). Phase 4: null from dispatch until the worker's claim mints it; cleared again when an interrupted build is re-queued and by a hint & retry |
 | cancel_requested | bool | set by Cancel; the worker polls it |
 | heartbeat_at | timestamptz, nullable | worker liveness, every 30 s |
 | paused_until | timestamptz, nullable | while `paused` |
@@ -80,7 +80,7 @@ surface gets a row from the verified identity claims (`linked: true` only — sp
 | parent_build_id | text, nullable | (0004) → builds; the revision this one changes (null for an original build) |
 | root_build_id | text, not null | (0004) first build of the lineage; = `id` for an original (backfilled for existing rows) |
 | revision | int, default 1 | (0004) 1 for an original, parent's + 1 for an iterate |
-| change_request | text, nullable | (0004) the iterate request, 3–4000 chars, the person's own words; for a revision `idea` holds the same text and `title`/`brief`/`phase1_path`/`scope` are copied from the parent |
+| change_request | text, nullable | (0004) the iterate request, 3–4000 chars, the person's own words; for a revision `idea` holds the same text and `title`/`brief`/`phase1_path`/`assumptions`/`scope`/`answer_timeout_min` are copied from the parent (`brief` falls back to the parent's `idea` when the parent has no brief); `notify` = the requester's `notify_default`, which is not written back |
 | origin | text, default `web` | (0004) `web` \| `mcp` (started by Zer0 for a Slack user) |
 | claim_hash | text, nullable | (0004) SHA-256 of the one-time worker claim code issued at dispatch (spec/architecture.md → "Worker isolation (B3)"); cleared when claimed |
 | claim_expires_at | timestamptz, nullable | (0004) dispatch + 15 min |
@@ -112,7 +112,7 @@ Index (`tenant`, `status`, `queued_at`). (0004) Unique (`root_build_id`, `revisi
 | title | text | ≤ 120 chars, plain language |
 | detail | jsonb | small structured extras (stage value, counts, card_id, resets_at, url; `commit`: `sha` = short sha) — never raw transcript |
 | created_at | timestamptz | drives the timers |
-| idem | text, nullable | (0004) worker-chosen idempotency key (`<execution>:<n>`) so a retried `POST /internal/builds/{id}/events` never appends twice; partial unique index (`build_id`, `idem`) where `idem` is not null |
+| idem | text, nullable | (0004) worker-chosen idempotency key (`<execution>:<uuid4 per worker run>:<n>`, ≤ 200 chars) so a retried `POST /internal/builds/{id}/events` never appends twice; partial unique index (`build_id`, `idem`) where `idem` is not null |
 `seq` is assigned only by `events.append`, in the same transaction that increments `builds.last_seq`
 (row lock on the build), so writers in different processes (server, worker) never collide. From Phase 4
 (B3) the worker never writes rows itself: its events arrive through the internal API and the service
@@ -142,7 +142,7 @@ Index (`status`, `next_attempt_at`).
 | claude_token_set | bool, default false | a token is stored (either store) |
 | claude_token_updated_at | timestamptz, nullable | |
 | claude_token_updated_by | uuid, nullable | → users |
-| check_ok | bool, nullable | result of the last "Test login" |
+| check_ok | bool, nullable | result of the last "Test login"; `check_ok`/`check_at`/`check_message` are cleared whenever a token is saved or removed |
 | check_at | timestamptz, nullable | |
 | check_message | text, nullable | plain sentence, never CLI output that could echo the token |
 
@@ -152,10 +152,10 @@ Index (`status`, `next_attempt_at`).
 | id | uuid | pk |
 | build_id | text | → builds; the revision exported |
 | root_build_id | text | lineage; at most one `pending`/`running` export per lineage (partial unique index) |
-| repo_full_name | text, nullable | `smallTechOrg/<slug>-<root id>`; reused by later exports of the lineage |
+| repo_full_name | text, nullable | `smallTechOrg/<slug>-<root id>`; set as soon as the repo is resolved. Later exports of the lineage reuse the repo of the latest export that has one, whatever its status (recreated under the same name if it was deleted on GitHub) |
 | repo_url | text, nullable | GitHub `html_url` |
 | pushed_sha | text, nullable | full sha of the revision's `main` that was pushed |
-| status | text | `pending` \| `running` \| `done` \| `failed` |
+| status | text | `pending` \| `running` \| `done` \| `failed`; a `pending`/`running` row older than 15 min is marked `failed` ("The export was interrupted. Try again.") at service start, on read, and on the lineage's next export |
 | error | text, nullable | plain sentence |
 | created_by | uuid | → users |
 | created_at, finished_at | timestamptz, finished_at nullable | |
