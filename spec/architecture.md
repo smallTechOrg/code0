@@ -21,7 +21,8 @@ Postgres database.
   repo bundles.
 
 The service and worker never share memory: they meet only in Postgres (records, events with monotonic
-`seq`) and storage. The UI reads events through SSE backed by a 1-second DB poll, so it works the same
+`seq`) and storage — from Phase 4 (B3) the worker reaches both only through the service's internal API
+("Worker isolation" below). The UI reads events through SSE backed by a 1-second DB poll, so it works the same
 whether the worker is a local process or a cloud job.
 
 ## Components
@@ -41,8 +42,16 @@ whether the worker is a local process or a cloud job.
 | Worker | `worker/__main__.py`, `worker/session.py`, `worker/highlights.py`, `worker/checkpoint.py`, `worker/claude_session.py`, `worker/failures.py`, `worker/workspace.py`, `worker/token.py` | spec/agent.md §4–8 (resume from checkpoint: §4.6) |
 | Ask bridge | `askbridge/__main__.py` | MCP stdio server, HTTP mode (real) and spike mode |
 | Demos | `demos/manifest.py`, `demos/launcher.py`, `demos/manager.py`, `demos/proxy.py`, `demos/routes.py` | manifest validation; install/start/verify; on-demand registry with LRU + idle reaper; streaming reverse proxy |
-| Web | `web/routes.py`, `web/static/` | pages `/login`, `/`, `/b/{id}`; static assets |
-| Prompts | `prompts/*.md` | intake, intake_repair, build, resume_after_limit, resume_from_checkpoint, repair_demo (spec/agent.md) |
+| Web | `web/routes.py`, `web/static/` | pages `/login`, `/`, `/b/{id}`, (Phase 4) `/settings`; static assets |
+| Prompts | `prompts/*.md` | intake, intake_repair, build, resume_after_limit, resume_from_checkpoint, repair_demo; Phase 3: retry_with_hint; Phase 4: iterate, `_rules` (spec/agent.md) |
+| Notifications (Phase 3) | `notify/base.py`, `notify/zer0.py`, `notify/log.py`, `notify/outbox.py`, `notify/messages.py`, `notify/loop.py`, `notify/routes.py` | `Notifier` selection, outbox sweep (loop every 5 s + bounded sweep inside `/finished`), prefs + per-build toggle API |
+| Partial demos (Phase 3) | `demos/partial.py` (+ `launcher.prepare(ref=)`, ref-aware `manager`) | last gated commit from events; serve it for failed/retrying builds |
+| Hint & retry (Phase 3) | `builds/retry.py`, `builds/queue.py`, `worker/session.py`, `prompts/retry_with_hint.md` | `failed → queued` with a hint; worker retry path (spec/agent.md §4.7) |
+| Worker API (Phase 4, B3) | `builds/internal_routes.py`, `builds/worker_ops.py`, `worker/api.py`, `storage/service.py`, `storage/grants.py` | the worker's only interface: claim, heartbeat, events, transitions, storage grants (spec/api.md) |
+| Tenant settings (Phase 4) | `tenants/store.py`, `tenants/service.py`, `tenants/routes.py`, `claude/credentials.py` | per-tenant Claude login store + provider + admin API |
+| Iterate (Phase 4) | `builds/iterate.py`, `worker/iterate.py`, `prompts/iterate.md` | revisions (spec/agent.md §4.8) |
+| Export (Phase 4) | `export/github.py`, `export/service.py`, `export/download.py`, `export/routes.py` | GitHub export behind `GitHubClient`; zip download |
+| Zer0 MCP surface (Phase 4) | `zer0/identity.py`, `zer0/tools.py`, `zer0/server.py` | `/mcp` for Zer0; X-Zer0-Identity verification; list/get/start build tools |
 
 ## Interfaces (fixed — slices code against these)
 
@@ -82,6 +91,80 @@ def prepare(build_id: str, storage: Storage, dest: Path) -> Manifest: ...    # c
 def start(build_id: str, dir: Path, manifest: Manifest, port: int) -> DemoProcess: ...
 def wait_healthy(proc: DemoProcess, manifest: Manifest, timeout_s: float = 60) -> bool: ...
 def log_tail(proc: DemoProcess, lines: int = 20) -> str: ...
+# Phase 3 (3C): prepare(build_id, storage, dest, ref: str | None = None) — ref = a commit (short sha) to
+#   check out detached instead of main; unknown ref → DemoUnavailable("commit not found").
+
+# ---- Phase 3 ----------------------------------------------------------------------------------
+# notify/base.py   (3A writes the stub package; 3B implements)
+@dataclass(frozen=True)
+class Notification:
+    tenant: str; recipient_sub: str; kind: str          # needs_you | succeeded | failed
+    build_id: str; event_seq: int; title: str; text: str
+    url: str; demo_url: str | None; deadline_at: datetime | None
+    @property
+    def dedupe_key(self) -> str: ...                     # "code0:<build_id>:<event_seq>"
+@dataclass(frozen=True)
+class SendResult: ok: bool; permanent: bool; reason: str  # reason: "", "http_503", "no_slack_link", …
+class Notifier(Protocol):
+    name: str                                           # "none" | "log" | "zer0"
+    def send(self, n: Notification) -> SendResult: ...   # never raises; 10 s timeout
+def get_notifier() -> Notifier: ...                      # by CODE0_NOTIFIER; reset_notifier() for tests
+# notify/outbox.py
+def sweep(limit: int = 50, budget_s: float = 10.0) -> int: ...   # enqueue new rows, send due ones; returns sent count
+# notify/loop.py: start(app)/stop(app) — sweep every 5 s while the service is up
+
+# demos/partial.py (3A stub → 3C)
+@dataclass(frozen=True)
+class GatedCommit: sha: str; subject: str; seq: int
+def last_gated_commit(events: Sequence[Event]) -> GatedCommit | None: ...      # pure (spec/data.md → "Partial demo")
+def describe(session: Session, build: Build) -> dict | None: ...             # {url, sha, subject} when served, else None
+def demo_ref(session: Session, build: Build) -> str | None | Literal[False]: ... # None = main, sha = partial, False = no demo
+
+# ---- Phase 4 ----------------------------------------------------------------------------------
+# storage/base.py — added to Storage (4B):
+    def grant(self, key: str, method: Literal["GET", "PUT"], *, ttl_s: int,
+              create_only: bool = False) -> Grant: ...          # service side only
+@dataclass(frozen=True)
+class Grant: key: str; method: str; url: str; headers: dict[str, str]; expires_at: datetime; exists: bool
+# storage/service.py — ServiceBucket(build_id, api: WorkerApi) implements Storage for the worker:
+#   put/get via grants + httpx (600 s for bundles), log lines buffered and flushed as create-only chunks
+#   (same buffering rules as GcsBucket), any key outside builds/<build_id>/ → StorageError before any call.
+
+# claude/credentials.py (4C)
+class ClaudeCredentialProvider(Protocol):
+    def env_for(self, tenant: str) -> dict[str, str]: ...
+    def source(self, tenant: str) -> Literal["tenant", "owner", "none"]: ...
+class TenantCredentialProvider:   # tenant store → else OwnerLoginProvider for CODE0_ZER0_TENANT → else {}
+    def __init__(self, store: TenantCredentialStore, owner: OwnerLoginProvider): ...
+# tenants/store.py
+class TenantCredentialStore(Protocol):
+    name: str                                            # "db" | "secretmanager"
+    def get(self, tenant: str) -> str | None: ...        # cached 60 s
+    def put(self, tenant: str, token: str) -> None: ...
+    def delete(self, tenant: str) -> None: ...
+# DbEncryptedStore (Fernet, CODE0_CREDENTIALS_KEY), SecretManagerStore (secret code0-claude-token-<tenant>)
+
+# export/github.py (4E)
+@dataclass(frozen=True)
+class RepoInfo: full_name: str; html_url: str; clone_url: str; default_branch: str
+class GitHubError(Exception): code: str                  # "name_taken" | "unauthorized" | "not_found" | "unavailable"
+class GitHubClient(Protocol):
+    def create_repo(self, org: str, name: str, *, private: bool, description: str) -> RepoInfo: ...
+    def get_repo(self, full_name: str) -> RepoInfo | None: ...
+    def push_env(self) -> dict[str, str]: ...            # git env carrying auth (GIT_CONFIG_*), never argv/URL
+
+# zer0/identity.py (4F)
+@dataclass(frozen=True)
+class Zer0Identity: sub: str; tenant: str; email: str | None; name: str; role: Role | None
+                    linked: bool; slack_user_id: str | None; jti: str
+class IdentityRefused(Exception): reason: str; decision: str   # reason = the plain sentence for the tool result
+async def verify_identity(header: str | None, settings: Settings, oidc: OidcClient) -> Zer0Identity: ...
+
+# builds/iterate.py (4A stub → 4D)
+def create_revision(session: Session, parent: Build, user: User, request: str, storage: Storage) -> Build: ...
+# worker/iterate.py (4A stub → 4D)
+def prepare_workspace(build: WorkerBuild, token: str, settings: Settings, storage: Storage) -> Path: ...
+def render_prompt(build: WorkerBuild, settings: Settings) -> str: ...
 ```
 
 Demo launch commands (env scrubbed to `PATH`, `HOME`, `LANG`, `UV_CACHE_DIR` plus `ROOT_PATH`,
@@ -135,6 +218,11 @@ outside the base path is rewritten under it, `Clear-Site-Data` and `Service-Work
 | Playwright (Python, dev dependency) | headless-browser e2e — the primary journey is JS-driven. |
 | Dev port 8001 (`CODE0_PORT`) | avoids 8000; internal URL for the bridge defaults to `http://127.0.0.1:<port>`. |
 | Phase 2: Cloud Run service + Cloud Run Job (same image), GCS bucket `code0-builds-ai-agent-boilerplate0`, Secret Manager, project `ai-agent-boilerplate0`, `us-central1` | from the brief; the `BuildRunner`/`Storage` interfaces make it a swap. |
+| Phase 3 notifications: a Postgres outbox + httpx, no queue service | delivery must survive restarts and scale-to-zero; the volume (a few messages per build) needs nothing more; idempotency from a unique key |
+| Phase 4 worker isolation: service-issued claim + internal JSON API + GCS V4 signed URLs (IAM `signBlob`) | removes every credential from the job without per-build IAM or secrets; signed URLs keep large bundles off the service; `signBlob` avoids SA key files |
+| Phase 4 tenant secrets: `cryptography` Fernet (local/db store), `google-cloud-secret-manager` (cloud) | Fernet is authenticated encryption already in the dependency tree (PyJWT[crypto]); Secret Manager is where the deployment's other secrets live |
+| Phase 4 GitHub: REST over httpx + the `git` CLI for the push | two REST calls don't justify an SDK; `git push` of a bundle clone is the simplest correct transfer; auth via git env config keeps the token off argv |
+| Phase 4 MCP server: the `mcp` SDK (already a dependency) in streamable-HTTP, stateless, JSON-response mode | matches Zer0's `McpClient` (Streamable HTTP, JSON responses); stateless suits one Cloud Run instance that scales to zero |
 
 ## Layout
 
@@ -165,12 +253,18 @@ src/code0/
     migrations/
       env.py
       script.py.mako
-      versions/0001_initial.py
+      versions/0001_initial.py  0002_resume_attempts.py  0003_away_mode.py (3A)  0004_living_projects.py (4A)
   storage/
     __init__.py           # get_storage()
     base.py
     local.py
     gcs.py                # GcsBucket (Phase 2)
+    service.py            # 4B: ServiceBucket — the worker's Storage, via service-issued grants
+    grants.py             # 4B: grant issuing + key-prefix check + local blob HMAC
+  notify/                 # 3B (3A stubs): base.py zer0.py log.py outbox.py messages.py loop.py routes.py
+  tenants/                # 4C (4A stub routes): store.py service.py routes.py
+  export/                 # 4E (4A stub routes): github.py service.py download.py routes.py
+  zer0/                   # 4F (4A stub server): identity.py tools.py server.py — NOT named "mcp" (would shadow the SDK)
   claude/
     __init__.py
     cli.py
@@ -196,6 +290,9 @@ src/code0/
     runner.py
     runner_cloudrun.py    # CloudRunJobRunner (Phase 2, slice 2B)
     timers.py
+    retry.py              # 3D (3A stub): POST /api/builds/{id}/retry
+    iterate.py            # 4D (4A stub): POST /api/builds/{id}/iterate, create_revision
+    worker_ops.py         # 4B: worker-requested transitions (pause/resume/succeed/fail/cancel)
   worker/                 # 1B
     __init__.py
     __main__.py           # `python -m code0.worker run <build_id>`
@@ -204,7 +301,11 @@ src/code0/
     checkpoint.py
     failures.py
     workspace.py
-    token.py              # 2B: mint_build_token (cloudrun), notify_finished (dispatch-next nudge)
+    token.py              # 2B: mint_build_token (cloudrun), notify_finished (dispatch-next nudge); 4B: nudge only
+    claude_session.py     # 2C
+    shellscan.py
+    api.py                # 4B: internal-API client (claim, heartbeat, events, transition, grants)
+    iterate.py            # 4D (4A stub): revision workspace from base.bundle + iterate prompt
   askbridge/
     __init__.py
     __main__.py           # S0 spike mode; 1B adds HTTP mode
@@ -219,12 +320,13 @@ src/code0/
     __init__.py
     routes.py             # (S0 stub)
     static/
-      login.html  index.html  build.html
+      login.html  index.html  build.html  settings.html (4G)
       app.css
       app.js              # shared: api() with CSRF + 401 redirect, formatting, timers
-      home.js  build.js
+      login.js  home.js  build.js  settings.js (4G)
   prompts/
     intake.md  intake_repair.md  build.md  resume_after_limit.md  resume_from_checkpoint.md  repair_demo.md
+    retry_with_hint.md (3D)  iterate.md (4D)  _rules.md (4D)
 tests/
   conftest.py             # S0: test DB, truncation, app client, session fixtures, fake CLI fixture
   fixtures/
@@ -234,11 +336,18 @@ tests/
     streams/              # *.jsonl stream fixtures (spike_* from S0; build_* from 1B)
     intake/               # *.json intake replies (spike_round.json from S0; others 1C)
     mvp_fastapi/  mvp_flask/   # 1E: tiny MVP repos with code0.json + uv.lock
-  unit/<area>/            # core (S0), auth, intake, builds, worker, demos
+    fake_gcs.py           # 2A (4B: XML-API signed URLs)
+    fake_zer0_notify.py   # 3B: records POSTs, scripted responses (202 / 200 delivered:false / 401 / 503)
+    fake_secretmanager.py # 4C: Secret Manager REST (create version, access latest, disable, list)
+    fake_github.py        # 4E: POST /orgs/{org}/repos, GET /repos/{o}/{r}; file:// bare repos as clone_url
+    fake_zer0_signer.py   # 4F: RSA key, discovery + JWKS server, mint_identity(...) per zer0 identity §A
+  unit/<area>/            # core (S0), auth, intake, builds, worker, demos, storage, deploy, notify, tenants, iterate, export, zer0
   integration/<area>/
   e2e/
-    test_ui_fake.py       # 1F
+    test_ui_fake.py       # 1F (3E, 4G extend it)
     test_real_build.py    # 1F (real CLI; CODE0_REAL_E2E=1); 2D: CODE0_E2E_BASE_URL → the deployed service
+    test_hint_retry.py    # 3E (real CLI; CODE0_REAL_E2E=1)
+    test_iterate.py       # 4G (real CLI; CODE0_REAL_E2E=1)
 data/                     # gitignored: bucket/, workspaces/, demos/, logs/, tmp/
 ```
 
@@ -277,7 +386,7 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_BUILD_MODEL` | empty (CLI default) | |
 | `CODE0_HARNESS_MODE` / `CODE0_HARNESS_DIR` | `slash` / unset (auto-discovered from `~/.claude/plugins/installed_plugins.json`) | spec/agent.md §4.3, §9 (passed as `--plugin-dir`) |
 | `CODE0_INTAKE_MIN_ROUNDS` / `CODE0_INTAKE_MAX_ROUNDS` | `3` / `6` | |
-| `CODE0_ANSWER_TIMEOUT_MIN` | `30` | needs-you timeout (float minutes) |
+| `CODE0_ANSWER_TIMEOUT_MIN` | `30` | needs-you timeout (float minutes); default for builds without a per-build `answer_timeout_min` (Phase 3) |
 | `CODE0_BUILD_MAX_HOURS` | `6` | active-time cap |
 | `CODE0_TZ` | machine zone | reset-time parsing fallback |
 | `CODE0_DATA_DIR` | `./data` | bucket, workspaces, demos, logs |
@@ -290,6 +399,18 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_DEMO_MAX_RUNNING` / `CODE0_DEMO_IDLE_MIN` | `3` / `15` | |
 | `CODE0_LOG_LEVEL` | `INFO` | |
 | `CODE0_REAL_CLAUDE` / `CODE0_REAL_E2E` | `0` / `0` | enable real-CLI tests |
+| `CODE0_NOTIFIER` | `none` | (Phase 3) `none` (outbox rows `skipped`) \| `log` (JSON line `event=notify`, status `sent`) \| `zer0` (requires `CODE0_ZER0_CLIENT_SECRET` and a notify URL — `CODE0_ZER0_NOTIFY_URL` or one derived from `CODE0_ZER0_ISSUER`; refuses to start otherwise) |
+| `CODE0_ZER0_NOTIFY_URL` | `{CODE0_ZER0_ISSUER}/api/agents/notify` (unset when no issuer) | (Phase 3) the Zer0 notify endpoint (spec/api.md → "Outbound: Zer0 notify") |
+| `CODE0_MAX_RETRIES` | `3` | (Phase 3) hint & retry attempts per build |
+| `CODE0_STORAGE` | (adds) `service` | (Phase 4) worker only: `ServiceBucket`; the runner sets it on every worker it starts |
+| `CODE0_BUILD_CLAIM` | — (runtime, set by the runner) | (Phase 4) the one-time claim code; not a config setting, popped from the env at worker start |
+| `CODE0_SIGNED_URL_TTL_S` | `900` | (Phase 4) storage grant lifetime |
+| `CODE0_SERVICE_ACCOUNT_EMAIL` | unset (from the metadata server on Cloud Run) | (Phase 4) the SA whose IAM `signBlob` signs GCS V4 URLs |
+| `CODE0_CREDENTIALS_STORE` | `env` | (Phase 4) `env` (owner login only, Phases 1–3 behaviour) \| `db` \| `secretmanager` |
+| `CODE0_CREDENTIALS_KEY` | unset → local: `{CODE0_DATA_DIR}/credentials.key` (generated, 0600, warning) | (Phase 4) Fernet key for the `db` store; required in production with `db` |
+| `CODE0_GITHUB_TOKEN` | unset (export disabled) | (Phase 4) secret; service only |
+| `CODE0_GITHUB_ORG` / `CODE0_GITHUB_API_URL` / `CODE0_GITHUB_PRIVATE` | `smallTechOrg` / `https://api.github.com` / `true` | (Phase 4) |
+| `CODE0_MCP_TOKEN` | unset (`/mcp` → 404) | (Phase 4) secret; the bearer Zer0 sends to code0's MCP endpoint |
 
 ### Storage on GCS (`storage/gcs.py`, slice 2A)
 
@@ -298,6 +419,7 @@ spec capability files listed in `spec/capabilities/index.md`.
   Credentials (Cloud Run service account; `gcloud auth application-default login` locally) — no key files.
   The SA needs object create/get/list/delete on the bucket (`roles/storage.objectAdmin`); the client's
   background bucket-metadata lookup (`storage.buckets.get`) is optional and degrades silently on 403.
+  (Phase 4: only the service SA keeps bucket access; the worker uses `ServiceBucket` grants.)
 - **Keys:** identical layout and validation (`validate_key`) to `LocalBucket`.
 - **Writes:** single uploads are atomic on GCS. `repo.bundle`/`state.json` have one writer (the build's
   worker) and are overwritten unconditionally; stream chunks are create-only (`if_generation_match=0`).
@@ -347,7 +469,9 @@ spec capability files listed in `spec/capabilities/index.md`.
   over; the dispatcher writes the new execution's `runner_ref` right after `jobs.run` returns (only over
   an unset value), before the container is up. > **Assumed:** the worker already holds
   the DB credentials, so self-minting widens nothing and needs no extra infra; rejected alternatives: env
-  override (exposed), a Secret Manager secret per build (extra infra + IAM per build).
+  override (exposed), a Secret Manager secret per build (extra infra + IAM per build). **Superseded in
+  Phase 4 (4B):** the worker has no DB credentials, so the service mints the token and hands it over in
+  exchange for a one-time claim code ("Worker isolation").
 - **is_alive:** `ExecutionsClient.get_execution`: alive while `completion_time` is unset (pending/running);
   completed/failed/cancelled or `NotFound` → dead; transient failure after retries → alive (unknown; the
   heartbeat watchdog still fails a dead build after 3 min); `PermissionDenied`/`Unauthenticated` (a
@@ -369,6 +493,143 @@ spec capability files listed in `spec/capabilities/index.md`.
   `claude --resume <session_id>` (spec/agent.md §4.6). Otherwise `failed interrupted`.
 - **Credentials/timeouts:** ADC only; clients created lazily (no network on import/construction); 30 s
   per request; `get`/`cancel` retry 429/500/503/504 with exponential backoff up to 60 s.
+
+### Notifications (`notify/`, Phase 3, slice 3B)
+
+- **Outbox, driven by events.** `outbox.sweep()`: (1) for builds with `notify` and `last_seq >
+  notify_cursor`, read their events with `seq > notify_cursor` that trigger (`needs_you`, or `status`
+  with `detail.status` ∈ {`succeeded`, `failed`}), insert one `notifications` row each (`INSERT … ON CONFLICT (build_id, event_seq) DO NOTHING`), advance
+  `notify_cursor` — one transaction per build with the build row locked; (2) claim due rows (`pending`,
+  `next_attempt_at ≤ now`, `FOR UPDATE SKIP LOCKED`, ≤ `limit`), build the text (`messages.py`,
+  spec/agent.md §11), `Notifier.send()`, record `sent` / retry (`attempts` + 1, backoff 30 s, 2 min, 8 min,
+  30 min; after 5 → `failed`) / `failed` on a permanent result. Never holds a DB transaction across the
+  HTTP call.
+- **When it runs:** `notify/loop.py` every 5 s while the service is up, and once inside
+  `POST /internal/builds/{id}/finished` (budget 10 s) — on Cloud Run (request-based CPU) a scaled-to-zero
+  service only has CPU while a request is in flight, and `/finished` is the request that follows every
+  worker-recorded outcome. `needs_you` events are written by the service during the bridge's request and
+  the bridge then polls every 2 s, so the loop has CPU for them.
+- **Notifiers:** `NullNotifier` (`none`, default: rows `skipped`), `LogNotifier` (`log`: one JSON line,
+  `sent`), `Zer0HubNotifier` (`zer0`: the contract in spec/api.md, HTTP Basic with
+  `CODE0_ZER0_CLIENT_ID`/`CODE0_ZER0_CLIENT_SECRET`, 10 s timeout; 2xx `delivered: true` → ok; `delivered:
+  false`/400/401/403/404 → permanent; 429/5xx/timeouts → transient). > **Assumed:** code0 authenticates
+  to Zer0's notify endpoint with its existing OIDC client credentials (client_secret_basic, exactly as at
+  the token endpoint) — no new secret on either side; Zer0 already stores the client secret's hash.
+- **Recipient:** the creator's `users.sub` in the build's tenant; code0 never sends emails or Slack ids.
+  Dev users (`dev:<email>`) are sent like anyone else (Zer0 answers `unknown_recipient`); dev login only
+  exists locally.
+
+### Partial demos (`demos/partial.py`, Phase 3, slice 3C)
+
+- `last_gated_commit` is a pure walk over the build's events (spec/data.md → "Partial demo"); a `commit`
+  without `detail.sha` is ignored. `demo_ref(build)`: `succeeded` + `demo_status=ready` → `None` (main);
+  `failed`, or `retry_count > 0` and not terminal → the gated sha, or `False` (no demo) if none; anything
+  else → `False`.
+- `demos/routes.py` asks `demo_ref` on every request to a not-yet-running demo; `demos/manager.py` keys
+  running demos by `(build_id, ref)` and extracts to `{CODE0_DATA_DIR}/demos/<id>@<sha>/` for a partial;
+  when the wanted ref differs from the running one (e.g. a retried build just succeeded) the old process is
+  stopped and the new ref is prepared. `launcher.prepare(..., ref=sha)` clones the bundle and checks out
+  the sha detached; a sha missing from the bundle → "No demo for this build" page.
+- No eager verification: a partial demo is proven by starting it on demand (the same `wait_healthy` as
+  any demo); a failure shows the existing "The demo couldn't start" page with the log tail. > **Assumed:**
+  verifying eagerly would need CPU after the worker exits (scale-to-zero) and costs a `uv sync` per
+  failure that nobody may open.
+
+### Worker isolation (B3 structural fix, Phase 4, slice 4B)
+
+Goal: a build session — which runs `bypassPermissions` and can read its worker's memory, env and the
+metadata server — can reach only **its own build**.
+
+- **Claim instead of token minting.** At dispatch the service creates a 32-byte claim code, stores its
+  SHA-256 in `builds.claim_hash` (+ `claim_expires_at = now + 15 min`) and starts the runner with
+  `CODE0_BUILD_CLAIM=<code>`, `CODE0_STORAGE=service`, `CODE0_INTERNAL_URL` — and nothing secret: no DB
+  URL, no Claude token, no session secret (LocalRunner strips `CODE0_DATABASE_URL`,
+  `CODE0_TEST_DATABASE_URL`, `CODE0_SESSION_SECRET`, `CODE0_ZER0_CLIENT_SECRET`, `CODE0_GITHUB_TOKEN`,
+  `CODE0_MCP_TOKEN`, `CODE0_CREDENTIALS_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` from the child env so local runs
+  prove the same isolation). The worker pops the code from its env and calls `POST …/claim` with its
+  execution identity; the service checks the slot, expiry and `runner_ref` (the 2B guard), mints the
+  bridge token and returns it with the build, the Claude env and the config. A claim is single-use: a
+  second claim (another execution, or the build session replaying the code it read from
+  `/proc/<pid>/environ`) is refused. > **Assumed:** the claim code is visible in the Cloud Run execution's
+  overrides to project viewers for the seconds before the worker claims it; that is acceptable (project
+  viewers are smallTech operators, the code is single-use and dies with the claim) — the raw bridge token
+  never appears there.
+- **State only through the API** (spec/api.md → "Phase 4 — the worker's whole interface", spec/agent.md
+  §4.9). `builds/worker_ops.py` holds the transition logic that used to run in the worker
+  (`_pause`, `_succeed`, `_fail`, `_stopped`, heartbeat, session id, claude_status), unchanged in effect.
+- **Storage scoped per build by signed URLs.** The service (which keeps `roles/storage.objectAdmin`)
+  issues short-lived grants for keys under `builds/<id>/` only. GCS: V4 signed URLs signed through the
+  IAM Credentials `signBlob` API as `code0-run` (no key file) — hence `code0-run` gets
+  `roles/iam.serviceAccountTokenCreator` **on itself only**. Local: `/internal/blob/…` HMAC URLs.
+  The worker's `ServiceBucket` keeps the `GcsBucket` chunked-log design (create-only chunks via
+  `create_only` grants). Bundles stream with 600 s timeouts; no size goes through the service.
+- **Iterate base bundles** are copied by the service (`builds/<parent>/repo.bundle` →
+  `builds/<child>/base.bundle`), so a worker never needs another build's prefix.
+- **Network:** the job no longer needs the VPC (no Cloud SQL), so Direct VPC egress is removed from the
+  job: it reaches only the public internet (Anthropic, PyPI for `uv sync`, the service URL).
+- **What stays reachable** (the new accepted surface): the build's own bridge token (it is in
+  `.code0/mcp.json` anyway) and therefore its own build's API and objects; its tenant's Claude token
+  (inherent); the job SA's metadata token (no roles at all); the public internet.
+
+### Tenant Claude logins (`tenants/`, `claude/credentials.py`, Phase 4, slice 4C)
+
+- `get_credential_provider()` → `TenantCredentialProvider(store, OwnerLoginProvider())` with the store
+  from `CODE0_CREDENTIALS_STORE`; `env` keeps the Phases 1–3 behaviour (`OwnerLoginProvider` only).
+- Resolution for tenant T: T's stored token → `{"CLAUDE_CODE_OAUTH_TOKEN": token}` (source `tenant`);
+  else, if T == `CODE0_ZER0_TENANT` (the home tenant), the owner provider (source `owner`; locally `{}` =
+  the logged-in CLI); else `{}` with source `none` — and `intake.service.create_build` /
+  `builds.iterate` / MCP `start_build` refuse with 409 before any CLI call.
+- **DbEncryptedStore:** `cryptography.fernet.Fernet(CODE0_CREDENTIALS_KEY)`; ciphertext in
+  `tenant_settings`. Locally a missing key is generated into `{CODE0_DATA_DIR}/credentials.key` (0600)
+  with a WARNING; production + `db` + no key → refuse to start. Rotating the key is out of scope.
+- **SecretManagerStore** (`google-cloud-secret-manager`, ADC): secret `code0-claude-token-<tenant>` must
+  already exist (provisioned by `deploy.sh`, PENDING-DEPLOY) — `put` = `add_secret_version` then disable
+  older enabled versions; `get` = access `latest` (cached 60 s; `NotFound`/no enabled version → None);
+  `delete` = disable all versions. Tests run the real client with REST transport against
+  `tests/fixtures/fake_secretmanager.py`.
+- The token is accepted only from the admin API, never logged (the `SecretStr` pattern of `config.py`),
+  never returned; "Test login" runs the CLI with that env and records only ok/message.
+
+### GitHub export and download (`export/`, Phase 4, slice 4E)
+
+- Export job (background thread in the service, one per lineage): clone the revision's `repo.bundle` into
+  a temp dir; repo name = previous `done` export of the lineage's `repo_full_name`, else create
+  `<CODE0_GITHUB_ORG>/<slug(title)[:40]>-<root id without "b_">` (private per `CODE0_GITHUB_PRIVATE`,
+  description = title + "— built by code0"; on `name_taken` try `-2`, `-3` once each); `git push` of
+  `main` and tag `code0-rev-<revision>` with `push_env()`; a non-fast-forward (an older revision after a
+  newer one) is refused up front by comparing revisions with the lineage's last `done` export. Status in
+  `exports`. Timeout 10 min.
+- `HttpGitHubClient` uses httpx; the token comes from `CODE0_GITHUB_TOKEN` (fine-grained PAT).
+  > **Assumed:** a token secret now, a GitHub App later — the `GitHubClient` interface hides which; only
+  `push_env()` and the auth header would change.
+- Download: `git archive --format=zip --prefix=<slug>/ HEAD` streamed from a temp clone (no `.git`, no
+  `.code0/`). Viewer role: the code is team-internal, like the build page.
+
+### Zer0 MCP surface (`zer0/`, Phase 4, slice 4F)
+
+- Mounted at `/mcp` by `zer0/server.mount(app)`: the `mcp` SDK's `MCPServer` streamable-HTTP app in
+  stateless, JSON-response mode, behind an ASGI middleware that checks `Authorization: Bearer
+  <CODE0_MCP_TOKEN>` (constant time; 401 before MCP) and exposes the raw `X-Zer0-Identity` header to the
+  tool handlers through the request context.
+- `verify_identity` — exactly zer0 `spec/identity.md` §A: RS256 signature with the key from Zer0's JWKS
+  (discovery of `CODE0_ZER0_ISSUER`, cached ≤ 1 h, one refetch on an unknown `kid` — the existing
+  `auth.oidc.OidcClient` caches are reused); `iss` = issuer; `aud` = `code0` (the agent's own name);
+  `exp`/`iat` required, leeway 60 s, `exp - iat ≤ 300`; `typ == "zer0-identity"`; `tenant ==
+  CODE0_ZER0_TENANT`; role = `roles[0]` mapped with the `viewer < editor < admin` order (unknown/missing →
+  no access). Extra claims `linked`, `slack_user_id`, `email` (absent when unlinked) are read. `jti`s of
+  accepted `start_build` calls are remembered for 10 min (in memory; a replay is refused). Never logs the
+  token; logs `event=auth` with `sub`, `tenant`, `tool`, `decision`.
+- Rollout switch: the contract's `<AGENT>_REQUIRE_IDENTITY` has no "legacy" mode to fall back to here —
+  every code0 tool acts for a person — so code0 behaves as `REQUIRE_IDENTITY=true` always (a missing
+  header is refused). With no `CODE0_ZER0_ISSUER` the header cannot be verified: every tool call is
+  refused and logged ("no issuer"). > **Assumed:** this is the contract's intent for an agent with no
+  pre-identity behaviour.
+- People: `linked: true` identities are upserted into `users` by (`tenant`, `sub`) (email/name from the
+  claims); `linked: false` (`slack:<team>:<user>` subs) may use read tools but get no durable row and
+  cannot start builds (zer0 identity.md: no durable per-person data for unlinked tokens).
+- `start_build` calls the same `intake.service` path as the web form with `skip_intake=true`,
+  `notify=true`, `origin='mcp'`; Zer0 shows its Confirm/Cancel buttons because the tool is not
+  `readOnlyHint` (zer0 spec/agent.md → "Actions need confirmation").
 
 ## Conventions
 
@@ -419,6 +680,12 @@ spec capability files listed in `spec/capabilities/index.md`.
   > per build (service-issued signed URLs for that build's prefix, or short-lived per-build-prefix
   > credentials), and the job SA keeps no bucket-wide role. Until then the job may only run one tenant's
   > builds.
+  >
+  > **Scheduled:** Phase 4 slice **4B**, built and verified before 4C (per-tenant logins). Design:
+  > "Worker isolation (B3 structural fix)" above; IAM: "Phase 4 deploy plan" below. After 4B the build
+  > session can reach only its own build's API + objects, its tenant's Claude token, the job SA's
+  > role-less metadata token and the public internet — **PENDING-HUMAN:** the owner accepts that
+  > remaining surface.
 - Demo responses are served on the same origin as code0: the proxy never forwards `code0_session`, and
   code0's cookies are `Path=/` but `HttpOnly`; state-changing code0 APIs require the CSRF header, so a demo
   page's scripts cannot act as the user. > **Assumed:** same-origin demos are acceptable for an internal tool.
@@ -483,3 +750,30 @@ spec capability files listed in `spec/capabilities/index.md`.
   code0-claude-oauth-token`) and the Zer0 client registration (`code0=<PUBLIC_URL>/auth/zer0/callback`).
 - **Tests:** `tests/unit/deploy/test_deploy_static.py` (bash -n, shellcheck, dry-run plan with a recording
   `gcloud` stub that must see zero calls, Dockerfile/ignore-file checks).
+
+## Phase 3 deploy notes (PENDING-DEPLOY; no `deploy.sh` change needed)
+
+New image + `deploy.sh --apply --only image,migrate,job,service` (migration `0003_away_mode`). Once Zer0
+serves the notify endpoint (PENDING-HUMAN), set `CODE0_NOTIFIER=zer0` on the service (env override
+`SERVICE_EXTRA_ENV` or an edit of the service env list in `deploy.sh`, owned by whoever does that
+deploy). No new secret: the notifier uses `code0-zer0-client-secret`, already mounted on the service.
+
+## Phase 4 deploy plan (`deploy/deploy.sh`, slice 4B writes it; applying it is PENDING-DEPLOY)
+
+Changes to the Phase 2 plan above — the dry-run output must show exactly these:
+
+| Resource | Phase 2 | Phase 4 |
+|---|---|---|
+| Job `code0-worker` secrets | `CLAUDE_CODE_OAUTH_TOKEN` ← `code0-claude-oauth-token`, `CODE0_DATABASE_URL` ← `code0-database-url` | **none** (`--clear-secrets`): the Claude env comes from the claim response; no DB |
+| Job `code0-worker` network | Direct VPC egress, private ranges | **none** (`--clear-network`): public egress only; nothing private to reach |
+| Job `code0-worker` env | … `CODE0_STORAGE=gcs`, `CODE0_GCS_BUCKET` | `CODE0_ENV=production`, `CODE0_STORAGE=service`, `CODE0_INTERNAL_URL`, `CODE0_HARNESS_DIR` (baked); no bucket name, no Zer0 settings (the runner also passes `CODE0_STORAGE=service` + the claim per execution) |
+| SA `code0-worker` | `storage.objectAdmin` on the bucket; `secretAccessor` on the two secrets | **no roles at all** — `deploy.sh` step `iam` **removes** the three old bindings (`remove-iam-policy-binding`, idempotent: a missing binding is not an error). The SA stays as the job's identity |
+| SA `code0-run` | `storage.objectAdmin` on the bucket; `secretAccessor` per service secret; run roles on the job; `serviceAccountUser` on `code0-worker` | unchanged **plus** `roles/iam.serviceAccountTokenCreator` on **itself** (`iam.serviceAccounts.signBlob` for V4 signed URLs); `secretAccessor` on `code0-github-token` and `code0-mcp-token`; `secretAccessor` + `secretVersionAdder` + `secretVersionManager` on each `code0-claude-token-<tenant>` |
+| Service `code0` secrets | session secret, Zer0 client secret, DB URL, Claude token | + `CODE0_GITHUB_TOKEN` ← `code0-github-token`, `CODE0_MCP_TOKEN` ← `code0-mcp-token`; env `CODE0_CREDENTIALS_STORE=secretmanager` |
+| New secrets (step `secrets`) | — | `code0-mcp-token` (generated, 64 hex), `code0-github-token` (created empty; value is PENDING-HUMAN), `code0-claude-token-<tenant>` for each tenant in `TENANTS` (default `smalltech`; created empty; value set from `/settings`) |
+| `code0-claude-oauth-token` | service + job | **service only** (owner fallback for the home tenant and intake) |
+| `code0-database-url` | service + job + migrate | service + migrate |
+
+`deploy/README.md` (4B) documents the change, the verification commands (spec/roadmap.md → Phase 4
+PENDING items) and the rollback (re-deploying the Phase 3 image needs the old job config: `IMAGE_TAG=<old>
+deploy.sh --apply --only iam,job,service` with `B3=0`, a switch that restores the Phase 2 job settings).

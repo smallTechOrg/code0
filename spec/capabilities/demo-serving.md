@@ -27,7 +27,8 @@ Serves each finished MVP publicly at `/apps/<build_id>/`, starting it on demand 
 
 ## Business Rules
 - Public: no sign-in, no code0 cookies forwarded to the MVP (the `code0_session` cookie is stripped from proxied requests).
-- Only builds with `demo_status = ready` are served; others get the 404 page.
+- Only builds with `demo_status = ready` are served (their `main`); others get the 404 page — except (Phase 3) a failed or being-retried build with a gated commit, which serves that commit as a **partial demo** (spec/data.md → "Partial demo"). A running demo is replaced when the commit to serve changes (e.g. the retried build succeeded).
+- (Phase 4) Each revision of a lineage is its own build and is served at its own `/apps/<revision id>/`; serving one never touches another.
 - The MVP is started with `ROOT_PATH`/`BASE_PATH` = `/apps/<build_id>` (uvicorn `--root-path`, gunicorn `SCRIPT_NAME`) and must generate links under it (enforced by the build prompt, verified before `succeeded`: health path and `/` answer 200, and the home page has no absolute `href`/`src`/`action` outside the base path). ASGI upstreams receive the path without the prefix (uvicorn re-adds it), WSGI upstreams the full path (spec/architecture.md).
 - A failed install or start marks the demo `broken` for 5 minutes (no restart storm), then the next hit retries. A demo whose process dies while running gets the 502 page once ("The demo stopped unexpectedly" + log tail); the next hit starts it again.
 - Demo responses cannot touch code0's cookies or scope: `Set-Cookie` is re-scoped under `/apps/<build_id>/`, `code0_*` cookie names are dropped, `Clear-Site-Data` and `Service-Worker-Allowed` are dropped.
@@ -45,3 +46,4 @@ Serves each finished MVP publicly at `/apps/<build_id>/`, starting it on demand 
 - [ ] With idle timeout set to 0.02 min the demo process is gone after the reaper tick and the next hit restarts it.
 - [ ] A build without `demo_status = ready` returns 404 with the plain page; a manifest pointing at a missing module returns 502 with the log tail.
 - [ ] The proxied request never contains the `code0_session` cookie.
+- [ ] (Phase 3) A failed build whose events hold `gate_pass` → `commit A` → `commit B` serves commit A's page text at `/apps/<id>/`; after the build becomes `succeeded` the next request serves `main`.

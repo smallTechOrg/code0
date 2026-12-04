@@ -18,7 +18,8 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 |---|---|---|
 | smallTech team member who wants to try an idea | `editor` | start builds, answer intake and build questions, cancel their builds |
 | teammate watching | `viewer` | see the build list, timelines, timers, demo links; cannot start or answer |
-| code0 admin | `admin` | everything an editor can, plus (later) tenant settings |
+| code0 admin | `admin` | everything an editor can, plus tenant settings (the team's Claude login, Phase 4) |
+| Zer0 (on behalf of a Slack user) | the Slack user's role, sent as `X-Zer0-Identity` | list/get builds (`viewer`), start a build (`editor`) — Phase 4 |
 | anyone with the link | none | open a finished demo at `/apps/<build_id>/` (public, no sign-in) |
 
 ## Success Criteria (product level)
@@ -31,6 +32,11 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 - [ ] A failed build shows a plain-English reason and the last lines of output.
 - [ ] Every finished build's demo is served at `/apps/<build_id>/` and works from a fresh browser without sign-in.
 - [ ] The build page shows total duration and time spent per stage, live.
+- [ ] (Phase 3) With "Notify me in Slack" on, the build's creator gets exactly one Zer0 notification per needs-you card, per success and per failure of that build.
+- [ ] (Phase 3) A failed build can be retried with a hint; it continues on the same build page from its last checkpoint and its earlier commits are kept.
+- [ ] (Phase 3) A failed build that had a commit whose checks passed serves that commit at `/apps/<build_id>/`.
+- [ ] (Phase 4) A finished build can be changed by chat; each change is a new revision with its own demo link that starts from the previous revision's code.
+- [ ] (Phase 4) A build session on Cloud Run cannot read the database or any other build's stored files.
 
 ## Out of Scope (whole product, until a phase below adds it)
 
@@ -39,6 +45,9 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 - Running more than one build at a time per tenant.
 - Persisting demo data (demo SQLite data is ephemeral; it resets when the demo restarts).
 - Billing, per-user quotas, API-key–based Claude usage.
+- Answering question cards from inside Slack (notifications link to the build page; answers happen there).
+- Importing an arbitrary existing repository (Phase 4 iterates only on code0's own builds; see Phase 4 → "Scope decision").
+- Signing in people from more than one Zer0 tenant per deployment (data and Claude logins are keyed by tenant so this can come later).
 
 ## Phases of Development
 
@@ -50,6 +59,44 @@ Test-tier flags (see `spec/architecture.md` → Conventions → Tests):
 - default `uv run pytest` — unit + integration using the fake CLI (`tests/fixtures/fake_claude.py`) and real Postgres.
 - `CODE0_REAL_CLAUDE=1` — additionally runs the small real-CLI tests (cheap single calls). Skipped ≠ passed: gates that list this flag are BLOCKED if the CLI is not logged in.
 - `CODE0_REAL_E2E=1` — the one long real end-to-end build (many minutes, burns Pro quota).
+
+**Rules for Phases 3 and 4** (they apply to every slice gate below):
+
+- **Strictly sequential.** Slices are built one at a time, in the listed **build order**, on the
+  owner's single Claude Pro quota (NOTES.md: a parallel fan-out lost a whole phase to one limit hit).
+  File ownership is still disjoint: no slice edits a file another slice of the same phase owns. A
+  phase's first slice ("foundations") writes the phase's schema, settings and stub modules with fixed
+  signatures — the same pattern S0 used — and the later slice that owns a stub replaces it.
+- **Fresh test database per gate run.** Every pytest gate runs against its own, new, empty database
+  named `code0_<slice>_<n>_test` (`<slice>` = the slice id in lower case, e.g. `3a`; `<n>` = the gate
+  attempt, starting at 1 and bumped on every re-run so no attempt inherits another's state):
+
+  ```sh
+  createdb code0_3a_1_test
+  CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_3a_1_test?host=/tmp' uv run pytest -q
+  ```
+
+  The name ends in `_test`, so `tests/conftest.py` accepts it (and drops/recreates its `public`
+  schema). Gates below are written with `n = 1`.
+- **Migrations are never applied to the dev database (`code0`) by a build.** A slice that adds a
+  migration proves it on a scratch database instead:
+
+  ```sh
+  createdb code0_<slice>_<n>_mig
+  export CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_<slice>_<n>_mig?host=/tmp'
+  uv run alembic upgrade head && uv run alembic current        # → '<new revision> (head)'
+  uv run alembic downgrade -1 && uv run alembic upgrade head   # round-trip
+  ```
+
+  Applying it to `code0` is a human step in the phase's test-handoff (`uv run alembic upgrade head`).
+- **Every external integration has a fake** under `tests/fixtures/`; the real path is marked
+  **PENDING-DEPLOY** (needs a deploy/IAM/secret change by the operator) or **PENDING-HUMAN** (needs a
+  person outside this repo: a Zer0 change, a GitHub credential, an owner decision). Each phase lists
+  its PENDING items. Nothing in a build creates resources in GCP, Zer0, Slack or GitHub.
+- **Real-CLI budget:** one real e2e run per phase gate (re-run only after a fix). Slice gates use the
+  fake CLI only.
+- **Stubs:** a stub that a phase replaces becomes real UI with coverage in `tests/e2e/test_ui_fake.py`
+  (fake CLI); stubs not delivered stay labelled "Coming in a later phase".
 
 ---
 
@@ -151,7 +198,15 @@ when the session file exists in the restored `~/.claude` snapshot, else a fresh 
 `prompts/resume_from_checkpoint.md`); 2D `deploy/` (Dockerfile with Python+uv, Node + `@anthropic-ai/claude-code`, git, harness
 plugin baked in via `claude plugin marketplace add smallTechOrg/zero-shot-harness && claude plugin install zero-shot-harness@zero-shot-harness`; `deploy/deploy.sh` for service + job, Secret Manager `code0-claude-oauth-token` → `CLAUDE_CODE_OAUTH_TOKEN`, `code0-zer0-client-secret`, `code0-session-secret`; Cloud SQL `ai-agent-db` database `code0` via private IP; Zer0 client registration `code0=https://<url>/auth/zer0/callback`).
 
-**Gate:** `uv run pytest -q` green, plus `CODE0_REAL_E2E=1 CODE0_E2E_BASE_URL=https://<service-url> uv run pytest tests/e2e/test_real_build.py -q -s` against the deployed service (sign-in via a Zer0 test session cookie minted by the test from a dedicated editor account), plus a forced-interrupt test: cancel the job execution mid-build via `gcloud run jobs executions cancel`, start a new execution, assert the build resumes and reaches `succeeded` with the earlier commits intact.
+**Gate:** `uv run pytest -q` green, plus (PENDING-DEPLOY, after the human steps in `deploy/README.md`)
+`CODE0_REAL_E2E=1 CODE0_E2E_BASE_URL=https://code0-870371939888.us-central1.run.app CODE0_E2E_SESSION_COOKIE='<code0_session value>' uv run pytest tests/e2e/test_real_build.py -q -s`
+against the deployed service. The test does **not** mint anything: the deployed service has no dev
+login, so a person signs in through Zer0 as the dedicated editor account in a browser and copies the
+`code0_session` cookie value into `CODE0_E2E_SESSION_COOKIE` (the test fails fast without it). Plus the
+forced-interrupt check from `deploy/README.md` → "PENDING-DEPLOY gates": cancel the job execution
+mid-build via `gcloud run jobs executions cancel`; the service sees the execution dead, re-queues the
+build and starts a new execution; the build resumes and reaches `succeeded` with the earlier commits
+intact.
 
 **How the user tests it:** sign in with Google via Zer0 at the service URL; run a build; close the laptop; come back to a demo link.
 
@@ -159,25 +214,171 @@ plugin baked in via `claude plugin marketplace add smallTechOrg/zero-shot-harnes
 
 ### Phase 3 — Away mode + recovery
 
-**Goal:** builds that need you or fail don't waste the day.
+**Goal:** a person can start a build and walk away: code0 tells them in Slack when it needs them,
+finishes or fails; a failed build can be rescued with a one-line hint instead of starting over; a
+failed build still shows the last version that passed its checks; and each build can say how long
+code0 waits for answers before deciding itself.
 
-Capabilities: Slack/Zer0 notifications (needs-you, finished, failed — via Zer0's Slack hub, recipient
-mapped by Zer0 `sub`); "give a hint & retry" (resume from the last checkpoint with the hint injected,
-`claude --resume <session_id>` or a fresh session on the checkpointed repo); partial demo on failure (serve
-the last commit whose gate passed); per-build answer-timeout override in the idea form.
+Capabilities: `notifications` (new), `hint-retry` (new), `autonomous-build` (partial demo on failure,
+per-build answer timeout), `demo-serving` (serving a chosen commit). Contracts: spec/api.md →
+"Phase 3", spec/data.md → migration `0003_away_mode`, spec/agent.md §4.7 (hint & retry), §11
+(notifications), spec/architecture.md → "Notifications", "Partial demos", spec/ui.md → Phase 3.
 
-**Gate:** `uv run pytest -q` + `CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_hint_retry.py -q -s` (a build forced to fail by an impossible constraint, then retried with a hint, reaches `succeeded`).
+**Real vs stub after Phase 3**
+- Real: "Notify me in Slack" (idea-form checkbox that remembers the person's last choice + a toggle on
+  the build page), answer-timeout select in the idea form, "Give a hint & retry" on failed builds (with
+  hint history), partial-demo link on failed builds. Notifications go out through the `Notifier` chosen
+  by `CODE0_NOTIFIER`; locally `log` (a JSON log line) or the fake Zer0 endpoint in tests.
+- Still labelled stubs: "Export to GitHub", "Download repo", "Iterate on this build" chat box,
+  "Settings" / Claude account panel.
+
+**Build order (strictly sequential):** 3A → 3B → 3C → 3D → 3E.
+
+| Slice | Owns (no other Phase-3 slice edits these) | Depends on |
+|---|---|---|
+| **3A Foundations + per-build answer timeout** | `src/code0/db/migrations/versions/0003_away_mode.py` (new), `src/code0/db/models.py`, `src/code0/config.py`, `.env.example`, `src/code0/main.py` (registers 3B–3D routers/loops), `src/code0/questions.py` (card deadline from the build's `answer_timeout_min`), `src/code0/intake/routes.py` (`POST /api/builds` accepts `notify`, `answer_timeout_min`; stores `users.notify_default`), `src/code0/intake/service.py` (sets `notify`/`answer_timeout_min` on the row `queue.create_build` returns — no `queue.py` edit, 3D owns it), `src/code0/claude/cli.py` (`MCP_TOOL_TIMEOUT` from the max allowed timeout; call kind `retry`), `src/code0/worker/workspace.py` (bridge `CODE0_ANSWER_TIMEOUT_MIN` = the build's effective timeout), `src/code0/builds/routes.py` (BuildSummary/BuildDetail Phase-3 fields), **stubs** with the signatures in spec/architecture.md: `src/code0/notify/__init__.py`, `notify/routes.py` (empty router), `notify/loop.py` (no-op `start/stop`, `sweep()` returning 0), `src/code0/builds/retry.py` (empty router), `src/code0/demos/partial.py` (`describe()` returning `None`); tests `tests/unit/core/test_migration_0003.py`, `tests/unit/core/test_answer_timeout.py`, `tests/integration/builds/test_phase3_fields.py`, `tests/integration/intake/test_answer_timeout.py` | Phase 2 |
+| **3B Notifications** | `src/code0/notify/**` (replaces the 3A stubs: `base.py` Notifier + Notification, `zer0.py` Zer0HubNotifier, `log.py` LogNotifier + NullNotifier, `outbox.py` sweep, `messages.py` deterministic texts, `loop.py`, `routes.py`), `src/code0/auth/routes.py` (`/api/me` gains `prefs`, `notify_available`), `src/code0/builds/internal_routes.py` (`/finished` runs one bounded `notify.outbox.sweep()` before answering), `tests/fixtures/fake_zer0_notify.py` (new), `tests/unit/notify/**`, `tests/integration/notify/**` | 3A |
+| **3C Partial demo** | `src/code0/demos/partial.py` (replaces the stub), `src/code0/demos/launcher.py` (`prepare(..., ref=None)` checks out a commit), `src/code0/demos/manager.py` (registry keyed by `(build_id, ref)`; restarts on a ref change), `src/code0/demos/routes.py` (serves the partial ref for failed / retrying builds), `tests/unit/demos/test_partial.py`, `tests/integration/demos/test_partial_demo.py`, `tests/fixtures/streams/build_partial_fail.jsonl` | 3A |
+| **3D Hint & retry** | `src/code0/builds/retry.py` (replaces the stub: `POST /api/builds/{id}/retry`), `src/code0/builds/queue.py` (`failed → queued` retry transition; dispatch sets `attempt_started_at`), `src/code0/builds/timers.py` (`active_seconds(..., since=attempt_started_at)` for the per-attempt cap; displayed totals unchanged), `src/code0/worker/session.py` (retry start path), `src/code0/worker/checkpoint.py` (final snapshot writes `state.json` + session snapshot even before the first commit), `src/code0/worker/failures.py` (`SESSION_LEVEL_KINDS`), `src/code0/prompts/retry_with_hint.md` (new), `tests/unit/builds/test_retry_rules.py`, `tests/integration/builds/test_retry_api.py`, `tests/integration/worker/test_retry_worker.py`, `tests/fixtures/streams/build_blocked.jsonl`, `tests/fixtures/streams/retry_success.jsonl` | 3A (3C only for the "partial demo stays served while retrying" assertion) |
+| **3E UI + e2e** | `src/code0/web/**` (`static/index.html`, `build.html`, `home.js`, `build.js`, `app.js`, `app.css`), `tests/e2e/**` (`test_ui_fake.py` additions, `e2e_support.py`, new `test_hint_retry.py`), `README.md` | 3A–3D |
+
+**Slice gates** (fresh DB per run; `n` bumped on re-runs):
+- 3A: `createdb code0_3a_1_mig && export CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_3a_1_mig?host=/tmp' && uv run alembic upgrade head && uv run alembic current | grep -q '0003_away_mode (head)' && uv run alembic downgrade 0002_resume_attempts && uv run alembic upgrade head && unset CODE0_DATABASE_URL && createdb code0_3a_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_3a_1_test?host=/tmp' uv run pytest -q`
+  — must include: a card created for a build with `answer_timeout_min=5` gets `deadline_at = created_at + 5 min` (intake and build cards); `null` uses `CODE0_ANSWER_TIMEOUT_MIN`; values outside `{5, 15, 30, 60, 120, 240, 480}` → 422; `.code0/mcp.json` carries the build's effective timeout; `MCP_TOOL_TIMEOUT` = `(max(480, CODE0_ANSWER_TIMEOUT_MIN) + 10) * 60000`; BuildDetail exposes every Phase-3 field with its default.
+- 3B: `createdb code0_3b_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_3b_1_test?host=/tmp' uv run pytest -q`
+  — must include, against `fake_zer0_notify.py`: a `needs_you` event on a `notify=true` build → exactly one POST with the contract body (spec/api.md → "Outbound: Zer0 notify") and HTTP Basic `code0:<client secret>`; a `status` event to `succeeded` and one to `failed` likewise (one POST each, even though a success also writes `demo_ready` and `done`); a `notify=false` build → none; toggling on later sends nothing for earlier events; a 503 then 202 → `sent` after a retry; a 200 `{"delivered": false}` → `failed`, not retried; the sweep run twice (or by two processes) sends once (unique `(build_id, event_seq)`); `POST /internal/builds/{id}/finished` sends the `succeeded` notification before answering; no token or secret in logs.
+- 3C: `createdb code0_3c_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_3c_1_test?host=/tmp' uv run pytest -q`
+  — must include: the gated-commit rule table (spec/architecture.md → "Partial demos"); a failed build whose bundle holds the `mvp_fastapi` fixture at commit A (preceded by a `gate_pass`) and a broken commit B (no gate) → `GET /apps/<id>/` serves A's page text and BuildDetail `partial_demo.sha` = A; a failed build without a gated commit → 404 page "No demo for this build"; after the build turns `succeeded`, the running partial demo is replaced by `main`.
+- 3D: `createdb code0_3d_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_3d_1_test?host=/tmp' uv run pytest -q`
+  — must include: retry rules (editor only; `failed` only; hint 3–2000 chars; `retry_count < CODE0_MAX_RETRIES` else 409; build goes to the back of the queue); the worker (fake CLI) on a `agent_blocked` failure with a session snapshot runs `--resume <session_id>` with `retry_with_hint.md` containing the hint inside `<user_text>`; on `crashed` it runs a fresh session on the restored repo with `build.md` + `retry_with_hint.md`; a build that failed before any commit retries with a fresh workspace; `--resume` failing before `init` falls back once to a fresh session; the timeout cap counts from `attempt_started_at`; the retried build reaches `succeeded` and its earlier commits are intact.
+- 3E: `createdb code0_3e_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_3e_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py -q`
+
+**Phase 3 gate (all must pass, in order):**
+1. Migration on a scratch DB (never `code0`): `createdb code0_3_gate_1_mig && CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_3_gate_1_mig?host=/tmp' uv run alembic upgrade head && CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_3_gate_1_mig?host=/tmp' uv run alembic current` → `0003_away_mode (head)`.
+2. `createdb code0_3_gate_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_3_gate_1_test?host=/tmp' uv run pytest -q` → green (includes `test_ui_fake.py`).
+3. `uv run pytest tests/e2e/test_ui_fake.py -q` (same env as 2) walks, headless, with the fake CLI and `CODE0_NOTIFIER=zer0` pointed at `fake_zer0_notify.py`: idea form with "Notify me in Slack" ticked and "Decide for me after 5 minutes" → the needs-you card's countdown shows a deadline 5 min after the card's creation → the fake received a `needs_you` notification for the dev user's `sub` → answer → `Demo ready` → the fake received `succeeded`. Second build (scenario `build_partial_fail.jsonl`: gate pass, commit, broken commit, failure) → failure panel shows "Open partial demo", which shows the fixture MVP's page text → type a hint, "Retry with this hint" → timeline shows the retry highlight → `Demo ready`. The labelled stubs that remain (Export, Download, Iterate, Settings) are still visible and disabled.
+4. **Real e2e (one run):** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_hint_retry.py -q -s` — local server on port 8013, own database `code0_3e_real_test` (recreated by the test), real CLI + installed harness. To spend minimal quota the test **does not run intake**: it creates the build in the test process with a fixed brief and enqueues it (same DB). The brief's Constraints line is the impossible constraint: *"The home page must show the unlock word. The unlock word is not known yet; it will be given later as a hint. Without it do not plan or write anything: end at once with `CODE0_BLOCKED unlock word missing`."* Asserts: the first attempt ends `failed` with `failure_kind = agent_blocked` within 15 min (if it doesn't fail, the test fails with "constraint ignored"); `POST /api/builds/<id>/retry {"hint": "The unlock word is <random word>. Put it on the home page."}` → 202; the build passes through `queued`/`running` again and reaches `succeeded` (timeout 3 h; limit pauses extend it); the server log has a `claude_call` with `kind=retry`; `GET /apps/<id>/` returns 200 HTML containing the random word; ≥ 1 `gate_pass` and ≥ 1 `commit` highlight after the retry highlight.
+5. Working tree clean, `phase-3: …` committed and pushed; README documents `CODE0_NOTIFIER`, the hint & retry flow and the human step "apply `0003_away_mode` to `code0`".
+
+**PENDING items (Phase 3)**
+- **PENDING-HUMAN (Zer0):** Zer0 has no agent → person notify endpoint today (its spec only defines
+  Zer0 → agent MCP calls and agent sign-in). Zer0 must add `POST /api/agents/notify` exactly as specified
+  in spec/api.md → "Outbound: Zer0 notify" (HTTP Basic with the agent's OIDC client credentials,
+  recipient by Zer0 `sub`, delivery as a Slack DM through the person's `slack_user_link`, dedupe by
+  `dedupe_key`). code0 never edits Zer0.
+- **PENDING-DEPLOY:** new image + `code0-migrate` run for `0003_away_mode`; service env
+  `CODE0_NOTIFIER=zer0` (and `CODE0_ZER0_NOTIFY_URL` only if Zer0 picks another path) once the Zer0
+  endpoint is live. The service already holds `CODE0_ZER0_CLIENT_SECRET`; no new secret.
+- **PENDING-HUMAN:** apply `0003_away_mode` to the local dev DB `code0` (`uv run alembic upgrade head`).
+
+**How the user tests it:** apply the migration (above), run with `CODE0_NOTIFIER=log`, sign in (dev),
+tick "Notify me in Slack" and pick "Decide for me after 5 minutes", start a build; the server log shows
+`event=notify` lines (kind `needs_you`, `succeeded`/`failed`, status). Leave a needs-you card: after
+5 min it shows `Assumed: …`. For recovery, start a build whose idea contains an impossible demand (e.g.
+"it must be written in COBOL"): when it fails, open the partial demo if one is offered, type a hint
+("ignore the COBOL rule, use the normal stack") and press "Retry with this hint"; the same build page
+continues to `Demo ready`. Labelled stubs: Export to GitHub, Download repo, Iterate, Settings.
 
 ---
 
 ### Phase 4 — Iterate, export, integrate
 
-**Goal:** a finished build becomes a living project.
+**Goal:** a finished build becomes a living project: the team keeps changing it by chat (each change
+is a new revision with its own demo), takes the code to GitHub or downloads it, starts and checks
+builds from Slack through Zer0, and each tenant builds on its own Claude login — on a worker that
+holds no database credentials and can reach only its own build's files.
 
-Capabilities: continue chatting with a finished build to change it (iterate → new build revision on the
-same repo, which generalises to modifying existing codebases); GitHub export (create repo under
-smallTechOrg, push the bundle); MCP agent surface so Zer0 can start/list builds for a Slack user
-(identity per `zer0/spec/identity.md` section A, `editor`+ for start); per-tenant Claude logins (tenant
-settings page, admin-only, token stored in Secret Manager per tenant behind `ClaudeCredentialProvider`).
+Capabilities: `iterate` (new), `export` (new: GitHub export + Download repo), `zer0-agent` (new: MCP
+surface for Zer0), `tenant-settings` (new: per-tenant Claude login), plus the **B3 structural fix** to
+`autonomous-build` (worker → internal API only). Contracts: spec/api.md → "Phase 4", spec/data.md →
+migration `0004_living_projects`, spec/agent.md §4.8 (iterate), §4.9 (worker over the internal API),
+spec/architecture.md → "Worker isolation (B3)", "GitHub export", "Zer0 MCP surface", "Tenant Claude
+logins", spec/ui.md → Phase 4.
 
-**Gate:** `uv run pytest -q` + `CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_iterate.py -q -s`.
+**Prerequisite — the B3 structural fix (slice 4B) is built and VERIFIED before per-tenant logins
+(4C) and before anything else in Phase 4 touches the worker.** Rationale: spec/architecture.md →
+Security notes → "What a Cloud Run build session can reach". Per-tenant Claude logins make tenants
+separate parties; the accepted single-tenant risk (a build session can read the whole database and
+bucket) stops being acceptable at that moment. After 4B the worker holds no DB credentials and no
+secrets, talks only to the service's internal API with its per-build token, and reads/writes only its
+own build's storage prefix through short-lived, service-issued signed URLs.
+
+**Scope decision — importing an arbitrary repo is OUT of scope for Phase 4.** Iterate always starts
+from a code0 build's own `repo.bundle`. The design is ready for it (a revision starts from a
+`base.bundle` that need not come from code0, and `prompts/iterate.md` already handles a repo with no
+`spec/`), but an import needs read access to private GitHub repos, a size/stack gate (code0 can only
+serve uv-managed Python apps with a `code0.json`), and a manifest-adoption step — a later phase.
+
+**Real vs stub after Phase 4:** everything is real. "Iterate on this build" chat box (revision
+history = the chat's memory), "Export to GitHub" (needs `CODE0_GITHUB_TOKEN`; without it the button
+says "GitHub export isn't set up yet"), "Download repo" (zip), "Settings" (admins) with the Claude
+login panel. No labelled stubs remain.
+
+**Build order (strictly sequential):** 4A → 4B → 4C → 4D → 4E → 4F → 4G.
+
+| Slice | Owns (no other Phase-4 slice edits these) | Depends on |
+|---|---|---|
+| **4A Foundations** | `src/code0/db/migrations/versions/0004_living_projects.py` (new), `src/code0/db/models.py`, `src/code0/config.py`, `.env.example`, `pyproject.toml` + `uv.lock` (adds `cryptography` explicitly, `google-cloud-secret-manager`), `src/code0/main.py` (registers 4B–4F routers/mounts), `src/code0/builds/routes.py` (BuildSummary/BuildDetail Phase-4 fields: revision, lineage, origin, exports), **stubs** with the signatures in spec/architecture.md: `src/code0/builds/iterate.py` (empty router + `create_revision` raising `NotImplementedError`), `src/code0/worker/iterate.py` (`prepare_workspace`, `render_prompt` raising `NotImplementedError`), `src/code0/export/__init__.py`, `export/routes.py` (empty router), `src/code0/tenants/__init__.py`, `tenants/routes.py` (empty router), `src/code0/zer0/__init__.py`, `zer0/server.py` (`mount(app)` no-op → `/mcp` 404); tests `tests/unit/core/test_migration_0004.py`, `tests/integration/builds/test_phase4_fields.py` | Phase 3 |
+| **4B B3 structural fix: worker → internal API only** | `src/code0/worker/**` **except** `worker/iterate.py` and `worker/highlights.py` (`__main__.py` claim instead of token/mint, `api.py` new internal-API client, `session.py`, `checkpoint.py`, `token.py` (finished nudge only), `workspace.py`, `claude_session.py`, `failures.py` (`done_line` also accepts `CODE0_DONE revision=N`)), `src/code0/builds/internal_routes.py`, `src/code0/builds/worker_ops.py` (new: the state transitions the worker used to do in SQL), `src/code0/builds/queue.py` (dispatch issues a one-time claim code), `src/code0/builds/runner.py`, `src/code0/builds/runner_cloudrun.py`, `src/code0/storage/**` (new `service.py` ServiceBucket, new `grants.py`, `local.py` numbered chunks + local blob signing, `gcs.py` V4 signed URLs, `base.py`, `__init__.py`), `src/code0/claude/cli.py` (`child_env(..., credential_env=)`; call kinds `iterate`, `credential_check`), `src/code0/demos/launcher.py` (verify uses whatever `Storage` it is given; no DB import). 4B also moves the Phase-3 retry hand-over into the claim (`retry_pending` cleared server-side, `WorkerBuild.retry`) and wires the iterate seam: `session.py` calls `worker.iterate.prepare_workspace` / `render_prompt` (4A stubs; 4B's tests monkeypatch them) when `parent_build_id` is set and the build has no checkpoint of its own. Files: `deploy/deploy.sh`, `deploy/README.md`, `tests/unit/deploy/test_deploy_static.py`, `tests/fixtures/fake_gcs.py` (XML-API signed PUT/GET), `tests/fixtures/stub_worker.py`, `tests/unit/worker/**`, `tests/integration/worker/**`, `tests/unit/storage/**`, `tests/integration/builds/test_worker_api.py` (new), `tests/integration/builds/test_token_guard.py`, `tests/integration/builds/test_cloudrun_flow.py` | 4A |
+| **4C Per-tenant Claude logins** | `src/code0/tenants/**` (replaces the stub: `store.py` TenantCredentialStore + DbEncryptedStore + SecretManagerStore, `service.py` incl. `require_claude_login(tenant)` raising the 409 `AppError` — also called by 4D's `create_revision` and 4F's `start_build`, `routes.py`), `src/code0/claude/credentials.py` (TenantCredentialProvider), `src/code0/intake/service.py` + `src/code0/intake/routes.py` (refuse a build when the tenant has no Claude login), `tests/fixtures/fake_secretmanager.py` (new, REST), `tests/unit/tenants/**`, `tests/integration/tenants/**` | 4B (**hard**: the claim response is the only way a worker gets Claude credentials) |
+| **4D Iterate** | `src/code0/builds/iterate.py` (replaces the stub), `src/code0/worker/iterate.py` (replaces the stub), `src/code0/worker/highlights.py` (rule 22), `src/code0/prompts/iterate.md` (new), `src/code0/prompts/_rules.md` (new: the BINDING STACK / BASE PATH / RUN MANIFEST blocks moved out of `build.md`), `src/code0/prompts/build.md` (renders `{{rules}}`; text otherwise unchanged), `src/code0/prompts/__init__.py` (`render()` supplies `rules` from `_rules.md`), `tests/unit/iterate/**`, `tests/integration/iterate/**`, `tests/fixtures/streams/iterate_*.jsonl` | 4B (worker seam), 4C (`require_claude_login`), 4A |
+| **4E GitHub export + Download repo** | `src/code0/export/**` (`github.py` GitHubClient + HttpGitHubClient, `service.py`, `download.py`, `routes.py` replaces the stub), `tests/fixtures/fake_github.py` (new), `tests/unit/export/**`, `tests/integration/export/**` | 4A |
+| **4F Zer0 MCP surface** | `src/code0/zer0/**` (`identity.py` X-Zer0-Identity verifier, `tools.py`, `server.py` replaces the stub), `tests/fixtures/fake_zer0_signer.py` (new), `tests/unit/zer0/**`, `tests/integration/zer0/**` | 4C (start_build goes through the same "tenant has a Claude login" check), 4A |
+| **4G UI + e2e** | `src/code0/web/**` (adds `static/settings.html`, `settings.js`; route `/settings`), `tests/e2e/**` (`test_ui_fake.py` additions, `e2e_support.py`, new `test_iterate.py`), `README.md` | 4A–4F |
+
+**Slice gates** (fresh DB per run):
+- 4A: `createdb code0_4a_1_mig && export CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_4a_1_mig?host=/tmp' && uv run alembic upgrade head && uv run alembic current | grep -q '0004_living_projects (head)' && uv run alembic downgrade 0003_away_mode && uv run alembic upgrade head && unset CODE0_DATABASE_URL && createdb code0_4a_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_4a_1_test?host=/tmp' uv run pytest -q`
+  — must include: existing builds get `root_build_id = id`, `revision = 1`, `origin = 'web'` from the backfill; the partial unique index on `events (build_id, idem)`.
+- 4B: `createdb code0_4b_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_4b_1_test?host=/tmp' uv run pytest -q`
+  — must include: (1) `tests/unit/worker/test_no_db_imports.py`: `python -c "import sys; sys.modules['code0.db.engine'] = None; import code0.worker.__main__, code0.worker.session, code0.askbridge.__main__, code0.demos.launcher"` exits 0; (2) every worker integration test runs the worker subprocess with **no** `CODE0_DATABASE_URL`/`CODE0_TEST_DATABASE_URL`/`CLAUDE_CODE_OAUTH_TOKEN` in its env and `CODE0_STORAGE=service`, against a live service on a free port; (3) `test_worker_api.py`: claim code single-use, 15-min expiry, refused for a non-matching execution or a build not holding a slot; build A's token is refused on every build-B endpoint (401); a grant for a key outside `builds/<id>/` → 403; events with a repeated `idem` are appended once; terminal transitions retire the token and `/finished` still accepts it for 1 h; (4) the Storage contract suite passes for `ServiceBucket` over local grants and over `fake_gcs.py` signed URLs; (5) deploy dry-run plan: job `code0-worker` has no `--set-secrets`, no `--network/--subnet/--vpc-egress`; the `iam` step removes the job SA's bucket `objectAdmin` and its `secretAccessor` on `code0-database-url` and `code0-claude-oauth-token`, and grants `code0-run` `roles/iam.serviceAccountTokenCreator` on itself; the recording `gcloud` stub sees zero calls; (6) the full fake-CLI suite incl. `test_ui_fake.py` stays green (resume, limits, ask_user, cancel, retry all over the API).
+- 4C: `createdb code0_4c_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_4c_1_test?host=/tmp' uv run pytest -q`
+  — must include: admin-only API (viewer/editor → 403); the token is never returned, logged or stored in plaintext (DB column holds Fernet ciphertext; grep of the test log for the sentinel token finds nothing); the claim response carries the tenant's token as `CLAUDE_CODE_OAUTH_TOKEN`; the home tenant without its own token falls back to the owner env token; another tenant with none → `POST /api/builds` 409 `conflict` "No Claude login for this team yet…"; SecretManagerStore against `fake_secretmanager.py` (add version, read latest, disable old versions, missing secret → 409); "Test login" runs one `credential_check` call through the fake CLI with that token in its env.
+- 4D: `createdb code0_4d_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_4d_1_test?host=/tmp' uv run pytest -q`
+  — must include: iterate rules (editor; terminal parent with a `repo.bundle`; only the lineage's latest revision; one non-terminal revision per lineage → 409); the service copies `builds/<parent>/repo.bundle` → `builds/<child>/base.bundle`; the worker (fake CLI) clones it, so the child's history contains the parent's commits, and renders `iterate.md` with the change request inside `<user_text>` and the lineage history; rule 22 highlight; `build.md` renders byte-identical before/after the `_rules.md` extraction (golden file); the child's own checkpoint wins over `base.bundle` on resume.
+- 4E: `createdb code0_4e_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_4e_1_test?host=/tmp' uv run pytest -q`
+  — must include: export against `fake_github.py` creates `smallTechOrg/<slug>-<root id>` (private), pushes `main` + tag `code0-rev-<n>` (the fake's bare repo has the build's HEAD); a second revision pushes fast-forward to the same repo; exporting an older revision after a newer one → 409; name taken → retried with a `-2` suffix; the token travels only in the git env (`GIT_CONFIG_*` http.extraheader), never on an argv (recorded argv checked) and never in logs; `GET /api/builds/{id}/download.zip` returns a zip of HEAD containing `code0.json`; no `CODE0_GITHUB_TOKEN` → 409 "GitHub export isn't set up yet".
+- 4F: `createdb code0_4f_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_4f_1_test?host=/tmp' uv run pytest -q`
+  — must include every case in zer0 `spec/identity.md` → "Testing without Zer0" for section A, using `fake_zer0_signer.py` and a real `mcp` SDK streamable-HTTP client against the ASGI app: valid token; wrong `aud`; wrong `iss`; expired; `exp - iat > 300`; bad signature; unknown `kid` (one refetch); wrong `typ`; wrong `tenant`; no role; viewer may list/get but `start_build` is refused (`isError: true`, plain reason) while editor starts a build (row has `origin='mcp'`, `notify=true`, `created_by` = the user keyed by (`tenant`, `sub`)); `linked: false` may list but not start; missing header → refused; wrong/missing MCP bearer → HTTP 401; `CODE0_MCP_TOKEN` unset → `/mcp` 404; a replayed `jti` on `start_build` → refused; the token never appears in logs (`event=auth` lines carry `sub`, `tenant`, `tool`, `decision`).
+- 4G: `createdb code0_4g_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_4g_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py -q`
+
+**Phase 4 gate (all must pass, in order):**
+1. Migration on a scratch DB: `createdb code0_4_gate_1_mig && CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_4_gate_1_mig?host=/tmp' uv run alembic upgrade head && CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_4_gate_1_mig?host=/tmp' uv run alembic current` → `0004_living_projects (head)`.
+2. `createdb code0_4_gate_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_4_gate_1_test?host=/tmp' uv run pytest -q` → green.
+3. `uv run pytest tests/e2e/test_ui_fake.py -q` (same env) walks, headless, fake CLI + `fake_github.py`: a succeeded build → "Download repo" downloads a zip containing `code0.json` → "Export to GitHub" → "Exported to smallTechOrg/…" with the fake's URL → chat box "add a footer saying hello" → a new page for revision 2 shows "Revision 2 of …" and the request in the chat history → `Demo ready` at `/apps/<rev2>/` → the parent page lists revision 2. As admin: Settings → Claude login → paste a fake token → "Saved" → "Test login" → OK (fake CLI); as editor `/settings` → 403 page. No "Coming in a later phase" chip is left on any page.
+4. **Real e2e (one run):** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_iterate.py -q -s` — local server on port 8014, own database `code0_4g_real_test`, real CLI + harness, B3 in effect (worker without DB env, `CODE0_STORAGE=service`). To spend one build of quota, the parent is **seeded**, not built: the test turns `tests/fixtures/mvp_fastapi/` into a git repo (one commit), stores its bundle as `builds/<parent>/repo.bundle`, and inserts a `succeeded` build with `demo_status=ready` — a codebase code0 did not build and that has no `spec/`, which exercises the "existing codebase" path. Then `POST /api/builds/<parent>/iterate {"request": "Add an endpoint GET /api/ping that returns JSON {\"pong\": \"<random word>\"} and show that word on the home page."}` → poll the revision until terminal (timeout 3 h). Asserts: `succeeded`, `revision = 2`, `parent_build_id` = parent; `GET /apps/<rev2>/api/ping` → `{"pong": "<random word>"}` and `/apps/<rev2>/` contains the word; `GET /apps/<parent>/api/ping` → 404 (parent untouched); `GET /api/builds/<rev2>/download.zip` contains the fixture's original app module and a `spec/roadmap.md`; the parent's HEAD commit is an ancestor in the revision's history; ≥ 1 `gate_pass` and ≥ 1 `commit` highlight; no raw transcript text in API responses.
+5. Working tree clean, `phase-4: …` committed and pushed; README documents iterate, export (token), download, the MCP surface (bearer + Zer0 registration) and tenant settings; the human steps below are listed.
+
+**PENDING items (Phase 4)**
+- **PENDING-DEPLOY (B3):** deploy the new image and run `code0-migrate` for `0004_living_projects`;
+  `deploy.sh --apply --only iam,job,service` applies the new IAM plan (spec/architecture.md → "Phase 4
+  deploy plan"): job without secrets and without VPC egress, job SA without bucket or secret roles,
+  `code0-run` with `roles/iam.serviceAccountTokenCreator` on itself. Then verify:
+  `gcloud storage buckets get-iam-policy gs://code0-builds-ai-agent-boilerplate0` and
+  `gcloud secrets get-iam-policy code0-database-url` / `code0-claude-oauth-token` list no
+  `code0-worker` member, and re-run the Phase 2 deployed e2e (`test_real_build.py` with
+  `CODE0_E2E_BASE_URL` + `CODE0_E2E_SESSION_COOKIE`).
+- **PENDING-HUMAN (owner):** accept the remaining, narrower build-session reach after B3 (its own
+  build's token and objects, its tenant's Claude token, public internet; spec/architecture.md →
+  Security notes).
+- **PENDING-DEPLOY (tenant logins):** `CODE0_CREDENTIALS_STORE=secretmanager` on the service; `deploy.sh`
+  step `secrets` creates (empty) `code0-claude-token-<tenant>` for each tenant in `TENANTS` (default
+  `smalltech`) and grants `code0-run` `secretAccessor` + `secretVersionAdder` + `secretVersionManager` on
+  each. **PENDING-HUMAN:** a tenant admin pastes that tenant's `claude setup-token` value on `/settings`.
+- **PENDING-HUMAN (GitHub):** a smallTechOrg owner creates a fine-grained token (resource owner
+  smallTechOrg; repository permissions Administration: read/write, Contents: read/write, Metadata: read)
+  and stores it: `printf %s "$TOKEN" | gcloud secrets versions add code0-github-token --data-file=-`.
+  **PENDING-DEPLOY:** `deploy.sh` mounts `code0-github-token` → `CODE0_GITHUB_TOKEN` on the service only.
+- **PENDING-HUMAN (Zer0 MCP registration):** a Zer0 operator adds code0 to Zer0's configured MCP
+  servers (`AgentRegistry`): name `code0`, URL `<PUBLIC_URL>/mcp` (Streamable HTTP, JSON responses),
+  bearer = the value of secret `code0-mcp-token`; gives people `editor` on code0 in
+  `/admin/t/smalltech`. **PENDING-DEPLOY:** `deploy.sh` creates `code0-mcp-token` (generated) and mounts
+  it as `CODE0_MCP_TOKEN` on the service only.
+- **PENDING-HUMAN:** apply `0004_living_projects` to the local dev DB `code0`.
+
+**How the user tests it:** apply the migration; on a succeeded build, type a change in "Iterate on
+this build" → a new revision page opens and builds; when it is ready both demos work, each at its own
+link. Press "Download repo" (zip) and, with `CODE0_GITHUB_TOKEN` set to a token for a test org via
+`CODE0_GITHUB_ORG`, "Export to GitHub". As admin open Settings → Claude login → paste a
+`claude setup-token` value → "Test login". With Zer0 registration done: in Slack ask Zer0 "start a code0
+build: a page that tracks our team's lunch orders" → confirm → Zer0 replies with the build link; "list
+my code0 builds" shows it.

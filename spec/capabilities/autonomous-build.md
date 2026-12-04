@@ -40,6 +40,9 @@ Runs one queued build at a time as a headless, harness-guided Claude session tha
 - On success the repo must contain a valid run manifest (spec/agent.md §4.4); code0 verifies the demo boots before marking `succeeded`.
 - Failure shows: the failure kind's plain-English sentence, the last 40 readable output lines, and the stage it failed in.
 - Total duration = finished (or now) − started; per-stage durations come from stage highlight timestamps; both update live.
+- (Phase 3) Each build may set its own answer timeout (5 min – 8 h) at creation; it replaces `CODE0_ANSWER_TIMEOUT_MIN` for every intake and build card of that build.
+- (Phase 3) A failed build can be retried with a hint (capability `hint-retry`) and may serve a partial demo (`demo-serving`).
+- (Phase 4, B3) The build worker holds no database or storage credentials and no secrets: it claims its build with a one-time code and then acts only through the service's internal API with its per-build token, reading/writing only its own build's stored files through short-lived signed URLs (spec/architecture.md → "Worker isolation").
 
 ## Success Criteria
 - [ ] Replaying `build_happy.jsonl` through the fake CLI yields, in order, highlights: `stage:build_started`, `stage:spec`, `stage:scaffold`, `subagent` (slice), `gate_pass` with "N passed", `commit`, `stage:verify`, `demo_ready`, `done`; status ends `succeeded` (with `verify_snapshot` monkeypatched to ok in unit tests; real in the phase e2e).
@@ -48,4 +51,6 @@ Runs one queued build at a time as a headless, harness-guided Claude session tha
 - [ ] Each rate-limit shape in spec/agent.md §7 sets `paused` with the parsed `resumes_at`; after the (test-shortened) wait the worker re-invokes the CLI with `--resume <session_id>` and status returns to `running`.
 - [ ] A `result` with `subtype: error_max_turns` ends `failed` with kind `max_turns` and the taxonomy sentence; `output_tail` holds the last readable lines.
 - [ ] Cancel during a run: worker and CLI processes are gone within 10 s, status `cancelled`.
+- [ ] (Phase 3) A build created with `answer_timeout_min: 5` gets cards whose `deadline_at` is 5 min after creation.
+- [ ] (Phase 4) The worker process runs a full fake-CLI build with no database URL in its environment and `code0.db.engine` blocked from import; a grant request for another build's key is refused with 403.
 - [ ] The raw log in storage contains every stream line; for a non-failed build, `GET /api/builds/{id}` and the events stream contain no `thinking` block content and no assistant `text` from the fixture (only highlight titles); a failed build exposes only `output_tail` (≤ 40 lines, no thinking).
