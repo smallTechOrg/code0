@@ -32,7 +32,7 @@ from code0.db.models import TERMINAL_STATUSES, Build, BuildStatus, DemoStatus, E
 
 SHA_RE = re.compile(r"^[0-9a-fA-F]{4,40}$")
 SHA_PG_RE = "^[0-9a-fA-F]{4,40}$"
-COMMIT_PREFIX = "Committed: "
+COMMIT_PREFIXES = ("Saved progress: ", "Committed: ")  # today's title, then the pre-polish one
 
 
 @dataclass(frozen=True)
@@ -47,9 +47,17 @@ def _sha(detail: Any) -> str | None:
     return sha if isinstance(sha, str) and SHA_RE.fullmatch(sha) else None
 
 
-def subject_of(title: str | None) -> str:
-    """``"Committed: phase-1: grocery MVP"`` → ``"phase-1: grocery MVP"``."""
-    return (title or "").removeprefix(COMMIT_PREFIX).strip()
+def subject_of(title: str | None, subject: Any = None) -> str:
+    """The commit's full subject: ``detail.subject`` (written since UI polish round 1, whose titles drop
+    a ``feat:`` prefix), else the title without its prefix — ``"Committed: phase-1: grocery MVP"`` →
+    ``"phase-1: grocery MVP"`` for events written before."""
+    if isinstance(subject, str) and subject.strip():
+        return subject.strip()
+    text = title or ""
+    for prefix in COMMIT_PREFIXES:
+        if text.startswith(prefix):
+            return text.removeprefix(prefix).strip()
+    return text.strip()
 
 
 def last_gated_commit(events: Sequence[Any]) -> GatedCommit | None:
@@ -66,7 +74,8 @@ def last_gated_commit(events: Sequence[Any]) -> GatedCommit | None:
             if sha is None:
                 continue
             if ok:
-                last = GatedCommit(sha=sha, subject=subject_of(ev.title), seq=ev.seq)
+                subject = ev.detail.get("subject") if isinstance(ev.detail, dict) else None
+                last = GatedCommit(sha=sha, subject=subject_of(ev.title, subject), seq=ev.seq)
             ok = False
     return last
 
@@ -82,18 +91,19 @@ def gated_commit(session: Session, build_id: str) -> GatedCommit | None:
     )
     walk = (
         select(Event.seq, Event.kind, Event.title, Event.detail["sha"].astext.label("sha"),
+               Event.detail["subject"].astext.label("subject"),
                func.lag(Event.kind).over(order_by=Event.seq).label("prev"))
         .where(Event.build_id == build_id, relevant)
         .subquery()
     )
     row = session.execute(
-        select(walk.c.seq, walk.c.title, walk.c.sha)
+        select(walk.c.seq, walk.c.title, walk.c.sha, walk.c.subject)
         .where(walk.c.kind == EventKind.commit.value, walk.c.prev == EventKind.gate_pass.value)
         .order_by(walk.c.seq.desc()).limit(1)
     ).one_or_none()
     if row is None:
         return None
-    return GatedCommit(sha=row.sha, subject=subject_of(row.title), seq=row.seq)
+    return GatedCommit(sha=row.sha, subject=subject_of(row.title, row.subject), seq=row.seq)
 
 
 def partial_eligible(build: Build) -> bool:

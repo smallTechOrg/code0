@@ -51,9 +51,10 @@ def test_happy_build_succeeds_with_verified_demo(fake_claude, running_build, liv
                          "commit", "stage:verify", "demo_ready", "done"], kinds), kinds
     titles = [e["title"] for e in evs]
     for t in ("Build started", "Writing the spec", "Spec written", "Building the skeleton",
-              "Tests: 5 passed", "Committed: scaffold: FastAPI + SQLite skeleton",
-              "Slice 1: Slice 1A: todo API and page", "Checking quality", "Review: Gate phase 1",
-              "Tests: 23 passed", "Run manifest written", "Committed: phase-1: todo MVP",
+              "Tests passed (5)", "Saved progress: FastAPI + SQLite skeleton",
+              "Building part 1: Slice 1A: todo API and page", "Checking quality",
+              "Checking the work: Gate phase 1",
+              "Tests passed (23)", "Run manifest written", "Saved progress: phase-1: todo MVP",
               "0 of 4 steps done", "1 of 4 steps done", "4 of 4 steps done",
               "Agent finished (42 turns, 1h 12m) — checking the demo", "Demo ready", "Done"):
         assert t in titles, (t, titles)

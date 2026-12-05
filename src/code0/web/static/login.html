@@ -3,21 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#3b5bdb">
 <title>Sign in — code0</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body class="login-page" data-zer0="0" data-dev="0">
-<main class="login-card">
+<a class="skip-link" href="#main" data-testid="skip-link">Skip to content</a>
+<main class="login-card" id="main" tabindex="-1">
   <h1 class="logo">code0</h1>
   <p class="tagline">smallTech's build agent — describe an idea, get a working demo.</p>
-  <p class="error-banner" data-testid="login-error" hidden></p>
+  <p class="error-banner" data-testid="login-error" role="alert" hidden></p>
   <a class="btn btn-primary btn-wide" data-testid="signin-zer0" id="signin-zer0" href="/auth/zer0/start" hidden>Sign in with Google</a>
-  <p class="muted" data-testid="signin-not-configured" id="signin-not-configured" hidden>Sign-in is not configured</p>
+  <p class="muted" data-testid="signin-not-configured" id="signin-not-configured" hidden>Sign-in isn't set up on this code0 yet. Ask the code0 owner.</p>
   <form class="dev-box" method="post" action="/auth/dev" data-testid="dev-login-form" id="dev-login-form" hidden>
     <h2>DEV SIGN-IN — local only</h2>
     <p class="muted small">For running code0 on this laptop. Not available in production.</p>
     <label>Email <input name="email" type="email" required autocomplete="email" data-testid="dev-email" placeholder="you@smalltech.in"></label>
-    <label>Name <input name="name" autocomplete="name" data-testid="dev-name" placeholder="Your name"></label>
+    <label>Name <input name="name" type="text" autocomplete="name" data-testid="dev-name" placeholder="Your name"></label>
     <label>Role
       <select name="role" data-testid="dev-role">
         <option value="viewer">viewer — can watch</option>

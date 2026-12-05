@@ -21,7 +21,7 @@
   var ERRORS = {
     signin_failed: "Sign-in didn't complete. Please try again.",
     session_expired: "Your session ended. Please sign in again.",
-    not_allowed: "This account can't use code0."
+    not_allowed: "You don't have access to code0. Ask a Zer0 admin to add you."
   };
   var err = params.get("error");
   if (err && Object.prototype.hasOwnProperty.call(ERRORS, err)) {

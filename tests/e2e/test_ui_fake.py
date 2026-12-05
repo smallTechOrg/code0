@@ -14,11 +14,19 @@ Server: ``python -m code0`` with ``CODE0_DEV_LOGIN=1``, its own database ``code0
 ``CODE0_DATA_DIR`` and ``FAKE_CLAUDE_SCENARIO`` = a temp copy of ``tests/fixtures/intake/e2e/`` plus a
 ``build.jsonl`` (the happy build stream with an ``ask_user`` "needs you" card spliced in before the
 final manifest/commit — it copies and commits the ``mvp_fastapi`` fixture).
+
+UI polish round 1 (spec/ui.md) adds, on the port-8011 server: a 375×800 and 1280×900 walk over every page
+(no sideways scroll, ≥ 44 px primary controls, radio/checkbox rows that don't wrap), a keyboard-only
+answer card, the tab-title prefix and Now line for every status, the HTML 404 page, the failure panel
+order, contrast tokens and the focus ring via computed style, and the in-place builds list. Build states
+for those are written straight into the database (``seed_build``); ``CODE0_UI_SHOTS_DIR`` saves
+screenshots of each.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import shutil
@@ -130,7 +138,8 @@ def test_login_page_dev_box_and_unconfigured_zer0(server, context):
     expect(page).to_have_url(re.compile(r"/login\?next=/b/b_doesnotexist$"))
     expect(page.get_by_text("smallTech's build agent")).to_be_visible()
     expect(page.get_by_test_id("dev-login-form")).to_contain_text("DEV SIGN-IN — local only")
-    expect(page.get_by_test_id("signin-not-configured")).to_have_text("Sign-in is not configured")
+    expect(page.get_by_test_id("signin-not-configured")).to_have_text(
+        "Sign-in isn't set up on this code0 yet. Ask the code0 owner.")
     expect(page.get_by_test_id("signin-zer0")).to_be_hidden()
     # the dev form carries next= through; an unknown build then shows a friendly not-found card
     page.get_by_test_id("dev-email").fill("nobody@smalltech.in")
@@ -165,8 +174,14 @@ def test_editor_walk_idea_to_demo(server, context):
     expect(page.get_by_test_id("idea-error")).to_be_visible()
     expect(page).to_have_url(base + "/")
 
+    expect(page.get_by_test_id("idea-input")).to_have_attribute("aria-invalid", "true")
+    expect(page.get_by_test_id("idea-hint")).to_have_text("At least 10 characters.")  # only while too short
     page.get_by_test_id("idea-input").fill(IDEA)
-    expect(page.get_by_test_id("idea-counter")).to_have_text(f"{len(IDEA)} / 4000")
+    expect(page.get_by_test_id("idea-hint")).to_be_hidden()
+    expect(page.get_by_test_id("idea-counter")).to_be_hidden()      # only above 3,500 characters
+    expect(page.get_by_test_id("scope")).to_contain_text("How much should code0 build?")
+    expect(page.get_by_test_id("scope")).to_contain_text("A first working demo (recommended, ~20 min)")
+    expect(page.get_by_test_id("start-build")).to_have_text("Start build")
     expect(page.get_by_test_id("scope-phase1")).to_be_checked()
     page.get_by_test_id("start-build").click()
     expect(page).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"))
@@ -179,14 +194,26 @@ def test_editor_walk_idea_to_demo(server, context):
     expect(card).to_contain_text("suggested")
     expect(card.get_by_test_id("answer-countdown")).to_contain_text("code0 will use the suggested answers")
     expect(page.get_by_test_id("build-status")).to_have_text("Asking you questions")
-    # submitting with nothing picked is refused client-side
-    card.get_by_test_id("answer-submit").click()
-    expect(card.get_by_role("alert")).to_contain_text("Pick at least one option")
+    # M5: the suggested options start selected (multi: aria-pressed; single: role=radio aria-checked)
+    expect(card.locator('[data-label="Meeting rooms"]')).to_have_attribute("aria-pressed", "true")
+    expect(card.locator('[data-label="30-minute slots"]')).to_have_attribute("aria-checked", "true")
+    expect(card.locator('[data-label="30-minute slots"]')).to_have_attribute("role", "radio")
+    expect(card.locator('[role="radiogroup"]')).to_have_count(1)
+    expect(card.locator('.badge')).to_have_count(0)                  # L2: no extra "Needs you" badge
+    # un-ticking the only pick leaves a question unanswered: refused client-side, marked and focused
     card.locator('[data-testid="option-chip"][data-label="Meeting rooms"]').click()
+    card.get_by_test_id("answer-submit").click()
+    expect(card.get_by_test_id("answer-error")).to_contain_text("Pick an option or type your own")
+    expect(card.locator('[role="group"]')).to_have_attribute("aria-invalid", "true")
+    expect(card.get_by_test_id("question-error").first).to_have_text("Pick an option or type your own.")
+    expect(card.locator('[data-label="Meeting rooms"]')).to_be_focused()
+    card.locator('[data-testid="option-chip"][data-label="Meeting rooms"]').click()
+    expect(card.get_by_test_id("question-error").first).to_be_hidden()
     card.locator('[data-testid="option-chip"][data-label="Desks"]').click()
     card.locator('[data-testid="option-chip"][data-label="Whole day"]').click()
+    expect(card.locator('[data-label="30-minute slots"]')).to_have_attribute("aria-checked", "false")
     card.locator('[data-testid="option-chip"][data-label="30-minute slots"]').click()  # single-select swap
-    expect(card.locator('[data-label="Whole day"]')).to_have_attribute("aria-pressed", "false")
+    expect(card.locator('[data-label="Whole day"]')).to_have_attribute("aria-checked", "false")
     card.get_by_test_id("answer-other").first.fill("Parking spots too")
     card.get_by_test_id("answer-submit").click()
 
@@ -199,18 +226,24 @@ def test_editor_walk_idea_to_demo(server, context):
     expect(page.get_by_test_id("qa-history")).to_contain_text("answered by Eddie Editor")
 
     expect(timeline_item(page, "stage", "Spec written")).to_be_visible(timeout=120_000)
-    expect(timeline_item(page, "subagent", "Slice 1")).to_be_visible(timeout=60_000)
-    gate = timeline_item(page, "gate_pass", "Gate passed")
-    expect(gate.first).to_be_visible(timeout=60_000)
-    expect(gate.first).to_contain_text("Tests:")
-    expect(timeline_item(page, "commit", "Committed:").first).to_be_visible()
+    # H8: plain titles — "Building part 1", "Tests passed (5)", "Saved progress: …"; no jargon labels
+    expect(timeline_item(page, "subagent", "Building part 1")).to_be_attached(timeout=60_000)
+    gate = timeline_item(page, "gate_pass", "Tests passed (")
+    expect(gate.first).to_be_attached(timeout=60_000)
+    expect(gate.first.locator(".t-title")).to_have_attribute("title", re.compile(r"^Check: .*pytest"))
+    expect(timeline_item(page, "commit", "Saved progress").first).to_be_attached()
+    for jargon in ("Gate passed", "Slice 1:", "Committed:", "Review:"):
+        expect(page.get_by_test_id("timeline")).not_to_contain_text(jargon)
 
     # the in-build ask_user card
     bcard = page.locator('[data-testid="needs-you-card"][data-source="build"]')
     expect(bcard).to_contain_text("The build needs you", timeout=60_000)
     expect(bcard.get_by_test_id("card-context")).to_have_text("Need to know who can delete todos")
     expect(page.get_by_test_id("build-status")).to_have_text("Needs you")
+    expect(page.get_by_test_id("now-line")).to_have_text("code0 is waiting for your answer below.")
+    expect(page).to_have_title(re.compile(r"^\(!\) Needs you — RoomBook — code0$"))
     expect(timeline_item(page, "needs_you", "The build needs you")).to_be_visible()
+    # the quiet manifest note is never shown (it may arrive later; checked again at the end)
     # paired rows fold: the "Waiting for your answer" status row is not shown beside needs_you
     expect(timeline_item(page, "status", "Waiting for your answer")).to_have_count(0)
     expect(page.get_by_test_id("cancel-build")).to_be_visible()
@@ -219,15 +252,34 @@ def test_editor_walk_idea_to_demo(server, context):
     expect(timeline_item(page, "answered", "Only its creator")).to_be_visible(timeout=30_000)
 
     # demo verification boots the fixture MVP; then "Demo ready"
-    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_visible(timeout=240_000)
+    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_attached(timeout=240_000)
     expect(page.get_by_test_id("build-status")).to_have_text("Demo ready", timeout=30_000)
     expect(page.get_by_test_id("cancel-build")).to_be_hidden()
     expect(page.get_by_test_id("timer-total")).to_have_text(re.compile(r"^\d+(s|m \d\ds|h \d\dm)$"))
-    expect(page.get_by_test_id("timer-split")).to_contain_text("active")
+    expect(page.get_by_test_id("timer-split")).to_be_hidden()     # M13: never paused → no split
+    expect(page.get_by_test_id("now-line")).to_be_hidden()
+    expect(page).to_have_title("✓ Demo ready — RoomBook — code0")
+    expect(timeline_item(page, "note", "Run manifest written")).to_have_count(0)
+    # H2: finished → the result first, the highlights collapsed under the code actions
+    expect(page.get_by_test_id("highlights-toggle")).to_have_attribute("aria-expanded", "false")
+    order = page.evaluate("""() => [...document.getElementById('build-root').children].filter(n => !n.hidden)
+                                       .map(n => n.id)""")
+    assert order.index("result") < order.index("living") < order.index("highlights") < order.index("brief"), order
+    page.get_by_test_id("highlights-toggle").click()
+    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_visible()
     expect(page.get_by_test_id("stage-time-spec")).to_have_text(re.compile(r"\d+s"))
     expect(page.get_by_test_id("stage-done")).to_have_attribute("data-state", "done")
     expect(page.get_by_test_id("stage-phase")).to_have_attribute("data-state", "done")  # slices ran
     expect(page.get_by_test_id("result-ok")).not_to_contain_text("CODE0_DONE")
+    # M14: no clipboard → a read-only, preselected field with the link (never the URL as button text)
+    page.evaluate("() => Object.defineProperty(navigator, 'clipboard', {value: undefined, configurable: true})")
+    page.get_by_test_id("copy-demo-link").click()
+    expect(page.get_by_test_id("copy-demo-link")).to_have_text("Copy link")
+    fallback = page.get_by_test_id("copy-demo-url")
+    expect(fallback).to_have_value(f"{base}/apps/{build_id}/")
+    expect(fallback).to_be_focused()
+    expect(page.get_by_test_id("copy-demo-fallback")).to_contain_text("Copy it from here")
+    assert fallback.evaluate("n => n.readOnly && n.selectionEnd - n.selectionStart === n.value.length")
     expect(page.get_by_test_id("qa-history")).to_contain_text("Only its creator")
     # "Build finished" + "Done" fold into one row
     expect(timeline_item(page, "done", "Build finished")).to_have_count(1)
@@ -242,8 +294,10 @@ def test_editor_walk_idea_to_demo(server, context):
     # CODE0_GITHUB_TOKEN, so the export button says why it is off
     living = page.get_by_test_id("living")
     expect(living.get_by_test_id("download-repo")).to_have_attribute("href", f"/api/builds/{build_id}/download.zip")
-    expect(living.get_by_test_id("export-github")).to_be_disabled()
-    expect(living.get_by_test_id("export-github")).to_have_text("GitHub export isn't set up yet")
+    expect(living).to_contain_text("Get the code")
+    expect(living).to_contain_text("Ask for a change")
+    expect(living.get_by_test_id("export-github")).to_have_count(0)  # L3: a muted line, not a disabled button
+    expect(living.get_by_test_id("export-unavailable")).to_have_text("GitHub export isn't set up for this team yet.")
     expect(living.get_by_test_id("iterate-input")).to_be_visible()
     expect(living.get_by_test_id("iterate-history")).to_contain_text(IDEA)
     expect(page.get_by_test_id("revision-label")).to_be_hidden()  # an original build: no revision line
@@ -293,7 +347,9 @@ def test_viewer_sees_pages_without_controls(server, context, api_factory):
     expect(card.get_by_test_id("answer-submit")).to_have_count(0)
     expect(card.get_by_test_id("answer-default")).to_have_count(0)
     expect(card.get_by_test_id("option-chip").first).to_be_disabled()
+    expect(card.locator('[aria-pressed="true"], [aria-checked="true"]')).to_have_count(0)  # no preselection
     expect(page.get_by_test_id("cancel-build")).to_be_hidden()
+    expect(page.get_by_test_id("now-line")).to_have_text("code0 is waiting for an editor to answer below.")
 
     # the API agrees: a viewer's answer is refused
     viewer_api = api_factory(server.url, "vera@smalltech.in", "viewer")
@@ -357,6 +413,17 @@ def test_home_cards_and_failure_panel_escape_server_text(server, context, api_fa
     page.goto(f"{server.url}/b/{build_id}")
     failure = page.get_by_test_id("failure")
     expect(failure.get_by_test_id("failure-reason")).to_have_text("The agent got stuck. " + evil)
+    # H11 — failure panel order: reason → what you can do → (collapsed) technical details
+    expect(failure.locator("h2")).to_have_text("This build didn't finish")
+    tech = failure.get_by_test_id("failure-tech")
+    assert tech.evaluate("d => d.open") is False
+    expect(failure.get_by_test_id("output-tail")).to_be_hidden()
+    order = failure.evaluate("f => [...f.querySelectorAll('[data-testid]')].map(n => n.dataset.testid)")
+    assert order.index("failure-reason") < order.index("failure-stage") < order.index("failure-actions") \
+        < order.index("hint-retry") < order.index("failure-new-build") < order.index("failure-tech"), order
+    expect(tech.locator("summary")).to_have_text("Technical details (last output)")
+    tech.locator("summary").click()
+    expect(failure.get_by_test_id("output-tail")).to_be_visible()
     expect(failure.get_by_test_id("output-tail")).to_contain_text(evil)
     tail_text = failure.get_by_test_id("output-tail").inner_text()
     assert "line 20" not in tail_text.split("\n") and "line 60" in tail_text  # ≤ 40 lines
@@ -378,6 +445,7 @@ def test_home_cards_and_failure_panel_escape_server_text(server, context, api_fa
     assert page.locator("img[src=x]").count() == 0
     # finished without ever starting: "Not started" (not "Not started yet")
     expect(page.get_by_test_id("timer-total")).to_have_text("Not started")
+    expect(page.get_by_test_id("failure-stage")).to_have_text("It stopped while: building the app")
     # the build page's notification line explains notifications are off
     expect(page.get_by_test_id("notify-unavailable")).to_have_text(
         "Slack notifications aren't switched on for code0 yet")
@@ -404,8 +472,9 @@ def test_home_cards_and_failure_panel_escape_server_text(server, context, api_fa
                      revision=2, change_request=f"Make it pink {evil}", origin="mcp"))
     engine.dispose()
     page.goto(f"{server.url}/b/{child_id}")
-    expect(page.get_by_test_id("revision-label")).to_contain_text("Revision 2 of Quiz")
+    expect(page.get_by_test_id("revision-label")).to_have_text("Revision 2 · ← Revision 1")   # M3
     expect(page.get_by_test_id("revision-parent-link")).to_have_attribute("href", f"/b/{build_id}")
+    expect(page.get_by_test_id("revision-request")).to_have_text(f"“Make it pink {evil}”")
     expect(page.get_by_test_id("origin-slack")).to_have_text("Started from Slack")
     entry = page.locator('[data-testid="iterate-entry"][data-revision="2"]')
     expect(entry.get_by_test_id("iterate-entry-text")).to_have_text(f"Make it pink {evil}")
@@ -455,6 +524,7 @@ def test_pages_and_static_over_http(server, api_factory):
     editor = api_factory(server.url, "gate@smalltech.in", "editor", "Gate")
     home = editor.get("/")
     assert home.status_code == 200 and 'data-testid="idea-form"' in home.text
+    assert re.search(r'src="/static/app\.js\?v=[0-9a-f]{10}"', home.text)   # L6: versioned assets
     assert 'data-answer-timeout-default="30"' in home.text  # Phase 3: the select's "(default)" choice
     assert home.headers["cache-control"] == "no-store"
     assert 'data-testid="timeline"' in editor.get("/b/b_anything").text
@@ -470,6 +540,474 @@ def test_pages_and_static_over_http(server, api_factory):
     assert r.headers["cache-control"] == "no-store"
     for path in ("/", "/b/b_anything", "/settings", "/login"):
         assert STUB_CHIP not in admin.get(path).text, path
+
+
+# ---- UI polish round 1 (L11): phone layout, keyboard answers, tab titles, Now line, 404, contrast -----
+#
+# The build states below are written straight into this server's database (like the failure test
+# above): no worker runs them. A seeded running/waiting/paused build holds the tenant's slot, so each
+# test cancels what it seeded before it ends. ``CODE0_UI_SHOTS_DIR=<dir>`` also saves a screenshot of
+# every state at 375×800 and 1280×900 (a review aid; off by default).
+
+SHOTS_DIR = os.environ.get("CODE0_UI_SHOTS_DIR")
+POLLY = ("polly@smalltech.in", "Polly Polish")
+SEEDED: list[str] = []
+
+STORY = [  # (seconds ago, kind, title, detail) — what a real build's highlights look like
+    (1500, "status", "Asking a few questions about the idea", {"status": "intake"}),
+    (1380, "status", "Queued", {"status": "queued"}),
+    (1370, "status", "Building", {"status": "running"}),
+    (1369, "stage", "Build started", {"stage": "build_started"}),
+    (1360, "stage", "Writing the spec", {"stage": "spec"}),
+    (1200, "stage", "Spec written", {"stage": "spec", "milestone": "spec_written"}),
+    (1190, "stage", "Building the skeleton", {"stage": "scaffold"}),
+    (1000, "gate_pass", "Tests passed (5)", {"passed": 5, "command": "uv run pytest -q"}),
+    (990, "commit", "Saved progress: FastAPI + SQLite skeleton",
+     {"sha": "abc1234", "subject": "scaffold: FastAPI + SQLite skeleton"}),
+    (989, "stage", "Skeleton built", {"stage": "scaffold", "milestone": "skeleton_built"}),
+    (980, "stage", "Building phase 1", {"stage": "phase", "phase": 1}),
+    (970, "subagent", "Building part 1: rooms list and booking form", {"agent": "code-generator", "slice": 1}),
+    (600, "gate_fail", "Tests failed (2 of 14) — code0 is fixing them",
+     {"failed": 2, "passed": 12, "command": "uv run pytest -q"}),
+    (500, "gate_pass", "Tests passed (14)", {"passed": 14, "command": "uv run pytest -q"}),
+    (450, "note", "Run manifest written", {"milestone": "manifest"}),
+]
+QUESTION = {"id": "q1", "text": "Who may cancel a booking?", "multi": False,
+            "options": [{"label": "Anyone", "description": "simplest", "default": True},
+                        {"label": "Only its creator", "description": "needs names", "default": False}]}
+
+
+def _engine():
+    from sqlalchemy import create_engine
+
+    return create_engine(db_url(DB_NAME))
+
+
+def seed_build(status: str, *, title: str = "Room booking", story=STORY, last_event_ago: int | None = 12,
+               cards: tuple = (), **fields) -> str:
+    """A build row + highlights + cards in ``status``, created by Polly (signed in once via the API)."""
+    from datetime import timedelta
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from code0.db.models import Build, Event, QuestionCard, User, new_build_id, utcnow
+
+    now = utcnow()
+    engine = _engine()
+    with Session(engine) as db, db.begin():
+        user = db.execute(select(User).where(User.sub == f"dev:{POLLY[0]}")).scalar_one()
+        bid = new_build_id()
+        values = dict(id=bid, tenant=user.tenant, created_by=user.id, root_build_id=bid,
+                      idea="A booking page for our meeting rooms with a weekly calendar view",
+                      scope="phase1", skip_intake=True, status=status, stage="phase", title=title,
+                      brief="A simple booking page: pick a room, a day and a slot.\nNo login: names only.",
+                      assumptions=["Rooms are seeded with three sample rooms"],
+                      created_at=now - timedelta(seconds=1600), queued_at=now - timedelta(seconds=1380),
+                      started_at=now - timedelta(seconds=1370), heartbeat_at=now)
+        values.update(fields)
+        db.add(Build(**values))
+        db.flush()
+        rows = list(story)
+        if last_event_ago is not None:
+            rows.append((last_event_ago, "progress", "3 of 5 steps done",
+                         {"done": 3, "total": 5, "current": "Checking the booking rules"}))
+        for seq, (ago, kind, ev_title, detail) in enumerate(rows, start=1):
+            db.add(Event(build_id=bid, seq=seq, kind=kind, title=ev_title, detail=detail,
+                         created_at=now - timedelta(seconds=ago)))
+        db.get(Build, bid).last_seq = len(rows)
+        for card in cards:
+            db.add(QuestionCard(build_id=bid, deadline_at=now + timedelta(minutes=30), **card))
+    engine.dispose()
+    SEEDED.append(bid)
+    return bid
+
+
+def cancel_seeded() -> None:
+    from sqlalchemy import text
+
+    if not SEEDED:
+        return
+    engine = _engine()
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE builds SET status='cancelled', finished_at=now() "
+                          "WHERE id = ANY(:ids) AND status NOT IN ('succeeded','failed','cancelled')"),
+                     {"ids": list(SEEDED)})
+        conn.execute(text("UPDATE question_cards SET status='cancelled' WHERE build_id = ANY(:ids) "
+                          "AND status='pending'"), {"ids": list(SEEDED)})
+    engine.dispose()
+    SEEDED.clear()
+
+
+def page_for(browser, server, role: str, email: str, name: str, viewport: dict) -> Page:
+    ctx = browser.new_context(viewport=viewport)
+    ctx.set_default_timeout(20_000)
+    page = ctx.new_page()
+    dev_login(page, server.url, role, email, name)
+    return page
+
+
+def shot(page: Page, name: str) -> None:
+    if SHOTS_DIR:
+        Path(SHOTS_DIR).mkdir(parents=True, exist_ok=True)
+        page.wait_for_timeout(300)
+        page.screenshot(path=str(Path(SHOTS_DIR) / f"{name}.png"), full_page=True)
+
+
+@pytest.fixture
+def polly(server, api_factory):
+    api = api_factory(server.url, POLLY[0], "editor", POLLY[1])   # creates the user row the seeds use
+    yield api
+    cancel_seeded()
+
+
+def seed_states() -> dict[str, str]:
+    """Every build-page state the review looks at: running, waiting with a card, failed, succeeded."""
+    from datetime import timedelta
+
+    from code0.db.models import utcnow
+
+    now = utcnow()
+    tail = "\n".join(f"collected test {i}" for i in range(1, 30)) + "\nFAILED tests/test_rooms.py::test_overlap"
+    return {
+        "running": seed_build("running", title="Room booking"),
+        "waiting": seed_build("waiting", title="Desk planner", cards=(
+            {"source": "build", "context": "Bookings can overlap when two people book at once.",
+             "questions": [QUESTION]},)),
+        "failed": seed_build("failed", title="Team quiz", finished_at=now - timedelta(seconds=60),
+                             failure_kind="agent_blocked", output_tail=tail,
+                             failure_reason="The build agent got stuck: the booking rules contradict each other."),
+        "succeeded": seed_build("succeeded", title="Lunch orders", finished_at=now - timedelta(seconds=30),
+                                demo_status="ready", stage="done",
+                                result_summary="A lunch order page: pick a dish, see today's list."),
+    }
+
+
+PRIMARY = (".btn:not(.btn-small), textarea, select, input[type=text], input[type=email], input[type=password], "
+           "input:not([type]), .radio, .check, .back-link, details > summary, .disclosure-btn, .chip, "
+           ".filter span, .pill-btn, .logo, .build-link")
+
+LAYOUT_PROBE = """(sel) => {
+  const visible = (n) => { const r = n.getBoundingClientRect(); const s = getComputedStyle(n);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden'; };
+  const small = [...document.querySelectorAll(sel)].filter(visible)
+    .map(n => ({what: (n.dataset.testid || n.className || n.tagName) + ' ' + (n.textContent || '').trim().slice(0, 30),
+                h: n.getBoundingClientRect().height}))
+    .filter(x => x.h < 43.5);
+  const smallButtons = [...document.querySelectorAll('.btn-small')].filter(visible)
+    .map(n => n.getBoundingClientRect().height).filter(h => h < 35.5);
+  const wrapped = [...document.querySelectorAll('.check, .radio')].filter(visible).filter(row => {
+    const box = row.querySelector('input'); const text = row.querySelector('span');
+    if (!box || !text) return true;
+    const b = box.getBoundingClientRect(), t = text.getBoundingClientRect();
+    return Math.abs(t.top - row.getBoundingClientRect().top) > 14 || t.left < b.right;
+  }).map(r => r.textContent.trim().slice(0, 40));
+  return {scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth,
+          small, smallButtons, wrapped};
+}"""
+
+
+def assert_phone_layout(page: Page, what: str) -> None:
+    res = page.evaluate(LAYOUT_PROBE, PRIMARY)
+    assert res["scrollWidth"] <= res["innerWidth"], (what, res["scrollWidth"], res["innerWidth"])
+    assert res["small"] == [], (what, res["small"])
+    assert res["smallButtons"] == [], (what, res["smallButtons"])
+    assert res["wrapped"] == [], (what, res["wrapped"])
+
+
+@pytest.mark.parametrize("viewport", [{"width": 375, "height": 800}, {"width": 1280, "height": 900}],
+                         ids=["phone", "desktop"])
+def test_every_page_fits_the_viewport(server, browser, polly, viewport):
+    """L11/H5/H10/M1: no sideways scroll, ≥ 44 px primary controls, radio/checkbox rows that don't wrap."""
+    phone = viewport["width"] < 600
+    tag = "375" if phone else "1280"
+    states = seed_states()
+    page = page_for(browser, server, "editor", POLLY[0], POLLY[1], viewport)
+    try:
+        expect(page.get_by_test_id("build-row").first).to_be_visible()
+        if phone:
+            # M8: with builds in the list the form hides behind "+ New build"
+            expect(page.get_by_test_id("idea-form")).to_be_hidden()
+            assert_phone_layout(page, "home (form collapsed)")
+            shot(page, f"home-{tag}")
+            page.get_by_test_id("new-build-toggle").click()
+            expect(page.get_by_test_id("idea-form")).to_be_visible()
+            expect(page.get_by_test_id("idea-input")).to_be_focused()
+        else:
+            shot(page, f"home-{tag}")
+        assert_phone_layout(page, "home")
+        expect(page.get_by_test_id("needs-you-strip")).to_contain_text("Desk planner is waiting for your answer")
+        for state, bid in states.items():
+            page.goto(f"{server.url}/b/{bid}")
+            expect(page.get_by_test_id("build-status")).to_be_visible()
+            expect(page.get_by_test_id("timeline-item").first).to_be_attached()
+            if state == "waiting":
+                expect(page.get_by_test_id("needs-you-card")).to_be_visible()
+            if phone:
+                expect(page.get_by_test_id("rail-summary")).to_be_visible()   # M1: the compact rail
+                expect(page.get_by_test_id("stage-phase").locator(".rail-label")).to_have_css("position", "absolute")
+            else:
+                expect(page.get_by_test_id("rail-summary")).to_be_hidden()
+            assert_phone_layout(page, state)
+            shot(page, f"build-{state}-{tag}")
+        if phone:
+            # H1: title → "[Building] 18m 20s" on one line → meta
+            page.goto(f"{server.url}/b/{states['running']}")
+            title = page.get_by_test_id("build-title").bounding_box()
+            badge = page.get_by_test_id("build-status").bounding_box()
+            timer = page.get_by_test_id("timer-total").bounding_box()
+            meta = page.get_by_test_id("build-meta").bounding_box()
+            assert title["y"] < badge["y"] < meta["y"], (title, badge, meta)
+            assert abs((badge["y"] + badge["height"] / 2) - (timer["y"] + timer["height"] / 2)) < 12
+            assert badge["y"] < title["y"] + title["height"] + 60
+            expect(page.get_by_test_id("rail-summary")).to_have_text(re.compile(r"^Step 5 of 7 · Building · \d"))
+            # H7: on a phone the newest 8 highlights show + "Show all N highlights"
+            more = page.get_by_test_id("timeline-more")
+            expect(more).to_have_text(re.compile(r"^Show all \d+ highlights$"))
+            expect(page.locator('[data-testid="timeline-item"]:visible')).to_have_count(8)
+            more.click()
+            expect(more).to_have_text("Show only the latest 8")
+            assert page.locator('[data-testid="timeline-item"]:visible').count() > 8
+            assert_phone_layout(page, "running, all highlights")
+        page.goto(f"{server.url}/settings")      # an editor: the 403 page
+        assert_phone_layout(page, "forbidden")
+        page.goto(f"{server.url}/no-such-page")
+        expect(page.get_by_test_id("not-found-page")).to_be_visible()
+        assert_phone_layout(page, "404")
+        shot(page, f"notfound-{tag}")
+    finally:
+        page.context.close()
+    # settings (admin) and sign-in
+    admin = page_for(browser, server, "admin", "ada-ui@smalltech.in", "Ada Admin", viewport)
+    try:
+        admin.goto(f"{server.url}/settings")
+        expect(admin.get_by_test_id("claude-login-source")).to_be_visible()
+        assert_phone_layout(admin, "settings")
+        shot(admin, f"settings-{tag}")
+        admin.get_by_test_id("sign-out").click()
+        expect(admin.get_by_test_id("dev-login-form")).to_be_visible()
+        assert_phone_layout(admin, "login")
+        shot(admin, f"login-{tag}")
+    finally:
+        admin.context.close()
+
+
+def test_keyboard_only_answer_card(server, browser, api_factory):
+    """L11/M4: Tab between questions, arrows inside a single-select group, Enter to send."""
+    editor = api_factory(server.url, "kim@smalltech.in", "editor", "Kim Keys")
+    build_id = editor.post("/api/builds", json={"idea": "a booking page for the meeting rooms"}).json()["id"]
+    page = page_for(browser, server, "editor", "kim@smalltech.in", "Kim Keys", {"width": 1280, "height": 900})
+    try:
+        page.goto(f"{server.url}/b/{build_id}")
+        card = page.get_by_test_id("needs-you-card")
+        expect(card).to_contain_text("Round 1 of the questions", timeout=30_000)
+        card.locator(".needs-title").focus()
+
+        def focused() -> dict:
+            return page.evaluate("() => ({label: document.activeElement.dataset.label || null, "
+                                 "testid: document.activeElement.dataset.testid || null, "
+                                 "role: document.activeElement.getAttribute('role')})")
+
+        page.keyboard.press("Tab")
+        assert focused()["label"] == "Meeting rooms"           # multi-select: every chip is a tab stop
+        page.keyboard.press("Tab")
+        assert focused()["label"] == "Desks"
+        page.keyboard.press("Enter")
+        expect(card.locator('[data-label="Desks"]')).to_have_attribute("aria-pressed", "true")
+        page.keyboard.press("Tab")
+        assert focused()["label"] == "Equipment"
+        page.keyboard.press("Tab")
+        assert focused()["testid"] == "answer-other"
+        page.keyboard.press("Tab")                               # single-select: ONE tab stop, the checked one
+        assert focused() == {"label": "30-minute slots", "testid": "option-chip", "role": "radio"}
+        page.keyboard.press("ArrowRight")
+        assert focused()["label"] == "Free start and end"
+        expect(card.locator('[data-label="Free start and end"]')).to_have_attribute("aria-checked", "true")
+        page.keyboard.press("ArrowRight")
+        page.keyboard.press("ArrowRight")                        # wraps around to the first
+        assert focused()["label"] == "30-minute slots"
+        page.keyboard.press("ArrowLeft")
+        assert focused()["label"] == "Whole day"
+        expect(card.locator('[data-label="30-minute slots"]')).to_have_attribute("aria-checked", "false")
+        tabindexes = card.locator('[role="radio"]').evaluate_all("els => els.map(e => e.tabIndex)")
+        assert sorted(tabindexes) == [-1, -1, 0]
+        page.keyboard.press("Tab")
+        assert focused()["testid"] == "answer-other"
+        page.keyboard.press("Tab")
+        assert focused()["testid"] == "answer-submit"
+        page.keyboard.press("Enter")
+        expect(card.get_by_test_id("answer-sent")).to_be_visible()
+
+        def answered():
+            cards = editor.get(f"/api/builds/{build_id}").json()["cards"]
+            return next((c for c in cards if c["round"] == 1 and c["status"] == "answered"), None)
+
+        got = wait_for(answered, timeout=20, what="round 1 answered")
+        by_q = {a["question_id"]: sorted(a["selected"]) for a in got["answers"]}
+        assert by_q == {"q1": ["Desks", "Meeting rooms"], "q2": ["Whole day"]}, by_q
+        # M12: focus moved on — to the next card's heading or the build title
+        expect(page.locator(":focus")).to_have_attribute("tabindex", "-1")
+    finally:
+        page.context.close()
+        editor.post(f"/api/builds/{build_id}/cancel")
+
+
+def test_tab_titles_and_now_line_per_status(server, browser, polly):
+    """H3 + H4: the Now line's sentence and the tab-title prefix for every status."""
+    from datetime import timedelta
+
+    from code0.db.models import utcnow
+
+    now = utcnow()
+    cases = []
+    run = seed_build("running", title="Room booking")
+    cases.append((run, "running", r"^Room booking — code0$",
+                  r"^Working on: Checking the booking rules \(3 of 5 steps done\)\. Nothing needed from you — you can close this page and come "
+                  r"back later\.$"))
+    stale = seed_build("running", title="Quiet one", last_event_ago=None, heartbeat_at=now)
+    cases.append((stale, "running", r"^Quiet one — code0$",
+                  r"^No news for \d+ min — code0 is still working \(long steps like running tests can be quiet\)\.$"))
+    wait = seed_build("waiting", title="Desk planner", cards=(
+        {"source": "build", "context": "Need a rule", "questions": [QUESTION]},))
+    cases.append((wait, "waiting", r"^\(!\) Needs you — Desk planner — code0$",
+                  r"^code0 is waiting for your answer below\.$"))
+    paused = seed_build("paused", title="Paused one", paused_until=now + timedelta(hours=2))
+    cases.append((paused, "paused", r"^⏸ Paused — Paused one — code0$",
+                  r"^Claude's usage limit was reached\. code0 carries on by itself at about .*\d:\d\d.* — "
+                  r"nothing to do\.$"))
+    queued = seed_build("queued", title="Next one", started_at=None, story=STORY[:2], last_event_ago=None)
+    cases.append((queued, "queued", r"^Next one — code0$",
+                  r"^Waiting for a free slot — yours is next\. It starts automatically\.$"))
+    intake = seed_build("intake", title=None, started_at=None, story=STORY[:1], last_event_ago=None, cards=(
+        {"source": "intake", "round": 1, "ack": "Let's pin it down.", "questions": [QUESTION]},))
+    cases.append((intake, "intake", r"^\(!\) Needs you — New idea — code0$",
+                  r"^code0 is waiting for your answer below\.$"))
+    failed = seed_build("failed", title="Broken one", finished_at=now, failure_reason="It got stuck.")
+    cases.append((failed, "failed", r"^✗ Failed — Broken one — code0$", None))
+    done = seed_build("succeeded", title="Done one", finished_at=now, demo_status="ready", stage="done")
+    cases.append((done, "succeeded", r"^✓ Demo ready — Done one — code0$", None))
+
+    page = page_for(browser, server, "editor", POLLY[0], POLLY[1], {"width": 1280, "height": 900})
+    try:
+        expect(page).to_have_title(re.compile(r"^\(2\) code0$"))   # two builds need someone
+        icon = page.locator('link[rel="icon"]')
+        expect(icon).to_have_attribute("data-tone", "amber")
+        for bid, status, title, now_line in cases:
+            page.goto(f"{server.url}/b/{bid}")
+            expect(page.get_by_test_id("build-status")).to_be_visible()
+            expect(page).to_have_title(re.compile(title))
+            line = page.get_by_test_id("now-line")
+            if now_line is None:
+                expect(line).to_be_hidden()
+            else:
+                expect(line).to_be_visible()
+                expect(line).to_have_attribute("data-status", status)
+                expect(page.get_by_test_id("now-text")).to_have_text(re.compile(now_line))
+                expect(page.get_by_test_id("now-text")).to_have_attribute("role", "status")
+        page.goto(f"{server.url}/b/{run}")
+        expect(page.get_by_test_id("now-updated")).to_have_text(re.compile(r"^ Updated (\d+s ago|just now)\.$"))
+        expect(page.locator('link[rel="icon"]')).to_have_attribute("data-tone", "base")
+        page.goto(f"{server.url}/b/{failed}")
+        expect(page.locator('link[rel="icon"]')).to_have_attribute("data-tone", "red")
+    finally:
+        page.context.close()
+
+
+def test_not_found_html_page(server, context, api_factory):
+    """M11: an unknown page is a styled HTML 404 with a way home; /api keeps its JSON envelope."""
+    page = context.new_page()
+    resp = page.goto(f"{server.url}/this/does/not/exist")
+    assert resp.status == 404
+    expect(page.get_by_test_id("not-found-page")).to_contain_text("This page doesn't exist")
+    expect(page).to_have_title("Page not found — code0")
+    page.get_by_test_id("not-found-home").click()
+    expect(page).to_have_url(re.compile(r"/login\?next="))   # signed out → home sends you to sign in
+    api = api_factory(server.url, "nf@smalltech.in", "viewer", "NF")
+    r = api.get("/api/nope", headers={"Accept": "text/html"})
+    assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
+
+
+def _contrast_js() -> str:
+    return """([fg, bg]) => {
+      const rgb = (s) => s.match(/\\d+(\\.\\d+)?/g).slice(0, 3).map(Number);
+      const lum = (c) => { const [r, g, b] = c.map(v => { v /= 255;
+        return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+      const a = lum(rgb(fg)), b = lum(rgb(bg));
+      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    }"""
+
+
+def test_contrast_tokens_and_focus_ring(server, browser, polly):
+    """H9: green badges ≥ 4.5:1, field borders ≥ 3:1, a visible 2px accent focus ring; M2: only the dot pulses."""
+    done = seed_build("succeeded", title="Contrast check", finished_at=None, demo_status="ready", stage="done")
+    run = seed_build("running", title="Pulse check")
+    page = page_for(browser, server, "editor", POLLY[0], POLLY[1], {"width": 1280, "height": 900})
+    try:
+        badge = page.locator(f'[data-testid="build-row"][data-id="{done}"] [data-testid="build-row-status"]')
+        expect(badge).to_have_text("Demo ready")
+        colours = badge.evaluate("n => [getComputedStyle(n).color, getComputedStyle(n).backgroundColor]")
+        assert page.evaluate(_contrast_js(), colours) >= 4.5, colours
+        field = page.get_by_test_id("idea-input")
+        border = field.evaluate("n => [getComputedStyle(n).borderTopColor, getComputedStyle(n).backgroundColor]")
+        assert page.evaluate(_contrast_js(), border) >= 3.0, border
+        page.get_by_test_id("idea-input").focus()
+        page.keyboard.press("Tab")                               # keyboard focus → :focus-visible
+        ring = page.evaluate("() => { const s = getComputedStyle(document.activeElement); "
+                             "return [s.outlineStyle, s.outlineWidth, s.outlineColor, s.outlineOffset]; }")
+        assert ring[0] == "solid" and ring[1] == "2px" and ring[3] == "2px", ring
+        assert page.evaluate(_contrast_js(), [ring[2], "rgb(255, 255, 255)"]) >= 3.0, ring
+        page.goto(f"{server.url}/b/{run}")
+        current = page.locator('[data-testid="stage-phase"]')
+        expect(current).to_have_attribute("data-state", "current")
+        assert current.evaluate("n => getComputedStyle(n).animationName") in ("", "none")  # the box doesn't fade
+        dot = current.locator(".rail-label").evaluate("n => getComputedStyle(n, '::before').animationName")
+        assert dot == "pulse", dot
+    finally:
+        page.context.close()
+    # prefers-reduced-motion: no pulse at all
+    ctx = browser.new_context(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
+    try:
+        page = ctx.new_page()
+        dev_login(page, server.url, "editor", POLLY[0], POLLY[1])
+        page.goto(f"{server.url}/b/{run}")
+        dot = page.locator('[data-testid="stage-phase"] .rail-label').evaluate(
+            "n => getComputedStyle(n, '::before').animationName")
+        assert dot in ("", "none"), dot
+    finally:
+        ctx.close()
+
+
+def test_home_patches_rows_in_place_and_announces_changes(server, browser, polly):
+    """H6: the 5 s poll keeps unchanged rows (same DOM node, focus kept); only changes are announced."""
+    from sqlalchemy import text
+
+    bid = seed_build("running", title="Steady one")
+    page = page_for(browser, server, "editor", POLLY[0], POLLY[1], {"width": 1280, "height": 900})
+    try:
+        row = page.locator(f'[data-testid="build-row"][data-id="{bid}"]')
+        expect(row).to_be_visible()
+        expect(page.get_by_test_id("builds-list")).not_to_have_attribute("aria-live", re.compile(".*"))
+        row.evaluate("n => { n.dataset.marker = 'same-node'; }")
+        row.get_by_test_id("build-link").focus()
+        page.wait_for_timeout(5500)                              # one poll later
+        expect(row).to_have_attribute("data-marker", "same-node")
+        expect(row.get_by_test_id("build-link")).to_be_focused()
+        expect(page.get_by_test_id("builds-announcer")).to_have_text("")
+        engine = _engine()
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE builds SET status='failed', finished_at=now(), failure_reason='x' "
+                              "WHERE id=:id"), {"id": bid})
+        engine.dispose()
+        expect(page.get_by_test_id("builds-announcer")).to_have_text("‘Steady one’ failed.", timeout=15_000)
+        expect(row.get_by_test_id("build-row-status")).to_have_text("Failed")
+        # filters: Mine / Needs me
+        page.get_by_test_id("filter-needs").check()
+        expect(page.locator(f'[data-testid="build-row"][data-id="{bid}"]')).to_have_count(0)
+        page.get_by_test_id("filter-mine").check()
+        expect(page.locator(f'[data-testid="build-row"][data-id="{bid}"]')).to_have_count(1)
+    finally:
+        page.context.close()
 
 
 # ---- Phase 3 gate step 3: away mode + recovery (own server: CODE0_NOTIFIER=zer0 → fake endpoint) ------
@@ -562,7 +1100,7 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
 
     bcard.locator('[data-testid="option-chip"][data-label="Only its creator"]').click()
     bcard.get_by_test_id("answer-submit").click()
-    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_visible(timeout=240_000)
+    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_attached(timeout=240_000)
     expect(page.get_by_test_id("build-status")).to_have_text("Demo ready", timeout=30_000)
     done = wait_for(lambda: notify_bodies(notify_fake, b1, "succeeded"), timeout=30, what="succeeded notify")
     assert len(done) == 1 and done[0]["recipient_sub"] == f"dev:{email}"
@@ -571,7 +1109,7 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
 
     # Phase 4: no labelled stubs remain — Download / Export (off: no token here) / Iterate are real
     expect(page.get_by_test_id("download-repo")).to_be_visible()
-    expect(page.get_by_test_id("export-github")).to_have_text("GitHub export isn't set up yet")
+    expect(page.get_by_test_id("export-unavailable")).to_have_text("GitHub export isn't set up for this team yet.")
     expect(page.get_by_test_id("iterate-input")).to_be_enabled()
     expect(page.get_by_test_id("settings-link")).to_have_count(0)  # an editor
     expect(page.locator(".chip-stub")).to_have_count(0)
@@ -607,7 +1145,8 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
     expect(demo.get_by_text("Fixture FastAPI MVP says hello")).to_be_visible(timeout=120_000)
     demo.close()
 
-    # the creator's notify switch: off and on again (API agrees each time)
+    # the creator's notify switch (inside "Notifications & away settings"): off and on again
+    page.get_by_test_id("build-prefs").locator("summary").click()
     toggle = page.get_by_test_id("notify-toggle")
     expect(toggle).to_be_checked()
     toggle.click()
@@ -661,7 +1200,7 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
     expect(retry_row).to_be_visible(timeout=30_000)
     expect(retry_row).to_have_count(1)
     expect(timeline_item(page, "resumed", "Retrying with your hint")).to_be_visible(timeout=60_000)
-    expect(timeline_item(page, "demo_ready", "Demo ready").last).to_be_visible(timeout=240_000)
+    expect(timeline_item(page, "demo_ready", "Demo ready").last).to_be_attached(timeout=240_000)
     expect(page.get_by_test_id("build-status")).to_have_text("Demo ready", timeout=30_000)
     expect(page.get_by_test_id("result-ok")).to_be_visible()
     history = page.get_by_test_id("hint-history")
@@ -751,7 +1290,7 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     page.get_by_test_id("start-build").click()
     expect(page).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"))
     parent = page.url.rsplit("/", 1)[1]
-    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_visible(timeout=240_000)
+    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_attached(timeout=240_000)
     expect(page.get_by_test_id("build-status")).to_have_text("Demo ready", timeout=30_000)
     living = page.get_by_test_id("living")
 
@@ -784,6 +1323,7 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     assert github4.bare_ref(full_name) == ex["pushed_sha"]          # the fake's bare repo has HEAD
     assert github4.bare_ref(full_name, "refs/tags/code0-rev-1") is not None
     expect(living.get_by_test_id("export-sha")).to_contain_text(ex["pushed_sha"][:7])
+    shot(page, "build-succeeded-living-1280")
 
     # ---- the chat box: "add a footer saying hello" → a new page for revision 2 --------------------
     (server4.scenario / "build.jsonl").write_text(
@@ -801,18 +1341,19 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     expect(page).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"))
     rev2 = page.url.rsplit("/", 1)[1]
     assert rev2 != parent
-    expect(page.get_by_test_id("revision-label")).to_contain_text("Revision 2 of RoomBook")
+    expect(page.get_by_test_id("revision-label")).to_have_text("Revision 2 · ← Revision 1")
+    expect(page.get_by_test_id("revision-request")).to_have_text(f"“{CHANGE}”")
     expect(page.get_by_test_id("revision-parent-link")).to_have_attribute("href", f"/b/{parent}")
     history = page.get_by_test_id("iterate-history")
     entry2 = history.locator('[data-testid="iterate-entry"][data-revision="2"]')
     expect(entry2.get_by_test_id("iterate-entry-text")).to_have_text(CHANGE)
     expect(entry2).to_contain_text(name)
     expect(history.locator('[data-testid="iterate-entry"][data-revision="1"]')).to_contain_text(IDEA)
-    expect(page.locator('[data-testid="timeline-item"]', has_text="Change committed")).to_be_visible(
+    expect(page.locator('[data-testid="timeline-item"]', has_text="Change committed")).to_be_attached(
         timeout=240_000)
 
     # ---- "Demo ready" at /apps/<rev2>/ -----------------------------------------------------------
-    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_visible(timeout=240_000)
+    expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_attached(timeout=240_000)
     expect(page.get_by_test_id("build-status")).to_have_text("Demo ready", timeout=30_000)
     demo_link = page.get_by_test_id("demo-link")
     expect(demo_link).to_have_attribute("href", f"/apps/{rev2}/")
@@ -908,6 +1449,12 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
         login.get_by_test_id("claude-token-test").click()             # one credential_check, fake CLI
         check = login.get_by_test_id("claude-token-check")
         expect(check).to_have_text("Claude login works · just now", timeout=60_000)
+        expect(login.get_by_test_id("claude-token-howto")).to_contain_text("claude setup-token")
+        shot(apage, "settings-db-1280")
+        apage.set_viewport_size({"width": 375, "height": 800})
+        assert_phone_layout(apage, "settings (db store)")
+        shot(apage, "settings-db-375")
+        apage.set_viewport_size({"width": 1280, "height": 900})
         login.get_by_test_id("claude-token-test").click()             # at most one per minute
         expect(login.get_by_test_id("claude-login-error")).to_have_text("Try again in a minute.")
         apage.reload()

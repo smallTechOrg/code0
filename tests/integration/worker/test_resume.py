@@ -145,7 +145,7 @@ def test_killed_worker_resumes_from_checkpoint_in_a_new_process(fake_claude, que
     titles = _stage_titles(h, b.id)
     for once in ("Build started", "Spec written", "Skeleton built", "Phase 1 committed"):
         assert titles.count(once) == 1, (once, titles)
-    assert [e["title"] for e in evs if e["kind"] == "commit"][-1] == "Committed: phase-1: handoff"
+    assert [e["title"] for e in evs if e["kind"] == "commit"][-1] == "Saved progress: phase-1: handoff"
     assert evs[-1]["kind"] == "done"
 
 

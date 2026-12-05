@@ -107,11 +107,11 @@ or the live server answers 500 on the new fields:
 uv run alembic upgrade head && uv run alembic current    # → 0004_living_projects (head)
 ```
 
-**Iterate on a build.** Every finished build that has code shows **Iterate on this build**: the
+**Iterate on a build.** Every finished build that has code shows **Ask for a change**: the
 lineage as a chat history (the original idea, then each change request with its status and a link to
 its page) and a box **"Describe a change"** + **Send change** (editors, 3–4000 characters, only on the
 lineage's latest revision — older revisions say "Changes continue on revision N"). Sending opens the new
-revision's page: "Revision 2 of <title>" with a link back to the previous revision. The revision starts
+revision's page: "Revision 2 · ← Revision 1" (the link back) and the change request in quotes. The revision starts
 from the previous revision's code (its `repo.bundle` becomes the new build's `base.bundle`), the agent
 gets `prompts/iterate.md` with the request and the lineage's earlier requests, commits `iterate-N: …`
 ("Change committed" in the timeline) and gets its **own demo** at `/apps/<revision id>/` — the earlier
@@ -163,7 +163,7 @@ the service's own address; nothing to configure.
 
 **Builds from Slack — the Zer0 MCP surface (`CODE0_MCP_TOKEN`).** With `CODE0_MCP_TOKEN` set, code0
 serves MCP (Streamable HTTP, stateless, JSON responses) at `/mcp` for Zer0: tools `list_builds`,
-`get_build` (viewers) and `start_build` (editors; always "Just build it", Slack notifications on, shown
+`get_build` (viewers) and `start_build` (editors; always skips the questions, Slack notifications on, shown
 as "Started from Slack" on the build page and with a Slack mark in the list). Each call needs
 `Authorization: Bearer <CODE0_MCP_TOKEN>` (else HTTP 401) **and** Zer0's signed `X-Zer0-Identity`
 (RS256 from `CODE0_ZER0_ISSUER`'s JWKS, `aud` = `code0`, `tenant` = `CODE0_ZER0_TENANT`); the person's
@@ -177,7 +177,7 @@ code0 in `/admin/t/smalltech`. Then in Slack: "start a code0 build: a page that 
 orders" → confirm → Zer0 replies with the build link; "list my code0 builds" shows it.
 
 **Try it locally:** apply the migration; `CODE0_DEV_LOGIN=1 CODE0_CREDENTIALS_STORE=db uv run python -m
-code0`; on a succeeded build type a change in **Iterate on this build** → a new revision page opens and
+code0`; on a succeeded build type a change in **Ask for a change** → a new revision page opens and
 builds; when it is ready both demos work, each at its own link. Press **Download repo**. With
 `CODE0_GITHUB_TOKEN` (a token for a test org via `CODE0_GITHUB_ORG`) press **Export to GitHub**. Sign in
 as `admin` → **Settings** → **Claude login** → paste a `claude setup-token` value → **Test login**.

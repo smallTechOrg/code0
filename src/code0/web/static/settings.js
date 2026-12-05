@@ -28,12 +28,17 @@
   function storeText(store) {
     if (store === "secretmanager") return "Saved in Secret Manager";
     if (store === "db") return "Saved encrypted in the database";
-    return "Per-team logins are switched off on this code0 (CODE0_CREDENTIALS_STORE=env): builds use the owner's login.";
+    return "This code0 uses one shared Claude login set by smallTech; team logins are turned off.";
   }
 
   function checkLine(check) {
     var line = $("claude-token-check");
     line.className = "";
+    if (status && status.source === "none") {
+      line.className = "muted";
+      line.textContent = "Save a login first.";
+      return;
+    }
     if (!check) { line.textContent = ""; return; }
     line.className = check.ok ? "ok-line" : "bad-line";
     line.dataset.ok = check.ok ? "1" : "0";
@@ -61,6 +66,7 @@
     $("claude-token-form").hidden = !perTeam;
     $("claude-token-remove").hidden = !(perTeam && st.source === "tenant");
     $("claude-token-test").disabled = st.source === "none";
+    $("claude-current").hidden = !perTeam && st.source === "none";
     checkLine(st.check);
   }
 
@@ -79,13 +85,14 @@
     var input = $("claude-token-input");
     var save = $("claude-token-save");
     var saved = $("claude-token-saved");
-    input.addEventListener("input", function () { saved.hidden = true; });
+    input.addEventListener("input", function () { saved.hidden = true; input.removeAttribute("aria-invalid"); });
     form.addEventListener("submit", async function (ev) {
       ev.preventDefault();
       showError("");
       saved.hidden = true;
       var token = input.value.trim();
       if (token.length < TOKEN_MIN || token.length > TOKEN_MAX || /\s/.test(token)) {
+        input.setAttribute("aria-invalid", "true");
         showError("Paste the whole token: " + TOKEN_MIN + "–" + TOKEN_MAX + " characters with no spaces or line breaks.");
         input.focus();
         return;
@@ -125,7 +132,8 @@
 
     var remove = $("claude-token-remove");
     remove.addEventListener("click", async function () {
-      if (!window.confirm("Remove this team's Claude login? Builds fall back to the owner's login, or can't start without one.")) return;
+      if (!window.confirm("Remove this team's Claude login? New builds will use smallTech's shared login " +
+                          "(or can't start if there isn't one).")) return;
       showError("");
       remove.disabled = true;
       try {

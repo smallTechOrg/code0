@@ -62,7 +62,7 @@ def test_init_first_is_build_started_then_resumed():
     ("project-builder", "Build it", "no number here", [("stage", "Building phase 1", "phase")]),
     ("zero-shot-harness:code-generator", "Scaffold slice", "", [("stage", "Building the skeleton", "scaffold")]),
     ("code-generator", "Slice 1B", "build the SCAFFOLD first", [("stage", "Building the skeleton", "scaffold")]),
-    ("zero-shot-harness:code-generator", "Todo API", "", [("subagent", "Slice 1: Todo API", None)]),
+    ("zero-shot-harness:code-generator", "Todo API", "", [("subagent", "Building part 1: Todo API", None)]),
     ("general-purpose", "Look around", "", [("subagent", "general-purpose: Look around", None)]),
     ("zero-shot-harness:not-a-spec-writer-x", "x", "", [("subagent", "not-a-spec-writer-x: x", None)]),
 ])
@@ -75,7 +75,7 @@ def test_agent_tool_name_and_subagent_messages_count():
     ex = Extractor()
     out = feed_all(ex, [tool_use("Agent", {"subagent_type": "code-generator", "description": "A"}, "a"),
                         task("code-generator", "B", tid="b", parent="a")])  # nested sub-agent message
-    assert [h.title for h in out] == ["Slice 1: A", "Slice 2: B"]
+    assert [h.title for h in out] == ["Building part 1: A", "Building part 2: B"]
 
 
 def test_qa_auditor_gate_stage_once_per_phase():
@@ -83,24 +83,29 @@ def test_qa_auditor_gate_stage_once_per_phase():
     out = feed_all(ex, [task("qa-auditor", "Gate scaffold", tid="1"), task("qa-auditor", "Re-gate", tid="2"),
                         task("project-builder", "Phase 2", tid="3"), task("qa-auditor", "Gate p2", tid="4")])
     assert [(h.kind, h.title) for h in out] == [
-        ("stage", "Checking quality"), ("subagent", "Review: Gate scaffold"), ("subagent", "Review: Re-gate"),
-        ("stage", "Building phase 2"), ("stage", "Checking quality"), ("subagent", "Review: Gate p2")]
+        ("stage", "Checking quality"), ("subagent", "Checking the work: Gate scaffold"), ("subagent", "Checking the work: Re-gate"),
+        ("stage", "Building phase 2"), ("stage", "Checking quality"), ("subagent", "Checking the work: Gate p2")]
 
 
 @pytest.mark.parametrize("command, text, is_error, kind, title", [
-    ("uv run pytest -q", "....\n23 passed in 1.2s", False, "gate_pass", "Tests: 23 passed"),
+    ("uv run pytest -q", "....\n23 passed in 1.2s", False, "gate_pass", "Tests passed (23)"),
     ("uv run pytest -q", "FAILED x\n2 failed, 21 passed in 3s", True, "gate_fail",
-     "Tests failed: 2 failed, 21 passed"),
-    ("uv run pytest", "1 error in 0.2s", False, "gate_fail", "Tests failed: 1 error"),
+     "Tests failed (2 of 23) — code0 is fixing them"),
+    ("uv run pytest -q", "1 failed, 2 errors, 11 passed in 3s", True, "gate_fail",
+     "Tests failed (3 of 14) — code0 is fixing them"),
+    ("uv run pytest", "1 error in 0.2s", False, "gate_fail", "Tests failed (1 error) — code0 is fixing them"),
     ("uv run alembic upgrade head", "INFO Running upgrade -> 0001", False, "gate_pass", "Migrations applied"),
-    ("uv run ruff check .", "All checks passed!", False, "gate_pass", "Check passed: uv run ruff check ."),
-    ("uv run mypy src", "src/a.py:1: error", True, "gate_fail", "Check failed: uv run mypy src"),
+    ("uv run ruff check .", "All checks passed!", False, "gate_pass", "A quality check passed"),
+    ("uv run mypy src", "src/a.py:1: error", True, "gate_fail", "A quality check failed — code0 is fixing it"),
 ])
 def test_gate_rules(command, text, is_error, kind, title):
     ex = Extractor()
     assert ex.feed(tool_use("Bash", {"command": command}, "g")) == []
     (h,) = ex.feed(tool_result("g", text, is_error))
     assert (h.kind, h.title) == (kind, title)
+    # the human title never carries the command; the detail does (the UI's tooltip)
+    assert h.detail["command"] == command
+    assert "uv run" not in h.title and "Gate" not in h.title
 
 
 def test_non_gate_bash_and_unknown_results_produce_nothing():
@@ -112,11 +117,13 @@ def test_non_gate_bash_and_unknown_results_produce_nothing():
 
 @pytest.mark.parametrize("command, output, title", [
     ('git commit -m "phase-1: todo MVP"', "[main 1a2b3c4] phase-1: todo MVP\n 3 files changed",
-     "Committed: phase-1: todo MVP"),
+     "Saved progress: phase-1: todo MVP"),
     ("git add -A && git commit -m \"$(cat <<'EOF'\nscaffold: skeleton\nEOF\n)\"",
-     "[main (root-commit) abc1234] scaffold: skeleton\n", "Committed: scaffold: skeleton"),
-    ("git commit -m 'quick fix'", "", "Committed: quick fix"),
-    ('git commit -m "$(cat <<EOF', "", "Committed: changes saved"),
+     "[main (root-commit) abc1234] scaffold: skeleton\n", "Saved progress: skeleton"),
+    ("git commit -m 'quick fix'", "", "Saved progress: quick fix"),
+    ('git commit -m "$(cat <<EOF', "", "Saved progress"),
+    ("git commit -m 'feat: rooms list'", "[main 1a2b3c4] feat: rooms list", "Saved progress: rooms list"),
+    ("git commit -m 'fix(api)!: keep ids'", "[main 1a2b3c4] fix(api)!: keep ids", "Saved progress: keep ids"),
 ])
 def test_commit_rules(command, output, title):
     ex = Extractor()
@@ -137,7 +144,7 @@ def test_commit_naming_a_gate_tool_is_only_a_commit():
     ex = Extractor()
     ex.feed(tool_use("Bash", {"command": 'git commit -m "add pytest"'}, "c"))
     out = ex.feed(tool_result("c", "[main 1a2b3c4] add pytest\n 1 file changed"))
-    assert [(h.kind, h.title) for h in out] == [("commit", "Committed: add pytest")]
+    assert [(h.kind, h.title) for h in out] == [("commit", "Saved progress: add pytest")]
     assert ex.state.pending_gates == {}
 
 
@@ -200,7 +207,8 @@ def test_format_duration():
 
 
 def test_gate_title_without_counts():
-    assert gate_title("uv run pytest", "", True)[0] == "Check passed: uv run pytest"
+    assert gate_title("uv run pytest", "", True)[0] == "A quality check passed"
+    assert gate_title("uv run pytest", "", False)[0] == "A quality check failed — code0 is fixing it"
 
 
 def test_spike_stream_yields_only_start_and_verify():
@@ -217,11 +225,63 @@ def test_happy_fixture_order():
     assert seq[0] == "stage:build_started" and seq[-1] == "stage:verify"
     titles = [h.title for h in out]
     assert titles.index("Writing the spec") < titles.index("Spec written") < titles.index("Building the skeleton") \
-        < titles.index("Tests: 5 passed") < titles.index("Slice 1: Slice 1A: todo API and page") \
-        < titles.index("Tests: 23 passed")
+        < titles.index("Tests passed (5)") < titles.index("Building part 1: Slice 1A: todo API and page") \
+        < titles.index("Tests passed (23)")
     assert all(len(t) <= 120 for t in titles)
 
 
 def test_titles_are_clipped():
     (h,) = Extractor().feed(task("code-generator", "x" * 500))
     assert len(h.title) <= 120
+
+
+# ---- UI polish round 1: plain-language titles (spec/agent.md §6 "Titles are for people") -------------
+
+
+@pytest.mark.parametrize("subject, title", [
+    ("feat: rooms list", "Saved progress: rooms list"),
+    ("fix(api): keep ids stable", "Saved progress: keep ids stable"),
+    ("refactor!: drop the old table", "Saved progress: drop the old table"),
+    ("chore(deps)!:   bump", "Saved progress: bump"),
+    ("phase-1: todo MVP", "Saved progress: phase-1: todo MVP"),       # \w has no hyphen
+    ("iterate-2: add a footer", "Saved progress: iterate-2: add a footer"),
+    ("scaffold: FastAPI skeleton", "Saved progress: FastAPI skeleton"),
+    ("feat:", "Saved progress: feat:"),                               # only a prefix → kept whole
+    ("Update README", "Saved progress: Update README"),
+    ("changes saved", "Saved progress"),
+    ("", "Saved progress"),
+    (None, "Saved progress"),
+])
+def test_commit_title_strips_conventional_prefix(subject, title):
+    from code0.worker.highlights import commit_title
+
+    assert commit_title(subject) == title
+
+
+def test_commit_highlight_keeps_the_full_subject_in_detail():
+    """Partial demos and the milestone rules use the full subject, never the shortened title."""
+    ex = Extractor()
+    ex.feed(tool_use("Bash", {"command": 'git commit -m "scaffold: skeleton"'}, "c"))
+    out = ex.feed(tool_result("c", "[main abc1234] scaffold: skeleton\n"))
+    assert out[0].title == "Saved progress: skeleton"
+    assert out[0].detail == {"sha": "abc1234", "subject": "scaffold: skeleton"}
+    assert [h.title for h in out[1:]] == ["Spec written", "Skeleton built"]  # rule 20 on the subject
+
+
+def test_commit_title_is_clipped():
+    from code0.worker.highlights import commit_title
+
+    t = commit_title("feat: " + "x" * 300)
+    assert len(t) <= 120 and t.startswith("Saved progress: xxx") and t.endswith("…")
+
+
+def test_no_title_uses_engineer_jargon_on_the_happy_fixture():
+    titles = [h.title for h in feed_all(Extractor(), _events("build_happy.jsonl"))]
+    for word in ("Slice ", "Review:", "Committed:", "Gate", "Check passed", "Check failed"):
+        assert not any(t.startswith(word) for t in titles), (word, titles)
+    assert "Checking the work: Gate phase 1" in titles
+
+
+def test_quiet_manifest_note_keeps_its_milestone():
+    (h,) = Extractor().feed(tool_use("Write", {"file_path": "/w/code0.json"}))
+    assert (h.kind, h.title, h.detail) == ("note", "Run manifest written", {"milestone": "manifest"})

@@ -149,7 +149,7 @@ def test_revision_clones_the_parent_and_succeeds_with_its_own_demo(fake_claude, 
     assert len(changes) == 1 and changes[0]["detail"]["revision"] == 2
     assert changes[0]["detail"]["stage"] == "phase"
     assert sum(e["kind"] == "commit" for e in evs) == 3
-    assert any(e["kind"] == "gate_pass" and e["title"] == "Tests: 6 passed" for e in evs)
+    assert any(e["kind"] == "gate_pass" and e["title"] == "Tests passed (6)" for e in evs)
     demo = [e for e in evs if e["kind"] == "demo_ready"]
     assert len(demo) == 1 and f"/apps/{child}/" in json.dumps(demo[0])
     assert evs[-1]["kind"] == "done"

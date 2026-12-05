@@ -68,6 +68,26 @@ def test_gated_commit_carries_subject_and_seq():
     assert got == partial.GatedCommit(sha=A, subject="phase-1: grocery MVP", seq=2)
 
 
+def test_gated_commit_subject_comes_from_detail_since_the_plain_titles():
+    """UI polish round 1: the title drops ``feat:`` ("Saved progress: rooms list"); the full subject
+    lives in ``detail.subject`` and is what the partial demo shows."""
+    got = partial.last_gated_commit([ev(1, "gate_pass"), ev(2, "commit", title="Saved progress: rooms list",
+                                                            detail={"sha": A, "subject": "feat: rooms list"})])
+    assert got == partial.GatedCommit(sha=A, subject="feat: rooms list", seq=2)
+
+
+@pytest.mark.parametrize("title, subject, expected", [
+    ("Saved progress: phase-1: grocery MVP", None, "phase-1: grocery MVP"),
+    ("Committed: phase-1: grocery MVP", None, "phase-1: grocery MVP"),     # written before the polish
+    ("Saved progress: rooms list", "feat: rooms list", "feat: rooms list"),
+    ("Saved progress: x", "  ", "x"),
+    ("Saved progress", None, "Saved progress"),
+    (None, None, ""),
+])
+def test_subject_of(title, subject, expected):
+    assert partial.subject_of(title, subject) == expected
+
+
 # ---- demo_ref / describe status table ---------------------------------------------------------------
 
 

@@ -57,13 +57,14 @@ def test_real_inline_build_replay():
     gates = [h for h in out if h.kind in ("gate_pass", "gate_fail")]
     # no gate for ls / mkdir / cat > / which / curl-loop commands
     for h in gates:
-        assert not h.title.startswith(("Check passed: ls", "Check passed: mkdir", "Check passed: cat",
-                                       "Check passed: which", "Check passed: for i")), h.title
-    assert all(h.title.startswith(("Tests", "Check passed: uv run pytest")) for h in gates), titles
+        assert not h.detail["command"].startswith(("ls", "mkdir", "cat", "which", "for i")), h.detail
+    assert all(h.title.startswith("Tests") or (h.title == "A quality check passed"
+                                               and h.detail["command"].startswith("uv run pytest"))
+               for h in gates), titles
     commits = [h.title for h in out if h.kind == "commit"]
     assert commits == [
-        "Committed: scaffold: FastAPI + uv skeleton, spec, code0 manifest",
-        "Committed: phase-1: SQLite todos API (add/list/tick) + HTML page, base-path + E2E tests",
+        "Saved progress: FastAPI + uv skeleton, spec, code0 manifest",
+        "Saved progress: phase-1: SQLite todos API (add/list/tick) + HTML page, base-path + E2E tests",
     ]
     assert "Writing the spec" in titles and "Spec written" in titles
     assert titles.index("Writing the spec") < titles.index("Spec written") < titles.index("Skeleton built")
@@ -127,7 +128,8 @@ def test_gate_title_uses_the_check_segment():
     ex.feed(tool_use("Bash", {"command": "for i in 1 2; do curl -sf x && break; done; uv run ruff check ."},
                      "g"))
     (h,) = ex.feed(tool_result("g", "All checks passed!"))
-    assert h.title == "Check passed: uv run ruff check ."
+    assert h.title == "A quality check passed"
+    assert h.detail["command"] == "uv run ruff check ."
 
 
 # ---- commit message (11) --------------------------------------------------------------------------
@@ -171,7 +173,7 @@ def test_commit_subject_falls_back_to_git_log(tmp_path):
     ex = Extractor(workspace=tmp_path)
     ex.feed(tool_use("Bash", {"command": 'git commit -qF "$F"'}, "c"))
     out = ex.feed(tool_result("c", ""))
-    assert [h.title for h in out] == ["Committed: phase-1: from the log", "Phase 1 committed"]
+    assert [h.title for h in out] == ["Saved progress: phase-1: from the log", "Phase 1 committed"]
 
 
 def test_changes_saved_only_when_everything_fails(tmp_path):
@@ -188,7 +190,7 @@ def test_inline_shape_stage_fallbacks():
     assert ex.feed(tool_use("Write", {"file_path": "/w/spec/data.md"}, "b")) == []
     ex.feed(tool_use("Bash", {"command": 'git commit -m "scaffold: skeleton"'}, "c"))
     out = ex.feed(tool_result("c", "[main abc1234] scaffold: skeleton"))
-    assert [h.title for h in out] == ["Committed: scaffold: skeleton", "Spec written", "Skeleton built"]
+    assert [h.title for h in out] == ["Saved progress: skeleton", "Spec written", "Skeleton built"]
     ex.feed(tool_use("Bash", {"command": 'git commit -m "phase-1: core"'}, "d"))
     out = ex.feed(tool_result("d", "[main abc1235] phase-1: core"))
     assert [(h.title, h.detail.get("phase")) for h in out][1:] == [("Phase 1 committed", 1)]
@@ -211,7 +213,7 @@ def test_spec_commit_subject_marks_spec_written():
     ex = Extractor()
     ex.feed(tool_use("Bash", {"command": 'git commit -m "spec: vision, roadmap"'}, "c"))
     out = ex.feed(tool_result("c", "[main abc1234] spec: vision, roadmap"))
-    assert [h.title for h in out] == ["Committed: spec: vision, roadmap", "Spec written"]
+    assert [h.title for h in out] == ["Saved progress: vision, roadmap", "Spec written"]
 
 
 def test_primary_subagent_rules_suppress_fallbacks():
@@ -225,7 +227,7 @@ def test_primary_subagent_rules_suppress_fallbacks():
         == ["Spec written"]
     ex.feed(tool_use("Bash", {"command": 'git commit -m "scaffold: skeleton"'}, "c"))
     out = ex.feed(tool_result("c", "[main abc1234] scaffold: skeleton"))
-    assert [h.title for h in out] == ["Committed: scaffold: skeleton", "Skeleton built"]
+    assert [h.title for h in out] == ["Saved progress: skeleton", "Skeleton built"]
     # one "Checking quality" stage per phase, re-armed by the phase commit
     g1 = ex.feed(tool_use("Agent", {"subagent_type": "qa-auditor", "description": "gate p1"}, "q1"))
     g1b = ex.feed(tool_use("Agent", {"subagent_type": "qa-auditor", "description": "re-gate"}, "q2"))
