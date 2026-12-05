@@ -568,9 +568,18 @@ case " $* " in
       *) printf '%s\n' "${STUB_DEMOS_URL:-https://code0-demos-870371939888.us-central1.run.app}" ;;
     esac
     exit 0 ;;
+  *" scheduler jobs describe "*"status.code"*)
+    [ "${STUB_TICK_STATUS_FAILS:-0}" = 1 ] && { echo "ERROR: (gcloud) PERMISSION_DENIED" >&2; exit 1; }
+    printf '%s\n' "${STUB_TICK_STATUS-$(printf '\t%s' "$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)")}"; exit 0 ;;
   *" scheduler jobs describe "*)
     [ "${STUB_TICK_MISSING:-0}" = 1 ] && exit 1
     printf '%s\n' "${STUB_TICK_STATE:-ENABLED}"; exit 0 ;;
+  *" secrets list "*)
+    [ "${STUB_SECRETS_LIST_FAILS:-0}" = 1 ] && { echo "ERROR: (gcloud) PERMISSION_DENIED: secrets.list" >&2; exit 1; }
+    printf '%s\n' "${STUB_SECRETS_LIST-projects/870371939888/secrets/code0-claude-oauth-token
+projects/870371939888/secrets/code0-database-url
+projects/870371939888/secrets/code0-mcp-token}"
+    exit 0 ;;
   *" remove-iam-policy-binding "*)
     if [ "${STUB_REMOVE_FAILS:-0}" = 1 ]; then
       printf '%s\n' "${STUB_REMOVE_ERR:-ERROR: Policy binding with the specified principal, role, and condition not found!}" >&2
@@ -580,6 +589,11 @@ case " $* " in
     if [ -n "${STUB_POLICY_FAILS:-}" ]; then
       case " $* " in *" $STUB_POLICY_FAILS "*)
         echo "ERROR: (gcloud) PERMISSION_DENIED: Permission denied on resource" >&2; exit 1 ;; esac
+    fi
+    if [ -n "${STUB_DEMOS_MEMBER_IN:-}" ]; then
+      case " $* " in *" $STUB_DEMOS_MEMBER_IN "*)
+        echo '{"bindings": [{"role": "roles/iam.serviceAccountTokenCreator", "members": ["serviceAccount:code0-demos@ai-agent-boilerplate0.iam.gserviceaccount.com"]}]}'
+        exit 0 ;; esac
     fi
     if [ -n "${STUB_POLICY_JSON:-}" ]; then printf '%s\n' "$STUB_POLICY_JSON"; else echo '{"bindings": []}'; fi
     exit 0 ;;
@@ -600,6 +614,20 @@ exit 0
 
 APPLY_STUB_CURL = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_DIR/argv"
+out="" url="" prev=""
+for a in "$@"; do
+  [ "$prev" = "-o" ] && out="$a"
+  case "$a" in http*) url="$a" ;; esac
+  prev="$a"
+done
+case "$url" in
+  *code0-demos*/apps/*)
+    [ "${STUB_DEMOS_PROBE_FAILS:-0}" = 1 ] && { echo "curl: (28) Operation timed out" >&2; exit 28; }
+    if [ -n "$out" ] && [ "$out" != /dev/null ]; then
+      printf '%s' "${STUB_DEMOS_PROBE_BODY:-<h1>This demo isn't available</h1><p>This demo isn't available: No demo for this build.</p>}" > "$out"
+    fi
+    printf '%s' "${STUB_DEMOS_PROBE_CODE:-404}"; exit 0 ;;
+esac
 body=0
 for a in "$@"; do
   case "$a" in
@@ -755,11 +783,14 @@ def test_apply_verify_ok_when_policies_are_clean(tmp_path):
     res, stub = _run_apply(tmp_path, "--only", "verify")
     assert res.returncode == 0, res.stdout + res.stderr
     assert res.stdout.count("ok: no code0-worker member") == 3
-    # Phase 5: + the project policy read for code0-demos (B3's three + 1)
-    assert (stub / "argv").read_text().count("get-iam-policy") == 4
+    # Phase 5: + the project policy read for code0-demos (B3's three + 1); 5E: + the code0-run and
+    # code0-worker SA policies, the bucket and the three listed code0-* secrets for code0-demos (+ 6)
+    assert (stub / "argv").read_text().count("get-iam-policy") == 10
     for ok in ("ok: code0-demos holds no project role", "ok: code0-demos has no secret and no VPC",
                "ok: code0-tick is ENABLED", "code0-demos URL ok", "/apps/b_aaaaaaaaaa/ → 307"):
         assert ok in res.stdout, ok
+    assert res.stdout.count("ok: no code0-demos member in: gcloud ") == 6
+    assert "→ 404 \"no demo\"" in res.stdout and "WARN tick" not in res.stdout
 
 
 def test_apply_verify_unreadable_policy_is_a_failure_not_ok(tmp_path):
@@ -892,3 +923,141 @@ def test_apply_on_a_fresh_project_creates_the_sas_and_the_tick(tmp_path):
     assert "scheduler jobs create http code0-tick " in argv
     assert "--oidc-service-account-email code0-scheduler@" in argv
     assert "scheduler jobs update" not in argv
+
+
+# ---- slice 5E: the 5D-audit verify probes and the H3 wording ------------------------------------------
+
+def test_phase5e_plan_contains_the_verify_commands_and_never_runs_the_tick(plan):
+    """spec/architecture.md → "Phase 5 deploy plan" → the 5E additions, verbatim."""
+    expected = [
+        f"curl -sS -o /tmp/code0_demos_probe.html -w '%{{http_code}}\\n' {DEMOS_URL}/apps/b_aaaaaaaaaa/",
+        f"gcloud scheduler jobs describe code0-tick --project {PROJECT} --location us-central1 "
+        "--format='value(status.code,lastAttemptTime)'",
+        f"gcloud iam service-accounts get-iam-policy code0-run@{PROJECT}.iam.gserviceaccount.com "
+        f"--project {PROJECT} --format=json",
+        f"gcloud iam service-accounts get-iam-policy code0-worker@{PROJECT}.iam.gserviceaccount.com "
+        f"--project {PROJECT} --format=json",
+        f"gcloud storage buckets get-iam-policy gs://code0-builds-{PROJECT} --project {PROJECT} --format=json",
+        f"gcloud secrets list --project {PROJECT} --filter='name~/secrets/code0-' --format='value(name)'",
+        f"gcloud secrets get-iam-policy <name> --project {PROJECT} --format=json",
+    ]
+    lines = [line.split("   # ")[0] for line in plan.splitlines()]
+    for cmd in expected:
+        assert cmd in lines, f"missing from the plan:\n{cmd}"
+    verify = plan[plan.index("## step: verify"):]
+    assert verify.index("--format='value(state)'") < verify.index("value(status.code,lastAttemptTime)")
+    assert "gcloud scheduler jobs run" not in plan
+    code = "\n".join(line for line in SCRIPT.read_text().splitlines() if not line.lstrip().startswith("#"))
+    assert "scheduler jobs run" not in code
+
+
+def test_h3_wording_says_from_5f_on():
+    """A pause "checkpoints and exits" only from 5F on — both files say so wherever they say it."""
+    for path in (SCRIPT, README):
+        text = " ".join(path.read_text().split())
+        text = text.replace(" # ", " ")                     # deploy.sh comments wrap across lines
+        hits = [m.start() for m in re.finditer("checkpoints and exits", text)]
+        assert hits, path
+        for at in hits:
+            assert "from 5F on" in text[max(0, at - 80):at], (path, text[max(0, at - 80):at + 30])
+    assert "apply the `job` and `service` steps only from an image that contains 5F" in README.read_text()
+
+
+def test_apply_verify_5e_ok_with_a_404_probe_and_clean_policies(tmp_path):
+    res, stub = _run_apply(tmp_path, "--only", "verify")
+    assert res.returncode == 0, res.stdout + res.stderr
+    argv = (stub / "argv").read_text()
+    assert f"{DEMOS_URL}/apps/b_aaaaaaaaaa/" in argv
+    for pol in (f"iam service-accounts get-iam-policy code0-run@{PROJECT}.iam.gserviceaccount.com",
+                f"iam service-accounts get-iam-policy code0-worker@{PROJECT}.iam.gserviceaccount.com",
+                f"storage buckets get-iam-policy gs://code0-builds-{PROJECT}",
+                "secrets get-iam-policy code0-claude-oauth-token", "secrets get-iam-policy code0-database-url",
+                "secrets get-iam-policy code0-mcp-token"):
+        assert f"ok: no code0-demos member in: gcloud {pol}" in res.stdout, pol
+    assert "secrets list --project ai-agent-boilerplate0 --filter=name~/secrets/code0- --format=value(name)" in argv
+    assert "scheduler jobs run" not in argv
+    assert "ok: code0-tick last attempted" in res.stdout
+
+
+@pytest.mark.parametrize("code,body,why", [
+    ("503", "<h1>Demos are unavailable right now</h1>", "Demos are unavailable"),
+    ("200", "<h1>Fixture FastAPI MVP says hello</h1>", "not the 404"),
+    ("404", "<h1>Not found</h1><p>There is nothing here.</p>", "not the 404"),   # not the "no demo" page
+    ("000", "", "not the 404"),
+])
+def test_apply_verify_5e_fails_unless_the_demos_probe_is_the_no_demo_404(tmp_path, code, body, why):
+    res, _ = _run_apply(tmp_path, "--only", "verify", STUB_DEMOS_PROBE_CODE=code, STUB_DEMOS_PROBE_BODY=body)
+    assert res.returncode == 1, res.stdout
+    assert "FAILED:" in res.stdout and why in res.stdout
+    assert "(code0 accepted the demos token)" not in res.stdout
+
+
+def test_apply_verify_5e_fails_when_the_demos_probe_gets_no_answer(tmp_path):
+    res, _ = _run_apply(tmp_path, "--only", "verify", STUB_DEMOS_PROBE_FAILS="1")
+    assert res.returncode == 1 and "curl exit 28" in res.stdout
+
+
+@pytest.mark.parametrize("where", [
+    f"code0-run@{PROJECT}.iam.gserviceaccount.com", f"code0-worker@{PROJECT}.iam.gserviceaccount.com",
+    f"gs://code0-builds-{PROJECT}", "code0-mcp-token", "code0-claude-oauth-token",
+])
+def test_apply_verify_5e_fails_when_code0_demos_is_a_member_anywhere(tmp_path, where):
+    res, _ = _run_apply(tmp_path, "--only", "verify", STUB_DEMOS_MEMBER_IN=where)
+    assert res.returncode == 1, res.stdout
+    assert "must be a member of no binding" in res.stderr and where in res.stderr
+    assert "FAILED: code0-demos is a member in: gcloud" in res.stdout
+    assert res.stdout.count("ok: no code0-demos member in: gcloud ") == 5     # the other five are clean
+
+
+@pytest.mark.parametrize("where", [
+    f"code0-run@{PROJECT}.iam.gserviceaccount.com", f"code0-worker@{PROJECT}.iam.gserviceaccount.com",
+    f"gs://code0-builds-{PROJECT}", "code0-mcp-token",
+])
+def test_apply_verify_5e_fails_when_a_policy_cannot_be_read(tmp_path, where):
+    res, _ = _run_apply(tmp_path, "--only", "verify", STUB_POLICY_FAILS=where)
+    assert res.returncode == 1, res.stdout
+    assert "could not read the IAM policy" in res.stderr and where in res.stderr
+    assert "FAILED: unverified" in res.stdout
+
+
+@pytest.mark.parametrize("stub_env,message", [
+    ({"STUB_SECRETS_LIST_FAILS": "1"}, "the secret list did not answer"),
+    ({"STUB_SECRETS_LIST": ""}, "named no code0-* secret"),
+])
+def test_apply_verify_5e_fails_when_the_secret_list_cannot_be_read(tmp_path, stub_env, message):
+    res, stub = _run_apply(tmp_path, "--only", "verify", **stub_env)
+    assert res.returncode == 1, res.stdout
+    assert message in res.stdout
+    assert "secrets get-iam-policy code0-mcp-token" not in (stub / "argv").read_text()
+
+
+def _ago(seconds: int) -> str:
+    from datetime import UTC, datetime, timedelta
+
+    return (datetime.now(UTC) - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+@pytest.mark.parametrize("status,warning", [
+    (lambda: f"13\t{_ago(30)}", "last attempt failed (status.code 13)"),
+    (lambda: f"\t{_ago(900)}", "is older than 5 min"),
+    (lambda: f"5\t{_ago(900)}", "is older than 5 min"),
+    (lambda: "", "has no attempt yet"),
+    (lambda: "\tyesterday", "has no attempt yet"),
+])
+def test_apply_verify_5e_tick_health_only_warns(tmp_path, status, warning):
+    res, _ = _run_apply(tmp_path, "--only", "verify", STUB_TICK_STATUS=status())
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "WARN tick: " in res.stdout and warning in res.stdout
+    assert "ok: code0-tick last attempted" not in res.stdout
+
+
+def test_apply_verify_5e_unreadable_tick_status_only_warns(tmp_path):
+    res, _ = _run_apply(tmp_path, "--only", "verify", STUB_TICK_STATUS_FAILS="1")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "WARN tick: could not read code0-tick's last attempt" in res.stdout
+
+
+def test_apply_verify_5e_a_recent_successful_attempt_is_ok(tmp_path):
+    res, _ = _run_apply(tmp_path, "--only", "verify", STUB_TICK_STATUS=f"0\t{_ago(40)}")
+    assert res.returncode == 0 and "ok: code0-tick last attempted" in res.stdout
+    assert "WARN tick" not in res.stdout

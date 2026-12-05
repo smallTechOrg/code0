@@ -266,6 +266,100 @@ def test_a_certs_answer_that_is_not_a_jwks_refuses_with_401(google, monkeypatch)
         assert_refused(google.mint(G.DEMOS_SA, AUD), "demos", s)
 
 
+# ---- 5E: stale keys while the refetch fails; the throttle survives a failure -----------------------
+
+
+@pytest.fixture
+def certs_500(monkeypatch):
+    """``certs_500(True)`` → Google's certs endpoint answers 500 (counted in ``.hits``)."""
+    import httpx as _httpx
+
+    real_get = _httpx.Client.get
+    state = {"on": False, "hits": 0}
+
+    def get(self, url, *a, **kw):
+        if state["on"]:
+            state["hits"] += 1
+            return _httpx.Response(500, text="backend error", request=_httpx.Request("GET", url))
+        return real_get(self, url, *a, **kw)
+
+    monkeypatch.setattr(_httpx.Client, "get", get)
+
+    class Switch:
+        def __call__(self, on: bool) -> None:
+            state["on"] = on
+
+        @property
+        def hits(self) -> int:
+            return state["hits"]
+
+    return Switch()
+
+
+def test_keys_past_their_ttl_are_served_stale_while_the_certs_fail(google, clock, certs_500, caplog):
+    from code0.auth import google_idtoken
+
+    s = make_settings(google)
+    assert verify(google.mint(G.DEMOS_SA, AUD), "demos", s)            # good keys cached
+    certs_500(True)
+    clock(google_idtoken.KEYS_TTL_S + 1)                               # TTL over, refetch fails
+    with caplog.at_level(logging.WARNING, logger="code0.auth"):
+        assert verify(google.mint(G.DEMOS_SA, AUD), "demos", s).email == G.DEMOS_SA
+    assert certs_500.hits == 1
+    assert any(r.getMessage() == "google_certs_stale" for r in caplog.records)
+    # within 10 s of the failure: no new fetch, still the stale keys
+    assert verify(google.mint(G.DEMOS_SA, AUD), "demos", s)
+    assert certs_500.hits == 1
+    clock(23 * 3600)                                                   # still < TTL + 24 h
+    assert verify(google.mint(G.DEMOS_SA, AUD), "demos", s)
+    assert certs_500.hits == 2                                         # retried after 10 s, failed
+    certs_500(False)                                                   # Google is back
+    clock(11)
+    assert verify(google.mint(G.DEMOS_SA, AUD), "demos", s)
+    assert google.certs_fetches == 2                                   # fresh keys again
+
+
+def test_keys_older_than_ttl_plus_24h_with_failing_certs_are_refused(google, clock, certs_500):
+    from code0.auth import google_idtoken
+
+    s = make_settings(google)
+    assert verify(google.mint(G.DEMOS_SA, AUD), "demos", s)
+    certs_500(True)
+    clock(google_idtoken.KEYS_TTL_S + google_idtoken.KEYS_MAX_STALE_S + 1)
+    assert_refused(google.mint(G.DEMOS_SA, AUD), "demos", s)
+    assert certs_500.hits == 1
+
+
+def test_stale_keys_still_refuse_an_unknown_kid_and_another_certs_url(google, clock, certs_500):
+    from code0.auth import google_idtoken
+
+    s = make_settings(google)
+    assert verify(google.mint(G.DEMOS_SA, AUD), "demos", s)
+    certs_500(True)
+    clock(google_idtoken.KEYS_TTL_S + 1)
+    assert_refused(google.mint(G.DEMOS_SA, AUD, kid="g_unknown"), "demos", s)
+    other = make_settings(google, google_certs_url=google.url + "/other/certs")
+    clock(11)
+    assert_refused(google.mint(G.DEMOS_SA, AUD), "demos", other)      # no stale keys for that URL
+
+
+def test_a_failed_unknown_kid_refetch_is_not_retried_within_10s(google, clock, certs_500):
+    s = make_settings(google)
+    assert verify(google.mint(G.DEMOS_SA, AUD), "demos", s)
+    assert google.certs_fetches == 1
+    certs_500(True)
+    assert_refused(google.mint(G.DEMOS_SA, AUD, kid="g_new1"), "demos", s)
+    assert certs_500.hits == 1                                         # one refetch, it failed
+    clock(5)
+    assert_refused(google.mint(G.DEMOS_SA, AUD, kid="g_new2"), "demos", s)
+    assert_refused(google.mint(G.DEMOS_SA, AUD, kid="g_new3"), "demos", s)
+    assert certs_500.hits == 1                                         # throttle kept after the failure
+    assert verify(google.mint(G.DEMOS_SA, AUD), "demos", s)            # the cached kid still works
+    clock(6)
+    assert_refused(google.mint(G.DEMOS_SA, AUD, kid="g_new4"), "demos", s)
+    assert certs_500.hits == 2                                         # ≥ 10 s later: one more try
+
+
 # ---- the local token ----------------------------------------------------------------------------
 
 def test_the_local_token_is_refused_with_code0_env_production(google):

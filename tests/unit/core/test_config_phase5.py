@@ -278,7 +278,7 @@ async def test_origin_guard_refuses_cross_site_and_the_nudge_stub_passes_through
         r = await c.get("/api/me", headers={"Sec-Fetch-Site": "cross-site", "Origin": "null"})
         assert r.status_code == 403 and r.json()["error"]["code"] == "forbidden"
         assert (await c.get("/api/me")).status_code == 401      # a server call: not refused
-        assert (await c.post("/internal/tick")).status_code in (404, 405)   # no route until 5E
+        assert (await c.post("/internal/tick")).status_code == 401   # 5E: the route exists, no token
 
 
 def test_internal_caller_stub_always_refuses_without_saying_why():

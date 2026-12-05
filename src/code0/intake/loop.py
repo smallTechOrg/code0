@@ -6,14 +6,19 @@
    with no card at all (round 1 lost to a restart — this is the restart recovery: everything the
    loop needs is in the DB, so a fresh server simply picks up where the old one stopped).
 
-Rounds run on a small thread pool; ``service.round_guard`` keeps one call per build in flight.
+Rounds run on one bounded thread pool per process, reached through the module-level ``submit(build_id)``
+(Phase 5: the loop and ``POST /internal/tick`` / the per-request nudge share it — ``builds.tick``;
+created lazily when the loop isn't started). Duplicates are dropped while a build's round is queued or
+running; ``service.round_guard`` still keeps one call per build in flight across processes.
 """
 
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 
 from code0.logging import get_logger
 
@@ -39,28 +44,81 @@ def tick(submit: Callable[[str], object] | None = None) -> list[str]:
     return scheduled
 
 
+# ---- the process's intake executor (Phase 5) --------------------------------------------------------
+
+_executor: ThreadPoolExecutor | None = None
+_pending: dict[str, Future] = {}
+_lock = threading.Lock()
+
+
+def _ensure_executor() -> ThreadPoolExecutor:
+    global _executor
+    if _executor is None:
+        _executor = ThreadPoolExecutor(MAX_PARALLEL_ROUNDS, thread_name_prefix="code0-intake")
+    return _executor
+
+
+def _forget(build_id: str, fut: Future) -> None:
+    with _lock:
+        if _pending.get(build_id) is fut:
+            del _pending[build_id]
+
+
+def submit(build_id: str) -> Future | None:
+    """Schedule ``service.run_round(build_id)`` on this process's intake executor without blocking the
+    caller. Returns its future, or None when that build's round is already queued/running here."""
+    with _lock:
+        if build_id in _pending:
+            return None
+        fut = _ensure_executor().submit(service.run_round, build_id)
+        _pending[build_id] = fut
+    fut.add_done_callback(lambda f, b=build_id: _forget(b, f))
+    return fut
+
+
+def in_flight_count() -> int:
+    with _lock:
+        return sum(1 for f in _pending.values() if not f.done())
+
+
+def wait_in_flight(timeout_s: float) -> bool:
+    """Wait (≤ ``timeout_s``) for the rounds this process has queued or running; True when none is
+    left. Used by the tick, so a request holds CPU while a Claude call runs (scale to zero)."""
+    with _lock:
+        futures = [f for f in _pending.values() if not f.done()]
+    if not futures:
+        return True
+    _done, not_done = wait_futures(futures, timeout=max(0.0, timeout_s))
+    return not not_done
+
+
+def shutdown() -> None:
+    """Drop queued rounds (the next start picks them up from the DB); a running CLI call finishes
+    (≤ 180 s) — ``run_json`` reaps its process group either way."""
+    global _executor
+    with _lock:
+        executor, _executor = _executor, None
+        _pending.clear()
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 class IntakeLoop:
     def __init__(self, interval_s: float = TICK_INTERVAL_S):
         self.interval_s = interval_s
-        self._executor: ThreadPoolExecutor | None = None
         self._task: asyncio.Task | None = None
         self._stopping: asyncio.Event | None = None
-        self._pending: set[str] = set()
 
     def _submit(self, build_id: str) -> None:
-        if build_id in self._pending or self._executor is None:
-            return
-        self._pending.add(build_id)
-        fut = self._executor.submit(service.run_round, build_id)
-        fut.add_done_callback(lambda _f, b=build_id: self._pending.discard(b))
+        submit(build_id)
 
     def submit(self, build_id: str) -> None:
         """Schedule a round now (e.g. the POST /api/builds hook) without blocking the caller."""
-        self._submit(build_id)
+        submit(build_id)
 
     async def start(self) -> None:
         self._stopping = asyncio.Event()
-        self._executor = ThreadPoolExecutor(MAX_PARALLEL_ROUNDS, thread_name_prefix="code0-intake")
+        _ensure_executor()
         self._task = asyncio.create_task(self._loop(), name="code0-intake-loop")
 
     async def stop(self) -> None:
@@ -72,17 +130,13 @@ class IntakeLoop:
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 self._task.cancel()
             self._task = None
-        if self._executor is not None:
-            # Queued rounds are dropped (the next start picks them up from the DB); a running
-            # CLI call finishes (≤ 180 s) — run_json reaps its process group either way.
-            self._executor.shutdown(wait=False, cancel_futures=True)
-            self._executor = None
+        shutdown()
 
     async def _loop(self) -> None:
         assert self._stopping is not None
         while not self._stopping.is_set():
             try:
-                await asyncio.to_thread(tick, self._submit)
+                await asyncio.to_thread(tick, submit)
             except Exception:  # noqa: BLE001 — the loop must survive a bad tick
                 log.error("intake_tick_failed", exc_info=True)
             try:

@@ -205,6 +205,7 @@ def create_demos_app(source: DemoSource | None = None) -> FastAPI: ...  # routes
 class InternalCaller: role: Literal["demos", "scheduler"]; email: str
 def verify_internal_caller(authorization: str | None, role: Literal["demos", "scheduler"],
                            settings: Settings) -> InternalCaller: ...   # raises AppError 401 (never says why)
+#   sync and may fetch Google's certs (5 s timeout): async routes call it via run_in_threadpool (5E)
 
 # builds/tick.py (5A stub → 5E)
 @dataclass(frozen=True)
@@ -499,7 +500,7 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_STORAGE` / `CODE0_GCS_BUCKET` | `local` / unset | `gcs` → `GcsBucket(CODE0_GCS_BUCKET)` (bucket required; ADC credentials) |
 | `CODE0_RUNNER` | `local` | `local` \| `cloudrun` → `CloudRunJobRunner` |
 | `CODE0_GCP_PROJECT` / `CODE0_GCP_REGION` / `CODE0_JOB_NAME` | unset / `us-central1` / `code0-worker` | the Cloud Run Job each build executes; project required with `cloudrun` (refuses to start otherwise) |
-| `CODE0_JOB_TIMEOUT_S` | unset → `CODE0_BUILD_MAX_HOURS × 3600 + 1800` (21600 + 1800 = 23400 s) | per-execution task timeout override (600–604800 s). Phase 5 (H3): covers one execution's active time plus a 30-min margin for the final checkpoint, demo verify and repairs. Usage-limit pauses are **not** spent inside an execution any more: the worker checkpoints and exits, and a new execution resumes the build after the reset ("Usage-limit pause = checkpoint and exit") |
+| `CODE0_JOB_TIMEOUT_S` | unset → `CODE0_BUILD_MAX_HOURS × 3600 + 1800` (21600 + 1800 = 23400 s) | per-execution task timeout override (600–604800 s). Phase 5 (H3): covers one execution's active time plus a 30-min margin for the final checkpoint, demo verify and repairs. From 5F on, usage-limit pauses are **not** spent inside an execution any more: the worker checkpoints and exits, and a new execution resumes the build after the reset ("Usage-limit pause = checkpoint and exit"). Before 5F a pause still sleeps inside the execution, so 23400 s is deployed only from an image that contains 5F ("Phase 5 deploy plan" → ordering) |
 | `CODE0_WORKER_CMD` | `<python> -m code0.worker` | tests point it at `tests/fixtures/stub_worker.py` |
 | `CODE0_UV_BIN` | `uv` | used to install/start demos |
 | `CODE0_DEMO_MAX_RUNNING` / `CODE0_DEMO_IDLE_MIN` | `3` / `15` | |
@@ -521,7 +522,7 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_DEMOS_PORT` | `8002` | (Phase 5) local only, used when `CODE0_DEMOS_URL` is unset: `python -m code0` also serves the demos app on `CODE0_HOST:CODE0_DEMOS_PORT` in the same process; `0` = no local demos server (tests that don't need one) |
 | `CODE0_DEMOS_SA_EMAIL` | unset (no Google-token caller accepted for `/internal/demos/*`) | (Phase 5) service: the `code0-demos` SA email whose Google ID tokens may call `/internal/demos/*` |
 | `CODE0_SCHEDULER_SA_EMAIL` | unset (no Google-token caller accepted for `/internal/tick`) | (Phase 5) service: the `code0-scheduler` SA email whose Google ID tokens may call `/internal/tick` |
-| `CODE0_GOOGLE_CERTS_URL` / `CODE0_GOOGLE_ISSUERS` | `https://www.googleapis.com/oauth2/v3/certs` / `https://accounts.google.com,accounts.google.com` | (Phase 5) where Google ID tokens are verified; tests point it at `fake_google_oidc.py` |
+| `CODE0_GOOGLE_CERTS_URL` / `CODE0_GOOGLE_ISSUERS` | `https://www.googleapis.com/oauth2/v3/certs` / `https://accounts.google.com,accounts.google.com` | (Phase 5) where Google ID tokens are verified; tests point it at `fake_google_oidc.py`. Fetched with a 5 s timeout; keys cached 1 h, served stale up to 24 h more while a refetch fails; unknown-`kid` refetch ≤ 1 per 10 s (constants, not settings — "Demos on their own origin") |
 | `CODE0_DEMO_FIRST_HITS_PER_MIN` | `6` | (Phase 5, H1) demos app: demo starts one client IP may trigger per minute (429 page beyond) |
 | `CODE0_DEMO_LOOKUPS_PER_MIN` | `30` | (Phase 5, F2) demos app: requests one client IP may make per minute that need a source lookup (no running/starting demo for that build, not answered by the 30 s "no demo" cache); beyond → 429 `rate_limited`, `Retry-After: 60`, source not called |
 | `CODE0_DEMO_MAX_QUEUED` | `12` | (Phase 5, H1) demos app: demos waiting for a start slot at once (beyond → 503 "busy" page) |
@@ -879,6 +880,23 @@ worker's test). Locally the demos app runs only in-process (it needs the in-memo
 
 `auth/google_idtoken.verify_internal_caller` is shared with the tick (scheduler role, below). Verified
 keys are cached ≤ 1 h with one refetch per unknown `kid` (≤ 1 per 10 s per process, as for Zer0's JWKS).
+**Key cache on refetch failure (5E):** when the 1 h TTL has passed and the refetch fails (timeout,
+non-2xx, unparsable JWKS), the cache keeps serving the last good keys — stale for **up to 24 h** after
+their TTL ran out (`KEYS_TTL_S = 3600`, `KEYS_MAX_STALE_S = 86400`, module constants) — and logs
+`google_certs_stale`; only with no good keys at all, or keys older than TTL + 24 h, does a token get the
+401. A failed refetch does not reset the throttle: an unknown-`kid` refetch stays limited to once per
+10 s per process whether the previous one succeeded or failed.
+**Event-loop safety (5E):** `verify_internal_caller` is sync and may fetch Google's certs (5 s
+timeout). Every `async def` route that calls it — `GET /internal/demos/{id}` (`demos/internal_routes.py`)
+and `POST /internal/tick` (`builds/tick.py`) — calls it through `run_in_threadpool`, never directly on the
+event loop (`tests/integration/demos/test_internal_auth_offloop.py`).
+> **Assumed:** with `--allow-unauthenticated` on `code0`, Google's front end passes the caller's
+> `Authorization: Bearer <ID token>` to the container intact — its signature is **not** replaced with
+> `SIGNATURE_REMOVED_BY_GOOGLE` (that happens only when Cloud Run IAM itself checks the token, i.e. on a
+> private service). If this is wrong every internal call is a 401; the `verify` probe in "Phase 5 deploy
+> plan" (`/apps/b_aaaaaaaaaa/` on the demos origin must be the "no demo" 404, not the 503) catches it at
+> deploy time.
+
 With `CODE0_ENV=local` it also accepts the per-process local token (32 random bytes generated at import of
 `auth/google_idtoken`, compared in constant time) for either role; in production that token does not exist.
 `/internal/demos/*` callers are rate-limited to 120 calls/min per process (429 `rate_limited`).
@@ -1013,7 +1031,8 @@ All in the demos app's `DemoManager` (`demos/manager.py`), a refactor of the exi
 ### Background work while scaled to zero (H4, M2)
 
 - **`POST /internal/tick`** (`builds/tick.py`; auth: a Google ID token of `CODE0_SCHEDULER_SA_EMAIL`,
-  `aud` = `CODE0_INTERNAL_URL`; locally also the local token). `run_tick(budget_s=240, wait_intake=True)`:
+  `aud` = `CODE0_INTERNAL_URL`; locally also the local token; verified through `run_in_threadpool`,
+  "Demos on their own origin" → event-loop safety). `run_tick(budget_s=240, wait_intake=True)`:
   1. single-flight per process (a lock; a tick that finds one running skips steps 2–7 and only waits, 8);
   2. `Dispatcher.reset_expired_limits()`; 3. `Dispatcher.watchdog()`; 4. `Dispatcher.dispatch()` (incl.
      re-dispatching builds parked by a usage-limit pause, H3); 5. `intake.service.expire_overdue()` (cards
@@ -1399,7 +1418,15 @@ the Phase 4 columns and tables). Phase 5 (M9): `0005_hardening` adds a `BEFORE I
 `root_build_id` with the row's own `id` when an insert omits it, so from `0005` on an older image can
 insert builds again; the expand/contract rule (Conventions → "Migrations") prevents a repeat.
 
-## Phase 5 deploy plan (`deploy/deploy.sh`; slice 5D writes all of it — demos, scheduler, job timeout, concurrency; applying it is PENDING-DEPLOY)
+## Phase 5 deploy plan (`deploy/deploy.sh`; slice 5D writes it — demos, scheduler, job timeout, concurrency; 5E adds the verify probes below and the H3 comment fixes; applying it is PENDING-DEPLOY)
+
+**Image ordering (H3).** The job's `--task-timeout 23400s` is only safe in an image that contains 5F
+(pause = checkpoint and exit): before 5F a usage-limit pause still sleeps inside the job execution and
+would be killed by the shorter timeout. So the Phase 5 `job` and `service` steps are applied **only from
+an image that contains 5F** — never from a 5D or 5E image. The interim handoff to the operator happens
+after 5F/5G, so every image ever applied with these steps contains 5F. The comments in `deploy/deploy.sh`
+(≈ line 59, the `JOB_TIMEOUT` note) and `deploy/README.md` (≈ line 223, the `code0-worker` row) say a
+pause "checkpoints and exits" **from 5F on** (5E fixes the wording; no behaviour change).
 
 New and changed GCP resources (project `ai-agent-boilerplate0`, region `us-central1`, project number
 `870371939888`):
@@ -1411,7 +1438,7 @@ New and changed GCP resources (project `ai-agent-boilerplate0`, region `us-centr
 | SA `code0-scheduler@ai-agent-boilerplate0.iam.gserviceaccount.com` | **new** (step `accounts`); only `roles/run.invoker` on the `code0` service (step `scheduler`) |
 | Service `code0-demos` | **new** (step `demos`): same image, `--args demos`, SA `code0-demos`, 2 vCPU / 4 GiB (uv sync + up to 3 MVPs on Cloud Run's in-memory disk), `min-instances 0`, `max-instances 1` (the demo registry is in memory), concurrency 200, timeout 3600 s, gen2, cpu-boost, `--allow-unauthenticated` (public demos), **no VPC** (`--clear-network`), **no secrets** (`--clear-secrets`), env only `CODE0_ENV`, `CODE0_INTERNAL_URL`, `CODE0_DEMOS_URL`, `CODE0_DEMO_MAX_RUNNING`, `CODE0_DEMO_IDLE_MIN`, `CODE0_DEMO_FIRST_HITS_PER_MIN`, `CODE0_DEMO_MAX_QUEUED`, `CODE0_LOG_LEVEL` |
 | Service `code0` | env + `CODE0_DEMOS_URL=https://code0-demos-870371939888.us-central1.run.app`, `CODE0_DEMOS_SA_EMAIL=code0-demos@…`, `CODE0_SCHEDULER_SA_EMAIL=code0-scheduler@…`, `CODE0_JOB_TIMEOUT_S=23400`; concurrency 80 → **250**; no new secret; no IAM change for `code0-run` (its existing `signBlob` signs the demo bundle URLs) |
-| Job `code0-worker` | task timeout 86400 s → **23400 s** (`BUILD_MAX_HOURS × 3600 + 1800`) |
+| Job `code0-worker` | task timeout 86400 s → **23400 s** (`BUILD_MAX_HOURS × 3600 + 1800`); applied only from an image that contains 5F ("Image ordering") |
 | IAM binding | `code0-scheduler` → `roles/run.invoker` on service `code0` (resource-level) |
 | Cloud Scheduler job `code0-tick` | **new** (step `scheduler`): every minute, POST `/internal/tick`, OIDC as `code0-scheduler`, audience = the service URL, attempt deadline 300 s, no retries |
 
@@ -1453,10 +1480,35 @@ curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' https://code0-87037193
 gcloud projects get-iam-policy ai-agent-boilerplate0 --flatten=bindings[].members --filter=bindings.members:serviceAccount:code0-demos@ai-agent-boilerplate0.iam.gserviceaccount.com --format=value(bindings.role)   # must print nothing
 gcloud run services describe code0-demos --project ai-agent-boilerplate0 --region us-central1 --format=json   # must show no secret env, no vpc-access annotation
 gcloud scheduler jobs describe code0-tick --project ai-agent-boilerplate0 --location us-central1 --format=value(state)   # ENABLED
+# 5E additions (read-only):
+curl -sS -o /tmp/code0_demos_probe.html -w '%{http_code}\n' https://code0-demos-870371939888.us-central1.run.app/apps/b_aaaaaaaaaa/   # 404 "no demo" page; 503 "Demos are unavailable" = code0 refused the demos token
+gcloud scheduler jobs describe code0-tick --project ai-agent-boilerplate0 --location us-central1 --format='value(status.code,lastAttemptTime)'   # warn only
+gcloud iam service-accounts get-iam-policy code0-run@ai-agent-boilerplate0.iam.gserviceaccount.com --project ai-agent-boilerplate0 --format=json      # no code0-demos member
+gcloud iam service-accounts get-iam-policy code0-worker@ai-agent-boilerplate0.iam.gserviceaccount.com --project ai-agent-boilerplate0 --format=json   # no code0-demos member
+gcloud storage buckets get-iam-policy gs://code0-builds-ai-agent-boilerplate0 --project ai-agent-boilerplate0 --format=json                            # no code0-demos member
+gcloud secrets list --project ai-agent-boilerplate0 --filter='name~/secrets/code0-' --format='value(name)'   # then, for every name:
+gcloud secrets get-iam-policy <name> --project ai-agent-boilerplate0 --format=json                                                                   # no code0-demos member
 ```
 
 The `verify` additions follow the B3 rule: a check that cannot be read is a failure, never an "ok"; a
-role on `code0-demos`, a secret or VPC on `code0-demos`, or a non-307 `/apps/` answer exits 1.
+role on `code0-demos`, a secret or VPC on `code0-demos`, or a non-307 `/apps/` answer exits 1. The 5E
+additions:
+- **End-to-end internal auth (demos → code0).** `GET <DEMOS_URL>/apps/b_aaaaaaaaaa/` (a syntactically
+  valid id that never exists) makes the demos service mint its ID token and call `GET
+  /internal/demos/b_aaaaaaaaaa` on code0. It must answer **404** with the "no demo" page; anything else —
+  notably **503** "Demos are unavailable", which is what a 401 from code0 turns into (e.g. the
+  `SIGNATURE_REMOVED_BY_GOOGLE` assumption in "Demos on their own origin" is wrong, the SA email or
+  `aud` is mis-set) — or no answer exits 1. One request per verify run, well inside the demos per-IP
+  lookup budget.
+- **Tick health (warn only).** The tick is not triggered (`gcloud scheduler jobs run` is a write and is
+  never called). `verify` reads the job's `status.code` and `lastAttemptTime`: a non-zero
+  `status.code`, or a `lastAttemptTime` missing or older than 5 min, prints `WARN tick: …` and does
+  **not** change the exit code (right after the first `scheduler` apply no attempt exists yet).
+- **No resource-level binding for `code0-demos` (fail closed).** `serviceAccount:code0-demos@…` must
+  appear as a member of no binding in: the `code0-run` SA's IAM policy, the `code0-worker` SA's IAM
+  policy, the bucket's IAM policy, and the IAM policy of every secret whose name starts with `code0-`
+  (listed by `gcloud secrets list`). A member found, a policy that cannot be read, or a secret list that
+  cannot be read exits 1.
 > **Assumed:** `gcloud run deploy` accepts `--clear-network` / `--clear-secrets` when creating a
 > service; if the gcloud in use refuses them on create, 5D passes them only when `code0-demos` already
 > exists (an `exists` check, like the other steps). > **Assumed:** the Cloud Scheduler service agent has
@@ -1464,7 +1516,8 @@ role on `code0-demos`, a secret or VPC on `code0-demos`, or a non-307 `/apps/` a
 > `iam.serviceAccounts.actAs` on `code0-scheduler`.
 
 **Order on the live deployment** (PENDING-DEPLOY): `deploy.sh --apply --only apis,accounts,image,migrate`
-(0005 is expand-only; the running Phase 4 revision keeps working), then `--only job,demos,service`, then
+(0005 is expand-only; the running Phase 4 revision keeps working; `IMAGE_TAG` = an image that contains
+5F — see "Image ordering" above), then `--only job,demos,service` (same image), then
 `--only scheduler,verify`. **Rollback:** `IMAGE_TAG=<previous> deploy.sh --apply --only job,service` (the
 previous image ignores the new env and serves `/apps/*` itself again); then `gcloud scheduler jobs pause
 code0-tick` (a Phase 4 image answers 404 to `/internal/tick`, harmless but noisy) and optionally delete

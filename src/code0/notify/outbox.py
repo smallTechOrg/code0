@@ -25,7 +25,7 @@ import time
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -282,6 +282,20 @@ def sweep(limit: int = 50, budget_s: float = 10.0, build_id: str | None = None) 
             return sent
     enqueue_new(deadline=deadline)
     return sent + send_due(limit=limit, deadline=deadline)
+
+
+RETENTION = timedelta(days=90)
+_PRUNABLE = (NotificationStatus.sent.value, NotificationStatus.skipped.value,
+             NotificationStatus.failed.value)
+
+
+def prune(now=None) -> int:
+    """Phase 5 (L6; spec/data.md → Retention): delete ``sent`` / ``skipped`` / ``failed`` rows created
+    more than 90 days ago; ``pending`` rows are always kept. Run hourly by the tick. Returns the count."""
+    cutoff = (now or utcnow()) - RETENTION
+    with session_scope() as s:
+        return s.execute(delete(NotificationRow).where(
+            NotificationRow.status.in_(_PRUNABLE), NotificationRow.created_at < cutoff)).rowcount or 0
 
 
 assert zer0_mod.TOTAL_S < LEASE_S, "a send must end before its outbox lease does"

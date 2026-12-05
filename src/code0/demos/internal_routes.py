@@ -114,7 +114,9 @@ def _not_found() -> AppError:
 
 @router.get("/internal/demos/{build_id}", include_in_schema=False)
 async def internal_demo(build_id: str, request: Request, bundle: str = "0"):
-    caller = verify_internal_caller(request.headers.get("authorization"), "demos", get_settings())
+    # sync, may fetch Google's certs (5 s timeout): never on the event loop (5E)
+    caller = await run_in_threadpool(verify_internal_caller, request.headers.get("authorization"),
+                                     "demos", get_settings())
     allowed, retry_after = limiter(request.app).allow()
     if not allowed:
         log.warning("internal_demos_rate_limited", extra={"email": caller.email})

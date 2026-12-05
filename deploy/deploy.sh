@@ -56,8 +56,10 @@ SERVICE_CONCURRENCY="${SERVICE_CONCURRENCY:-250}"   # Phase 5 (M5): SSE streams 
 SERVICE_TIMEOUT="${SERVICE_TIMEOUT:-3600}"           # SSE streams
 JOB_CPU="${JOB_CPU:-2}"
 JOB_MEMORY="${JOB_MEMORY:-4Gi}"
-# Phase 5 (H3): a usage-limit pause checkpoints and exits, so one execution needs only the 6 h active cap
-# + 30 min (CODE0_BUILD_MAX_HOURS × 3600 + 1800). Rollback to a pre-Phase-5 image: JOB_TIMEOUT_S=86400.
+# Phase 5 (H3): from 5F on, a usage-limit pause checkpoints and exits, so one execution needs only the
+# 6 h active cap + 30 min (CODE0_BUILD_MAX_HOURS × 3600 + 1800). Before 5F a pause still sleeps inside the
+# execution, so the job and service steps are applied only from an image that contains 5F.
+# Rollback to a pre-Phase-5 image: JOB_TIMEOUT_S=86400.
 JOB_TIMEOUT_S="${JOB_TIMEOUT_S:-23400}"
 JOB_TASK_TIMEOUT="${JOB_TASK_TIMEOUT:-${JOB_TIMEOUT_S}s}"
 IMAGE_TAG="${IMAGE_TAG:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo manual)}"
@@ -598,12 +600,78 @@ demos_service_ready() {
   esac
 }
 
+# iso_epoch TIME: an RFC 3339 UTC time (gcloud's lastAttemptTime) → epoch seconds, with GNU or BSD date.
+# Fails on anything else (the caller then warns).
+iso_epoch() {
+  local t="$1"
+  t="${t%Z}"; t="${t%+00:00}"; t="${t%%.*}"
+  [[ "$t" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] || return 1
+  date -u -d "${t/T/ } UTC" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%S' "$t" +%s 2>/dev/null
+}
+
+# tick_health RC OUT: 5E, warn only — the tick job's last attempt (`value(status.code,lastAttemptTime)`).
+# A non-zero status.code, or a lastAttemptTime missing or older than 5 min, prints `WARN tick: …`; the
+# exit code is never changed (right after the first `scheduler` apply no attempt exists yet).
+tick_health() {
+  local rc="$1" out="$2" code="" last="" w last_s now_s
+  if [ "$rc" -ne 0 ]; then
+    note "WARN tick: could not read ${SCHEDULER_JOB}'s last attempt (exit ${rc})"
+    return 0
+  fi
+  for w in $out; do
+    if [[ "$w" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]; then last="$w"
+    elif [[ "$w" =~ ^-?[0-9]+$ ]]; then code="$w"
+    fi
+  done
+  if [ -n "$code" ] && [ "$code" != 0 ]; then
+    note "WARN tick: ${SCHEDULER_JOB}'s last attempt failed (status.code ${code}) — see its Cloud Scheduler logs"
+  fi
+  if [ -z "$last" ]; then
+    note "WARN tick: ${SCHEDULER_JOB} has no attempt yet (lastAttemptTime missing)"
+    return 0
+  fi
+  if ! last_s="$(iso_epoch "$last")"; then
+    note "WARN tick: ${SCHEDULER_JOB}'s lastAttemptTime '${last}' is unreadable"
+    return 0
+  fi
+  now_s="$(date -u +%s)"
+  if [ $((now_s - last_s)) -gt 300 ]; then
+    note "WARN tick: ${SCHEDULER_JOB}'s last attempt (${last}) is older than 5 min"
+  elif [ -z "$code" ] || [ "$code" = 0 ]; then
+    note "ok: ${SCHEDULER_JOB} last attempted ${last}"
+  fi
+  return 0
+}
+
+# demos_member_check POLICY: 5E, fail closed — `serviceAccount:code0-demos@…` must be a member of no
+# binding in `gcloud POLICY` (a resource-level IAM policy). Unreadable → a failure, never an "ok".
+demos_member_check() {
+  local pol="$1" policy_json policy_rc=0
+  # shellcheck disable=SC2086  # $pol is a fixed, space-separated gcloud subcommand
+  policy_json="$(gcloud $pol --project "$PROJECT" --format=json)" || policy_rc=$?
+  if [ "$policy_rc" -ne 0 ]; then
+    echo "ERROR: could not read the IAM policy (exit ${policy_rc}): gcloud ${pol} --project ${PROJECT}" >&2
+    note "FAILED: unverified — gcloud ${pol} did not answer"; verify_failed=1
+  elif printf '%s\n' "$policy_json" | grep -q "serviceAccount:${DEMOS_SA}"; then
+    echo "ERROR: ${DEMOS_SA} must be a member of no binding, but is in: gcloud ${pol}" >&2
+    note "FAILED: ${DEMOS_SA_NAME} is a member in: gcloud ${pol} — remove that binding"; verify_failed=1
+  else
+    note "ok: no ${DEMOS_SA_NAME} member in: gcloud ${pol}"
+  fi
+}
+
 # verify_phase5: the Phase 5 read-only checks (spec/architecture.md → "Phase 5 deploy plan"). Same rule
 # as B3: a check that cannot be read is a failure, never an "ok". Sets verify_failed=1 on any failure:
 # code0-demos holds a project role, has a secret or a VPC, does not answer /health; the code0 service's
-# /apps/<id>/ is not a 307 to the demos origin; the tick job is not ENABLED.
+# /apps/<id>/ is not a 307 to the demos origin; the tick job is not ENABLED. 5E adds: the demos origin's
+# /apps/<id>/ is not the 404 "no demo" page (503 = code0 refused the demos token); code0-demos is a member
+# of the code0-run / code0-worker SA, bucket or any code0-* secret policy (or one cannot be read); and,
+# warn only, the tick's last attempt failed or is missing/older than 5 min.
 verify_phase5() {
   local probe="${SERVICE_URL}/apps/b_aaaaaaaaaa/" out rc
+  local demos_probe="${DEMOS_URL}/apps/b_aaaaaaaaaa/" body_file name
+  local pols=("iam service-accounts get-iam-policy ${SERVICE_SA}" "iam service-accounts get-iam-policy ${JOB_SA}"
+              "storage buckets get-iam-policy gs://${BUCKET}")
   if [ "$APPLY" -eq 0 ]; then
     printf "gcloud run services describe %s --project %s --region %s --format='value(status.url)'\n" \
       "$DEMOS_SERVICE" "$PROJECT" "$REGION"
@@ -615,6 +683,17 @@ verify_phase5() {
       "$DEMOS_SERVICE" "$PROJECT" "$REGION"
     printf "gcloud scheduler jobs describe %s --project %s --location %s --format='value(state)'   # ENABLED\n" \
       "$SCHEDULER_JOB" "$PROJECT" "$REGION"
+    note "5E additions (read-only):"
+    printf '%s\n' "curl -sS -o /tmp/code0_demos_probe.html -w '%{http_code}\\n' ${demos_probe}   # 404 \"no demo\" page; 503 \"Demos are unavailable\" = code0 refused the demos token"
+    printf "gcloud scheduler jobs describe %s --project %s --location %s --format='value(status.code,lastAttemptTime)'   # warn only\n" \
+      "$SCHEDULER_JOB" "$PROJECT" "$REGION"
+    for name in "${pols[@]}"; do
+      printf 'gcloud %s --project %s --format=json   # no %s member\n' "$name" "$PROJECT" "$DEMOS_SA_NAME"
+    done
+    printf "gcloud secrets list --project %s --filter='name~/secrets/code0-' --format='value(name)'   # then, for every name:\n" \
+      "$PROJECT"
+    printf 'gcloud secrets get-iam-policy <name> --project %s --format=json   # no %s member\n' \
+      "$PROJECT" "$DEMOS_SA_NAME"
     return 0
   fi
   demos_service_ready || verify_failed=1
@@ -660,6 +739,42 @@ verify_phase5() {
   else
     note "FAILED: ${SCHEDULER_JOB} state '${out}' (exit ${rc}), expected ENABLED"; verify_failed=1
   fi
+  # 5E: demos → code0 end to end. A valid id that never exists makes code0-demos mint its ID token and
+  # ask code0: the 404 "no demo" page proves code0 accepted it; 503 "Demos are unavailable" is a 401.
+  body_file="$(mktemp)"
+  rc=0
+  out="$(curl -sS --max-time 60 -o "$body_file" -w '%{http_code}' "$demos_probe")" || rc=$?
+  if [ "$rc" -eq 0 ] && [ "$out" = "404" ] && grep -q "No demo for this build" "$body_file"; then
+    note "ok: ${demos_probe} → 404 \"no demo\" (code0 accepted the demos token)"
+  elif [ "$rc" -eq 0 ] && [ "$out" = "503" ]; then
+    note "FAILED: ${demos_probe} answered 503 \"Demos are unavailable\" — code0 refused the demos token (stripped signature? CODE0_DEMOS_SA_EMAIL or the audience?)"
+    verify_failed=1
+  else
+    note "FAILED: ${demos_probe} answered '${out}' (curl exit ${rc}), not the 404 \"no demo\" page"
+    verify_failed=1
+  fi
+  rm -f "$body_file"
+  # 5E: the tick's last attempt (warn only; never `gcloud scheduler jobs run` — that is a write).
+  rc=0
+  out="$(gcloud scheduler jobs describe "$SCHEDULER_JOB" --project "$PROJECT" --location "$REGION" \
+          --format='value(status.code,lastAttemptTime)')" || rc=$?
+  tick_health "$rc" "$out"
+  # 5E: no resource-level binding names code0-demos (fail closed).
+  rc=0
+  out="$(gcloud secrets list --project "$PROJECT" --filter='name~/secrets/code0-' --format='value(name)')" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: could not list the secrets (exit ${rc}): gcloud secrets list --project ${PROJECT}" >&2
+    note "FAILED: unverified — the code0-* secrets' policies (the secret list did not answer)"; verify_failed=1
+  elif [ -z "$out" ]; then
+    note "FAILED: unverified — gcloud secrets list named no code0-* secret"; verify_failed=1
+  else
+    for name in $out; do
+      pols+=("secrets get-iam-policy ${name##*/}")
+    done
+  fi
+  for name in "${pols[@]}"; do
+    demos_member_check "$name"
+  done
 }
 
 # ---- 11. the demos service (Phase 5, B1/B2): public demos on their own origin ---------------------

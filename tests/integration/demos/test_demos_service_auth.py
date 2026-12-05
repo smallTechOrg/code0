@@ -136,12 +136,15 @@ async def test_scheduler_token_on_internal_demos_is_401_and_the_demos_token_is_2
 
 
 async def test_a_demos_token_never_authorizes_the_tick(google, client):
-    """``POST /internal/tick`` is role ``scheduler``: a demos token is never accepted there (the route
-    itself arrives in 5E; until then it does not exist at all)."""
+    """``POST /internal/tick`` is role ``scheduler``: a demos token is never accepted there — exactly 401
+    (5E: the route exists; the scheduler's own token is accepted)."""
     r = await client.post("/internal/tick",
                           headers={"Authorization": f"Bearer {google.mint(G.DEMOS_SA, AUD)}"})
-    assert r.status_code in (401, 404, 405)
-    assert r.status_code < 200 or r.status_code >= 300
+    assert r.status_code == 401
+    assert r.json()["error"]["code"] == "unauthenticated" and r.json()["error"]["message"] == "Not allowed."
+    r = await client.post("/internal/tick",
+                          headers={"Authorization": f"Bearer {google.mint(G.SCHEDULER_SA, AUD)}"})
+    assert r.status_code == 200 and r.json()["skipped"] is False
 
 
 async def test_service_refusing_the_demos_identity_gives_the_unavailable_page(google, app,

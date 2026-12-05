@@ -220,7 +220,7 @@ Design: `spec/architecture.md` → "Hardening (Phase 5)" and "Phase 5 deploy pla
 | SA `code0-scheduler@ai-agent-boilerplate0.iam.gserviceaccount.com` | **new** (step `accounts`); its only binding is `roles/run.invoker` on the `code0` service (step `scheduler`) |
 | Service `code0-demos` | **new** (step `demos`): same image, `--args demos` (`python -m code0 demos`), SA `code0-demos`, 2 vCPU / 4 GiB, min 0 / max 1 (the demo registry is in memory), concurrency 200, timeout 3600 s, gen2, cpu-boost, public. **No VPC** (`--clear-network`), **no secrets** (`--clear-secrets`); env only `CODE0_ENV`, `CODE0_INTERNAL_URL` (code0's URL), `CODE0_DEMOS_URL` (its own), the four demo limits, `CODE0_LOG_LEVEL`. URL `https://code0-demos-870371939888.us-central1.run.app` (deterministic) |
 | Service `code0` | env + `CODE0_DEMOS_URL`, `CODE0_DEMOS_SA_EMAIL`, `CODE0_SCHEDULER_SA_EMAIL`, `CODE0_JOB_TIMEOUT_S=23400` (was 86400); `--concurrency 250` (was 80); no new secret, no IAM change (`code0-run`'s existing `signBlob` signs the 300 s bundle URLs). It now **refuses to start in production without `CODE0_DEMOS_URL`** and serves no demo itself: `/apps/<id>/…` answers 307 to the demos origin |
-| Job `code0-worker` | `--task-timeout 23400s` (was 86400 s): a usage-limit pause now checkpoints and exits, so one execution needs only the 6 h active cap + 30 min |
+| Job `code0-worker` | `--task-timeout 23400s` (was 86400 s): from 5F on, a usage-limit pause checkpoints and exits, so one execution needs only the 6 h active cap + 30 min. Before 5F a pause still sleeps inside the execution, so apply the `job` and `service` steps only from an image that contains 5F |
 | Cloud Scheduler job `code0-tick` | **new** (step `scheduler`): `* * * * *` UTC, `POST <service URL>/internal/tick`, OIDC token of `code0-scheduler` with audience = the service URL, attempt deadline 300 s, `--max-retry-attempts 0` (the next minute is the retry). An existing job is updated with the same flags (`gcloud scheduler jobs update http code0-tick`) |
 
 How the two services find each other: the demos service calls `GET <CODE0_INTERNAL_URL>/internal/demos/<id>`
@@ -262,7 +262,28 @@ curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' https://code0-87037193
 gcloud projects get-iam-policy ai-agent-boilerplate0 --flatten='bindings[].members' --filter='bindings.members:serviceAccount:code0-demos@ai-agent-boilerplate0.iam.gserviceaccount.com' --format='value(bindings.role)'   # must print nothing
 gcloud run services describe code0-demos --project ai-agent-boilerplate0 --region us-central1 --format=json   # no secretKeyRef, no vpc-access / network-interfaces annotation
 gcloud scheduler jobs describe code0-tick --project ai-agent-boilerplate0 --location us-central1 --format='value(state)'   # ENABLED
+# 5E additions (read-only):
+curl -sS -o /tmp/code0_demos_probe.html -w '%{http_code}\n' https://code0-demos-870371939888.us-central1.run.app/apps/b_aaaaaaaaaa/   # 404 "no demo" page; 503 "Demos are unavailable" = code0 refused the demos token
+gcloud scheduler jobs describe code0-tick --project ai-agent-boilerplate0 --location us-central1 --format='value(status.code,lastAttemptTime)'   # warn only
+gcloud iam service-accounts get-iam-policy code0-run@ai-agent-boilerplate0.iam.gserviceaccount.com --project ai-agent-boilerplate0 --format=json   # no code0-demos member
+gcloud iam service-accounts get-iam-policy code0-worker@ai-agent-boilerplate0.iam.gserviceaccount.com --project ai-agent-boilerplate0 --format=json   # no code0-demos member
+gcloud storage buckets get-iam-policy gs://code0-builds-ai-agent-boilerplate0 --project ai-agent-boilerplate0 --format=json   # no code0-demos member
+gcloud secrets list --project ai-agent-boilerplate0 --filter='name~/secrets/code0-' --format='value(name)'   # then, for every name:
+gcloud secrets get-iam-policy <name> --project ai-agent-boilerplate0 --format=json   # no code0-demos member
 ```
+
+What the 5E checks mean:
+- **Demos → code0 end to end.** `/apps/b_aaaaaaaaaa/` on the demos origin (a valid id that never exists)
+  makes `code0-demos` mint its Google ID token and ask code0 about it. It must answer **404** with the
+  "No demo for this build" page. **503** "Demos are unavailable" is what a 401 from code0 turns into (the
+  token's signature was stripped, `CODE0_DEMOS_SA_EMAIL` or the audience is wrong); that, any other
+  answer, or no answer fails `verify`. One request per run.
+- **Tick health (warning only).** `verify` never triggers the tick (`gcloud scheduler jobs run` is a write).
+  A non-zero `status.code`, or a `lastAttemptTime` missing or older than 5 minutes, prints `WARN tick: …`
+  and leaves the exit code alone (right after the first `scheduler` apply no attempt exists yet).
+- **No resource-level binding for `code0-demos`.** It must be a member of no binding on the `code0-run`
+  and `code0-worker` service accounts, the bucket, or any `code0-*` secret. A member found, a policy that
+  cannot be read, or a secret list that cannot be read (or lists no `code0-*` secret) fails `verify`.
 
 Then the deployed e2e (`tests/e2e/test_real_build.py` with `CODE0_E2E_BASE_URL` + `CODE0_E2E_SESSION_COOKIE`)
 must show a `demo_url` on `code0-demos-870371939888.us-central1.run.app`.

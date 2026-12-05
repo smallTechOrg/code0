@@ -14,11 +14,14 @@ not generated, ``local_token()`` refuses, and it is never accepted.
 60 s leeway; ``email_verified`` true; ``email`` = the role's SA (``CODE0_DEMOS_SA_EMAIL`` for ``demos``,
 ``CODE0_SCHEDULER_SA_EMAIL`` for ``scheduler``; unset → every Google token refused, no key fetch).
 Verified keys are cached ≤ 1 h; an unknown ``kid`` triggers one refetch, at most once per 10 s per
-process. Anything else → 401 ``unauthenticated`` "Not allowed." — never saying why. Logged
+process. **5E:** when the TTL has passed and the refetch fails, the last good keys keep being served —
+stale for up to ``KEYS_MAX_STALE_S`` (24 h) past their TTL — and ``google_certs_stale`` is logged; a
+failed refetch does not reset the unknown-``kid`` throttle. Anything else → 401 ``unauthenticated`` "Not allowed." — never saying why. Logged
 ``internal_auth`` (role, decision, reason, email when verified) — never the token.
 
 ``verify_internal_caller`` is sync (spec/architecture.md → Interfaces): the key fetch is a blocking
-httpx call with a 5 s timeout, made at most once per hour (plus a rare unknown-``kid`` refetch).
+httpx call with a 5 s timeout, made at most once per hour (plus a rare unknown-``kid`` refetch). Async
+routes call it through ``run_in_threadpool`` (5E), never on the event loop.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ NOT_ALLOWED = "Not allowed."
 LOCAL_EMAIL = "local-process"
 
 KEYS_TTL_S = 3600.0            # verified keys cached ≤ 1 h
+KEYS_MAX_STALE_S = 86400.0     # 5E: …and served stale ≤ 24 h past that while every refetch fails
 UNKNOWN_KID_REFETCH_S = 10.0   # ≤ 1 refetch per 10 s for an unknown kid
 CERTS_TIMEOUT_S = 5.0
 LEEWAY_S = 60
@@ -92,9 +96,13 @@ class _KeysUnavailable(Exception):
 
 class _KeyCache:
     """Google's JWKS per certs URL (thread-safe): ``{kid: public key}``, fetched ≤ once per hour, plus
-    one refetch per unknown ``kid`` at most every ``UNKNOWN_KID_REFETCH_S``. After a failed fetch no new
-    fetch is tried for ``UNKNOWN_KID_REFETCH_S`` (the call is sync, so an outage must not block every
-    internal call for the full timeout)."""
+    one refetch per unknown ``kid`` at most every ``UNKNOWN_KID_REFETCH_S`` (whether that refetch
+    succeeded or failed). After a failed fetch no new fetch is tried for ``UNKNOWN_KID_REFETCH_S`` (the
+    call is sync, so an outage must not block every internal call for the full timeout).
+
+    5E — stale while the refetch fails: past the TTL, a failed refetch keeps serving the last good keys
+    of the same URL for up to ``KEYS_MAX_STALE_S`` after the TTL ran out (logged ``google_certs_stale``);
+    only with no good keys, or keys older than TTL + 24 h, does the failure surface (→ 401)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -132,16 +140,29 @@ class _KeyCache:
             keys[jwk["kid"]] = RSAAlgorithm.from_jwk(jwk)
         self._url, self._keys, self._fetched_at = url, keys, _clock()
 
+    def _stale_usable(self, url: str, now: float) -> bool:
+        return (self._url == url and self._fetched_at is not None and bool(self._keys)
+                and now - self._fetched_at < KEYS_TTL_S + KEYS_MAX_STALE_S)
+
     def key(self, url: str, kid: str) -> Any | None:
-        """The public key for ``kid`` (None = unknown). Raises on a failed fetch."""
+        """The public key for ``kid`` (None = unknown). Raises on a failed fetch with no usable keys."""
         with self._lock:
             now = _clock()
             if self._url != url or self._fetched_at is None or now - self._fetched_at >= KEYS_TTL_S:
-                self._fetch(url)
+                try:
+                    self._fetch(url)
+                except Exception as exc:
+                    if not self._stale_usable(url, now):
+                        raise
+                    log.warning("google_certs_stale", extra={
+                        "age_s": int(now - self._fetched_at), "error": type(exc).__name__})
             elif kid not in self._keys and (self._unknown_refetch_at is None
                                             or now - self._unknown_refetch_at >= UNKNOWN_KID_REFETCH_S):
-                self._unknown_refetch_at = now
-                self._fetch(url)
+                self._unknown_refetch_at = now   # set before the fetch: a failure keeps the throttle
+                try:
+                    self._fetch(url)
+                except Exception as exc:  # the cached keys are still fresh: the kid stays unknown
+                    log.warning("google_certs_refetch_failed", extra={"error": type(exc).__name__})
             return self._keys.get(kid)
 
 
