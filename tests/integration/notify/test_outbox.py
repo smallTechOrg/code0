@@ -146,9 +146,10 @@ def test_success_sends_exactly_one_succeeded(zer0_notify, running):
     assert outbox.sweep() == 1
     [body] = zer0_notify.bodies()
     assert body["kind"] == "succeeded" and body["title"] == "Ready: Grocery list"
-    assert body["demo_url"] == f"{PUBLIC}/apps/{b.id}/" and body["deadline_at"] is None
+    demos = "http://127.0.0.1:8002"   # Phase 5: the demo lives on the demos origin, not under PUBLIC
+    assert body["demo_url"] == f"{demos}/apps/{b.id}/" and body["deadline_at"] is None
     assert body["text"].startswith("Your build is done after 1h 12m. Open the demo: ")
-    assert body["text"].endswith(f"{PUBLIC}/apps/{b.id}/")
+    assert body["text"].endswith(f"{demos}/apps/{b.id}/")
     assert body["recipient_sub"] == user.sub
     assert [r.kind for r in rows(b.id)] == ["succeeded"]
     assert outbox.sweep() == 0 and len(zer0_notify.requests) == 1

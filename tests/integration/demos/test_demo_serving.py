@@ -1,4 +1,7 @@
-"""Slice 1E: real fixture MVPs (FastAPI/uvicorn + Flask/gunicorn) served through /apps/<id>/."""
+"""Slice 1E: real fixture MVPs (FastAPI/uvicorn + Flask/gunicorn) served through /apps/<id>/.
+
+Phase 5 (5B): served by the demos app on its own origin (``live`` / ``demos_stack``), which asks the
+service over ``GET /internal/demos/{id}`` and downloads the granted bundle."""
 
 from __future__ import annotations
 
@@ -117,83 +120,61 @@ async def test_ten_concurrent_first_hits_start_one_process(h, live, ready_build,
     assert len(spawned) == 1 and manager.start_count[b.id] == 1
 
 
-async def test_idle_reaper_stops_and_next_hit_restarts(h, monkeypatch, ready_build, make_snapshot):
+async def test_idle_reaper_stops_and_next_hit_restarts(h, monkeypatch, ready_build, make_snapshot,
+                                                       demos_stack):
     monkeypatch.setenv("CODE0_DEMO_IDLE_MIN", "0.02")  # 1.2 s
     from code0.config import reset_settings
-    from code0.main import create_app
 
     reset_settings()
-    app = create_app()
-    import httpx
+    async with demos_stack() as (client, manager, _demos):
+        b = ready_build()
+        make_snapshot("mvp_fastapi", b.id)
+        base = f"/apps/{b.id}"
+        await h.wait_served(client, f"{base}/")
+        await client.post(f"{base}/api/items", json={"text": "ephemeral"})
+        pid = manager.states[b.id].proc.popen.pid
+        demo_dir = manager.demos_dir / b.id
+        assert demo_dir.is_dir()
 
-    from code0.demos.routes import get_manager
+        deadline = time.monotonic() + 10
+        while b.id in manager.states and time.monotonic() < deadline:  # the reaper loop's tick
+            await asyncio.sleep(0.2)
+        assert b.id not in manager.states
+        assert not h.group_alive(pid)
+        assert not demo_dir.exists()  # demo data is ephemeral
 
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                     base_url="http://testserver") as client:
-            manager = get_manager(app)
-            b = ready_build()
-            make_snapshot("mvp_fastapi", b.id)
-            base = f"/apps/{b.id}"
-            await h.wait_served(client, f"{base}/")
-            await client.post(f"{base}/api/items", json={"text": "ephemeral"})
-            pid = manager.states[b.id].proc.popen.pid
-            demo_dir = manager.demos_dir / b.id
-            assert demo_dir.is_dir()
-
-            deadline = time.monotonic() + 10
-            while b.id in manager.states and time.monotonic() < deadline:  # the reaper loop's tick
-                await asyncio.sleep(0.2)
-            assert b.id not in manager.states
-            assert not h.group_alive(pid)
-            assert not demo_dir.exists()  # demo data is ephemeral
-
-            again = await client.get(f"{base}/", headers={"Accept": "text/html"})
-            assert "Starting demo" in again.text
-            await h.wait_served(client, f"{base}/")
-            assert manager.start_count[b.id] == 2
-            assert (await client.get(f"{base}/api/items")).json() == []
+        again = await client.get(f"{base}/", headers={"Accept": "text/html"})
+        assert "Starting demo" in again.text
+        await h.wait_served(client, f"{base}/")
+        assert manager.start_count[b.id] == 2
+        assert (await client.get(f"{base}/api/items")).json() == []
 
 
-async def test_lru_eviction_respects_max_running(h, monkeypatch, ready_build, make_snapshot):
+async def test_lru_eviction_respects_max_running(h, monkeypatch, ready_build, make_snapshot,
+                                                 demos_stack):
     monkeypatch.setenv("CODE0_DEMO_MAX_RUNNING", "1")
     from code0.config import reset_settings
-    from code0.main import create_app
 
     reset_settings()
-    app = create_app()
-    import httpx
-
-    from code0.demos.routes import get_manager
-
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                     base_url="http://testserver") as client:
-            manager = get_manager(app)
-            a, b = ready_build(), ready_build()
-            make_snapshot("mvp_fastapi", a.id)
-            make_snapshot("mvp_flask", b.id)
-            await h.wait_served(client, f"/apps/{a.id}/")
-            pid_a = manager.states[a.id].proc.popen.pid
-            page_b = await h.wait_served(client, f"/apps/{b.id}/")
-            assert FLASK_TEXT in page_b.text
-            assert a.id not in manager.states and not h.group_alive(pid_a)
-            assert [s.build_id for s in manager.states.values()] == [b.id]
+    async with demos_stack() as (client, manager, _demos):
+        a, b = ready_build(), ready_build()
+        make_snapshot("mvp_fastapi", a.id)
+        make_snapshot("mvp_flask", b.id)
+        await h.wait_served(client, f"/apps/{a.id}/")
+        pid_a = manager.states[a.id].proc.popen.pid
+        page_b = await h.wait_served(client, f"/apps/{b.id}/")
+        assert FLASK_TEXT in page_b.text
+        assert a.id not in manager.states and not h.group_alive(pid_a)
+        assert [s.build_id for s in manager.states.values()] == [b.id]
 
 
-async def test_app_shutdown_stops_every_demo(h, app, ready_build, make_snapshot):
-    import httpx
-
-    from code0.demos.routes import get_manager
-
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                     base_url="http://testserver") as client:
-            b = ready_build()
-            make_snapshot("mvp_flask", b.id)
-            await h.wait_served(client, f"/apps/{b.id}/")
-            pid = get_manager(app).states[b.id].proc.popen.pid
-            assert h.group_alive(pid)
+async def test_app_shutdown_stops_every_demo(h, ready_build, make_snapshot, demos_stack):
+    async with demos_stack() as (client, manager, _demos):
+        b = ready_build()
+        make_snapshot("mvp_flask", b.id)
+        await h.wait_served(client, f"/apps/{b.id}/")
+        pid = manager.states[b.id].proc.popen.pid
+        assert h.group_alive(pid)
     assert not h.group_alive(pid)
 
 

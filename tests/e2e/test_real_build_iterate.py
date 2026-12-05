@@ -164,7 +164,7 @@ def test_real_build_then_one_real_change_request(server, api_factory):
     assert final["revision"] == 2 and final["parent_build_id"] == parent
     assert final["root_build_id"] == parent
     assert final["change_request"] == word_request(word)
-    assert final["demo_url"] == f"/apps/{rev2}/"
+    assert final["demo_url"] == f"{server.demos_url}/apps/{rev2}/"   # Phase 5: absolute, demos origin
     assert [(e["id"], e["revision"]) for e in final["lineage"]] == [(parent, 1), (rev2, 2)]
     assert final["lineage"][1]["change_request"] == word_request(word)
     assert final["latest_revision_id"] == rev2
@@ -174,7 +174,7 @@ def test_real_build_then_one_real_change_request(server, api_factory):
     _assert_b3(server, rev2)
     assert log_has_claude_call(server.log_text(), "iterate"), "no claude_call kind=iterate in the logs"
 
-    with httpx.Client(base_url=server.url, timeout=30, follow_redirects=True) as client:
+    with httpx.Client(base_url=server.demos_url, timeout=30, follow_redirects=True) as client:
         got = _get_app(client, f"/apps/{rev2}/api/word")
         assert got.status_code == 200, got.text[:500]
         assert got.json() == {"word": word}, got.text[:500]

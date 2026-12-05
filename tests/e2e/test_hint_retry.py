@@ -132,7 +132,7 @@ def test_blocked_build_is_rescued_by_a_hint(server, api_factory):
     assert final["status"] == "succeeded", (
         f"{final['status']}: {final.get('failure_kind')} — {final.get('failure_reason')}\n"
         f"{final.get('output_tail') or ''}")
-    assert final["demo_url"] == f"/apps/{build_id}/"
+    assert final["demo_url"] == f"{server.demos_url}/apps/{build_id}/"   # Phase 5: absolute, demos origin
     assert [h["hint"] for h in final["hints"]] == [unlock_hint(word)]
     assert final["hints"][0]["failure_kind"] == "agent_blocked"
 
@@ -146,7 +146,7 @@ def test_blocked_build_is_rescued_by_a_hint(server, api_factory):
 
     assert log_has_claude_call(server.log_text(), "retry"), "no claude_call kind=retry in the server log"
 
-    with httpx.Client(base_url=server.url, timeout=30, follow_redirects=True) as client:
+    with httpx.Client(base_url=server.demos_url, timeout=30, follow_redirects=True) as client:
         page = _get_app(client, f"/apps/{build_id}/")
     assert page.status_code == 200, page.text[:500]
     assert "text/html" in page.headers.get("content-type", "")

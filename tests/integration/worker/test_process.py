@@ -114,7 +114,7 @@ def test_dispatcher_runs_the_real_worker_end_to_end(fake_claude, queued_build_1b
             final = h.wait_for(lambda: (d := c.get(f"/api/builds/{b.id}").json())["status"] in
                                ("succeeded", "failed", "cancelled") and d, timeout=90, interval=0.5)
         assert final["status"] == "succeeded", (final.get("failure_kind"), final.get("output_tail"))
-        assert final["demo_url"] == f"/apps/{b.id}/"
+        assert final["demo_url"] == f"http://127.0.0.1:8002/apps/{b.id}/"   # Phase 5: demos origin
         titles = [e["title"] for e in h.build_events(b.id)]
         assert "Demo ready" in titles and "Answered by Editor: Who may delete a todo? → Anyone" in titles
         row = h.build_row(b.id)

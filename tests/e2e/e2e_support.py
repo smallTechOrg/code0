@@ -81,6 +81,7 @@ class Server:
     proc: subprocess.Popen
     log_path: Path
     data_dir: Path
+    demos_url: str = ""   # Phase 5: the in-process demos server (its own origin), "" when none
 
     def log_text(self) -> str:
         text = self.log_path.read_text(errors="replace") if self.log_path.exists() else ""
@@ -91,10 +92,17 @@ class Server:
         return text
 
 
+DEMOS_PORT_OFFSET = 1000   # Phase 5: the demos server of a test server on port P listens on P + 1000
+
+
 def start_server(port: int, env_overrides: dict[str, str | None], data_dir: Path,
-                 log_path: Path, timeout: float = 60) -> Server:
-    if not port_free(port):
-        raise RuntimeError(f"port {port} is already in use — stop whatever runs there first")
+                 log_path: Path, timeout: float = 60, demos_port: int | None = None) -> Server:
+    """``python -m code0`` on ``port`` plus (Phase 5) its in-process demos server on ``demos_port``
+    (default ``port + 1000``; 0 = none) — demos live on their own origin."""
+    demos_port = port + DEMOS_PORT_OFFSET if demos_port is None else demos_port
+    for p in (port, demos_port):
+        if p and not port_free(p):
+            raise RuntimeError(f"port {p} is already in use — stop whatever runs there first")
     env = dict(os.environ)
     for key in ("FAKE_CLAUDE_RECORD", "FAKE_CLAUDE_SCENARIO", "FAKE_CLAUDE_SCENARIO_RESUME",
                 "CODE0_ZER0_ISSUER", "PYTEST_CURRENT_TEST"):
@@ -104,7 +112,9 @@ def start_server(port: int, env_overrides: dict[str, str | None], data_dir: Path
         "CODE0_PUBLIC_URL": f"http://127.0.0.1:{port}",
         "CODE0_INTERNAL_URL": f"http://127.0.0.1:{port}",
         "CODE0_DATA_DIR": str(data_dir), "CODE0_DEV_LOGIN": "1",
+        "CODE0_DEMOS_PORT": str(demos_port),
     })
+    env.pop("CODE0_DEMOS_URL", None)
     real_config = env.pop("CODE0_TEST_REAL_CLAUDE_CONFIG_DIR", "")  # undo the per-test isolation
     if real_config:
         env["CLAUDE_CONFIG_DIR"] = real_config
@@ -119,12 +129,16 @@ def start_server(port: int, env_overrides: dict[str, str | None], data_dir: Path
     proc = subprocess.Popen([sys.executable, "-m", "code0"], cwd=str(ROOT), env=env, stdout=log,
                             stderr=subprocess.STDOUT, start_new_session=True)
     log.close()
-    server = Server(f"http://127.0.0.1:{port}", proc, log_path, data_dir)
+    server = Server(f"http://127.0.0.1:{port}", proc, log_path, data_dir,
+                    f"http://127.0.0.1:{demos_port}" if demos_port else "")
 
     def healthy():
         if proc.poll() is not None:
             raise RuntimeError("server exited:\n" + server.log_text()[-3000:])
-        return httpx.get(server.url + "/healthz", timeout=2).status_code == 200
+        ok = httpx.get(server.url + "/healthz", timeout=2).status_code == 200
+        if ok and server.demos_url:
+            ok = httpx.get(server.demos_url + "/health", timeout=2).status_code == 200
+        return ok
 
     try:
         wait_for(healthy, timeout=timeout, what="server /healthz")

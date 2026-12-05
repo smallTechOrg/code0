@@ -136,7 +136,7 @@ async def test_detail_never_exposes_raw_transcript(client, sign_in, make_build):
     r = await client.get(f"/api/builds/{ok.id}", headers=v.cookie_header)
     body = r.json()
     assert body["output_tail"] is None and THINKING not in r.text and ASSISTANT_TEXT not in r.text
-    assert body["demo_url"] == f"/apps/{ok.id}/" and body["last_seq"] == 2
+    assert body["demo_url"] == f"http://127.0.0.1:8002/apps/{ok.id}/" and body["last_seq"] == 2   # Phase 5: demos origin
     assert body["timers"]["total_s"] >= 599 and body["timers"]["stages"][0]["stage"] == "spec"
     r = await client.get(f"/api/builds/{failed.id}", headers=v.cookie_header)
     assert r.json()["output_tail"] == "line 1\nline 2" and r.json()["failure_kind"] == "max_turns"

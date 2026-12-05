@@ -143,7 +143,7 @@ def test_real_iterate_on_a_seeded_existing_codebase(server, api_factory):
         f"{final.get('output_tail') or ''}")
     assert final["revision"] == 2 and final["parent_build_id"] == parent
     assert final["root_build_id"] == parent
-    assert final["demo_url"] == f"/apps/{rev2}/"
+    assert final["demo_url"] == f"{server.demos_url}/apps/{rev2}/"   # Phase 5: absolute, demos origin
     assert [e["id"] for e in final["lineage"]] == [parent, rev2]
 
     # B3: the worker had no database URL / secrets and used the service storage
@@ -166,7 +166,7 @@ def test_real_iterate_on_a_seeded_existing_codebase(server, api_factory):
                  api.get("/api/builds").text):
         assert raw_transcript_markers(body) == [], raw_transcript_markers(body)
 
-    with httpx.Client(base_url=server.url, timeout=30, follow_redirects=True) as client:
+    with httpx.Client(base_url=server.demos_url, timeout=30, follow_redirects=True) as client:
         ping = _get_app(client, f"/apps/{rev2}/api/ping")
         assert ping.status_code == 200, ping.text[:500]
         assert ping.json() == {"pong": word}, ping.text[:500]

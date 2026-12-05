@@ -80,7 +80,10 @@ def build_url(public_url: str, build_id: str) -> str:
 
 
 def demo_url(public_url: str, build_id: str) -> str:
-    return f"{public_url.rstrip('/')}/apps/{build_id}/"
+    """Phase 5: the demo lives on the demos origin (``demos.urls``), not under ``public_url``."""
+    from code0.demos import urls
+
+    return urls.demo_url(build_id)
 
 
 def absolute(public_url: str, path_or_url: str) -> str:

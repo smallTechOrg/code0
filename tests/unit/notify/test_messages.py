@@ -63,7 +63,8 @@ def test_duration(secs, expect):
 
 def test_urls():
     assert messages.build_url("https://c/", "b_1") == "https://c/b/b_1"
-    assert messages.demo_url("https://c", "b_1") == "https://c/apps/b_1/"
+    # Phase 5: the demos origin (demos.urls), whatever public URL is passed
+    assert messages.demo_url("https://c", "b_1") == "http://127.0.0.1:8002/apps/b_1/"
     assert messages.absolute("https://c/", "/apps/b_1/") == "https://c/apps/b_1/"
     assert messages.absolute("https://c/", "https://x/y") == "https://x/y"
 

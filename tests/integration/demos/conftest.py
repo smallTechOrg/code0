@@ -1,4 +1,8 @@
-"""Fixtures for slice 1E integration tests: real fixture MVP snapshots, a lifespan-running app."""
+"""Fixtures for slice 1E integration tests: real fixture MVP snapshots, a lifespan-running app.
+
+Phase 5 (5B): demos are served by the demos app (``code0.demos.app``), never the service. ``live``
+runs it through the shared ``demos_stack`` fixture (tests/conftest.py).
+"""
 
 from __future__ import annotations
 
@@ -57,14 +61,11 @@ def ready_build(make_build):
 
 
 @pytest.fixture
-async def live(app):
-    """(client, manager) with the app's lifespan running (reaper on); all demos stopped after."""
-    from code0.demos.routes import get_manager
-
-    async with app.router.lifespan_context(app):
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
-            yield c, get_manager(app)
+async def live(app, demos_stack):
+    """(demos client, manager) with the demos app's lifespan running (reaper on); all demos stopped
+    after. ``app`` is the service the demos app asks (``/internal/demos``, bundle grants)."""
+    async with demos_stack(app) as (c, manager, _demos):
+        yield c, manager
 
 
 async def wait_served(client: httpx.AsyncClient, url: str, timeout: float = 30.0,

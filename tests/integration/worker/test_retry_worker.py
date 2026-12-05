@@ -434,6 +434,6 @@ async def test_api_retry_runs_in_a_new_worker_process_to_succeeded(fake_claude, 
     calls = fake_claude.calls()
     assert len(calls) == 2 and "--resume" in calls[1]["argv"] and _hint_in_user_text(calls[1]["stdin"])
     d2 = (await client.get(f"/api/builds/{b.id}", headers=e.cookie_header)).json()
-    assert d2["status"] == "succeeded" and d2["demo_url"] == f"/apps/{b.id}/"
+    assert d2["status"] == "succeeded" and d2["demo_url"] == f"http://127.0.0.1:8002/apps/{b.id}/"  # Phase 5
     assert d2["partial_demo"] is None and d2["can_retry"] is False
     assert [x["hint"] for x in d2["hints"]] == [HINT]

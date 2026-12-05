@@ -1,12 +1,16 @@
 """On-demand demo registry (spec/capabilities/demo-serving.md → Business Rules).
 
-One ``DemoManager`` per app (``app.state.demos``), living in the service's event loop:
+One ``DemoManager`` per demos app (``app.state.demos``, ``demos/app.py``), living in its event loop.
+Phase 5 (B1/B2): the manager runs only in the demos app — on its own origin — and never touches the
+database: what to serve and the bundle credential come from a ``DemoSource`` (``demos/source.py``,
+``GET /internal/demos/{id}`` on the service).
 
 - ``lookup(build_id)`` decides what a request gets: ``running`` (proxy it), ``starting`` (the
   "Starting demo…" page / 503), or ``error`` (404/502/503 page with a log tail).
-- The first hit on a stopped demo checks ``demo_status = ready`` in Postgres and schedules ONE start
-  task (the check-and-set has no ``await`` in between, so concurrent first hits start it once).
-- Start = ``launcher.prepare`` (bundle → ``{data}/demos/<id>/`` + ``uv sync --frozen``, in a thread)
+- The first hit on a stopped demo asks the source (``bundle=1``) and schedules ONE start task (the
+  check-and-set has no ``await`` in between, so concurrent first hits start it once).
+- Start = ``launcher.prepare`` (the granted bundle via ``GrantedBundleStorage`` →
+  ``{data}/demos/<id>/`` + ``uv sync --frozen``, in a thread)
   → ``launcher.start`` on a free port → async health poll. Failures mark the demo ``broken`` for
   ``BROKEN_RETRY_S``; the next hit after that retries.
 - At most ``CODE0_DEMO_MAX_RUNNING`` demos run or start at once (starting another stops the
@@ -17,10 +21,13 @@ Phase 3 (3C, partial demos): what a build serves is a *ref* — ``None`` = ``mai
 demo of that commit (``demos.partial.demo_ref``). A demo's identity is ``(build_id, ref)``: the state
 records its ref and extracts to ``{data}/demos/<id>`` (main) or ``{data}/demos/<id>@<sha>`` (partial).
 There is still at most one demo per build (one ``/apps/<id>/``), so ``states`` stays keyed by build id.
-A running or broken PARTIAL demo re-asks ``demo_ref`` at most every ``ref_recheck_s``; when the wanted
-ref differs (the retried build succeeded → ``main``, failed again → a newer gated commit, or no demo any
-more) the old process is stopped and the next hit starts the new ref. A ``main`` demo never changes ref
-(a succeeded build is terminal), so it costs no extra query.
+A running or broken PARTIAL demo re-asks the source (``bundle=0``) at most every ``ref_recheck_s``;
+when the wanted ref differs (the retried build succeeded → ``main``, failed again → a newer gated
+commit, or no demo any more) the old process is stopped and the next hit starts the new ref. A ``main`` demo never changes ref
+(a succeeded build is terminal), so it costs no extra call.
+
+Without a source (unit tests, Phase 1/2 callers) a sync ``want_ref``/``is_ready`` callable and a
+``storage`` stand in for it.
 """
 
 from __future__ import annotations
@@ -37,6 +44,7 @@ import httpx
 
 from code0.demos import launcher
 from code0.demos.manifest import Manifest
+from code0.demos.source import DemoSource, DemoSourceError, DemoTarget, GrantedBundleStorage
 from code0.logging import get_logger
 from code0.storage.base import Storage
 
@@ -45,6 +53,7 @@ log = get_logger("code0.demos")
 BROKEN_RETRY_S = 300.0
 START_TIMEOUT_S = 60.0
 REF_RECHECK_S = 2.0
+UNAVAILABLE = "Demos are unavailable right now"
 
 Ref = str | None | Literal[False]   # None = main, sha = partial commit, False = no demo
 
@@ -63,6 +72,7 @@ class DemoState:
     broken_until: float = 0.0
     task: asyncio.Task | None = None
     ref_checked: float = field(default_factory=time.monotonic)
+    target: DemoTarget | None = None   # what the source answered for this start (bundle grant)
 
     @property
     def port(self) -> int | None:
@@ -78,33 +88,27 @@ class Lookup:
     log_tail: str = ""
 
 
-def db_demo_ref(build_id: str) -> Ref:
-    """What ``/apps/<build_id>/`` should serve right now (``demos.partial.demo_ref``)."""
-    from code0.db.engine import session_scope
-    from code0.db.models import Build
-    from code0.demos import partial
-
-    with session_scope() as s:
-        build = s.get(Build, build_id)
-        return False if build is None else partial.demo_ref(s, build)
-
-
 def demo_dir_name(build_id: str, ref: str | None) -> str:
     return build_id if ref is None else f"{build_id}@{ref}"
 
 
 class DemoManager:
-    def __init__(self, *, demos_dir: Path, storage: Storage, max_running: int, idle_s: float,
+    def __init__(self, *, demos_dir: Path, max_running: int, idle_s: float,
+                 storage: Storage | None = None,
+                 source: DemoSource | None = None,
                  is_ready: Callable[[str], bool] | None = None,
                  want_ref: Callable[[str], Ref] | None = None,
                  ref_recheck_s: float = REF_RECHECK_S):
         self.demos_dir = Path(demos_dir)
         self.storage = storage
+        self.source = source
         self.max_running = max_running
         self.idle_s = idle_s
-        if want_ref is None:
+        if want_ref is None and is_ready is not None:
             # ``is_ready`` (Phase 1/2 callers and tests): ready → main, else no demo
-            want_ref = db_demo_ref if is_ready is None else (lambda b: None if is_ready(b) else False)
+            want_ref = lambda b: None if is_ready(b) else False  # noqa: E731
+        if want_ref is None and source is None:
+            raise ValueError("DemoManager needs a source (or a want_ref for tests)")
         self.want_ref = want_ref
         self.ref_recheck_s = ref_recheck_s
         self.states: dict[str, DemoState] = {}
@@ -129,6 +133,19 @@ class DemoManager:
     def dir_for(self, st: DemoState) -> Path:
         return self.demos_dir / demo_dir_name(st.build_id, st.ref)
 
+    async def _want(self, build_id: str, *, with_bundle: bool) -> tuple[Ref, DemoTarget | None]:
+        """What to serve: through the source (raises ``DemoSourceError``), else ``want_ref``."""
+        if self.source is not None:
+            target = await self.source.resolve(build_id, with_bundle=with_bundle)
+            return (False, None) if target is None else (target.ref, target)
+        return await asyncio.to_thread(self.want_ref, build_id), None
+
+    def _storage_for(self, st: DemoState) -> Storage | None:
+        if st.target is not None and st.target.bundle is not None:
+            return GrantedBundleStorage(st.target,
+                                        transport=getattr(self.source, "bundle_transport", None))
+        return self.storage
+
     async def _ref_changed(self, st: DemoState) -> bool:
         """For a running/broken partial demo: re-ask what to serve (rate-limited). On a change the
         old demo is stopped (and forgotten) and True is returned."""
@@ -137,7 +154,10 @@ class DemoManager:
                 now - st.ref_checked < self.ref_recheck_s:
             return False
         st.ref_checked = now   # set before the await: concurrent hits re-check once
-        want = await asyncio.to_thread(self.want_ref, st.build_id)
+        try:
+            want, _ = await self._want(st.build_id, with_bundle=False)
+        except DemoSourceError:
+            return False       # the service can't be asked right now: keep serving what runs
         if want is not False and want == st.ref:
             return False
         if self.states.get(st.build_id) is not st or st.status not in ("running", "broken"):
@@ -165,7 +185,10 @@ class DemoManager:
                 return Lookup("error", st, st.error_status, st.error_reason, st.error_tail)
         if self._closed:
             return Lookup("error", None, 503, "code0 is shutting down")
-        want = await asyncio.to_thread(self.want_ref, build_id)
+        try:
+            want, target = await self._want(build_id, with_bundle=True)
+        except DemoSourceError:
+            return Lookup("error", None, 503, UNAVAILABLE)
         if want is False:
             return Lookup("error", None, 404, "No demo for this build")
         # No await between this re-check and the insert: concurrent first hits start once.
@@ -173,7 +196,7 @@ class DemoManager:
         if st is not None and st.status in ("starting", "running", "stopping"):
             st.last_hit = time.monotonic()
             return Lookup("running" if st.status == "running" else "starting", st)
-        st = DemoState(build_id=build_id, ref=want)
+        st = DemoState(build_id=build_id, ref=want, target=target)
         self.states[build_id] = st
         self.start_count[build_id] = self.start_count.get(build_id, 0) + 1
         st.task = asyncio.create_task(self._start(st), name=f"demo-start-{build_id}")
@@ -215,10 +238,11 @@ class DemoManager:
         dest = self.dir_for(st)
         try:
             await self._evict_for(st)
+            storage = self._storage_for(st)
             if st.ref is None:
-                manifest = await asyncio.to_thread(launcher.prepare, st.build_id, self.storage, dest)
+                manifest = await asyncio.to_thread(launcher.prepare, st.build_id, storage, dest)
             else:
-                manifest = await asyncio.to_thread(launcher.prepare, st.build_id, self.storage, dest,
+                manifest = await asyncio.to_thread(launcher.prepare, st.build_id, storage, dest,
                                                    ref=st.ref)
             if self._closed or self.states.get(st.build_id) is not st:
                 return self._cleanup_dir(dest)

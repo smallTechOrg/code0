@@ -181,21 +181,22 @@ def partial_failed_build(fake_claude, make_build, monkeypatch, tmp_path):
     return load(b.id), shas[0], shas[1]
 
 
-async def test_failed_build_serves_its_last_gated_commit(h, live, sign_in, partial_failed_build):
-    client, manager = live
+async def test_failed_build_serves_its_last_gated_commit(h, live, client, sign_in, partial_failed_build):
+    demos, manager = live          # Phase 5: the demos app; ``client`` = the service (API)
     b, sha_a, sha_b = partial_failed_build
     assert (b.status, b.failure_kind, b.demo_status) == ("failed", "agent_blocked", "none")
     assert sha_a != sha_b
 
+    url = f"http://127.0.0.1:8002/apps/{b.id}/"   # absolute, on the demos origin
     viewer = sign_in("viewer")
     detail = (await client.get(f"/api/builds/{b.id}", headers=viewer.cookie_header)).json()
-    assert detail["partial_demo"] == {"url": f"/apps/{b.id}/", "sha": sha_a,
+    assert detail["partial_demo"] == {"url": url, "sha": sha_a,
                                       "subject": "phase-1: grocery list MVP"}
-    assert detail["partial_demo_url"] == f"/apps/{b.id}/"
+    assert detail["partial_demo_url"] == url
     [row] = (await client.get("/api/builds", headers=viewer.cookie_header)).json()["builds"]
-    assert row["partial_demo_url"] == f"/apps/{b.id}/"
+    assert row["partial_demo_url"] == url
 
-    page = await h.wait_served(client, f"/apps/{b.id}/", timeout=60)
+    page = await h.wait_served(demos, f"/apps/{b.id}/", timeout=60)
     assert page.status_code == 200, page.text
     assert FASTAPI_TEXT in page.text                       # commit A, not the broken main (B)
     st = manager.states[b.id]
@@ -258,9 +259,10 @@ async def test_partial_demo_stays_while_retrying_then_main_replaces_it(h, live, 
         assert partial.describe(s, s.get(Build, b.id)) is None
 
 
-async def test_failed_build_without_a_gated_commit_has_no_demo(live, make_build, make_snapshot,
+async def test_failed_build_without_a_gated_commit_has_no_demo(live, client, make_build, make_snapshot,
                                                                sign_in):
-    client, manager = live
+    demos, manager = live
+    api, client = client, demos
     b = make_build(status="failed", failure_kind="crashed", failure_reason="x")
     repo = make_snapshot("mvp_fastapi", b.id)
     sha = git(repo, "rev-parse", "--short=7", "HEAD")
@@ -269,7 +271,7 @@ async def test_failed_build_without_a_gated_commit_has_no_demo(live, make_build,
     assert r.status_code == 404 and "No demo for this build" in r.text
     assert b.id not in manager.states
     viewer = sign_in("viewer")
-    detail = (await client.get(f"/api/builds/{b.id}", headers=viewer.cookie_header)).json()
+    detail = (await api.get(f"/api/builds/{b.id}", headers=viewer.cookie_header)).json()
     assert detail["partial_demo"] is None and detail["partial_demo_url"] is None
 
 

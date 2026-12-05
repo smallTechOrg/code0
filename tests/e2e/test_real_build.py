@@ -27,6 +27,7 @@ import os
 import re
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -194,7 +195,15 @@ def test_real_todo_build_end_to_end(server, api_factory):
         f"{build['status']}: {build.get('failure_kind')} — {build.get('failure_reason')}\n"
         f"{build.get('output_tail') or ''}")
     assert build["brief"], "the intake produced a brief"
-    assert build["demo_url"] == f"/apps/{build_id}/"
+    # Phase 5 (B1): the demo lives on its own origin; demo_url is absolute there
+    demo_url = build["demo_url"]
+    demo = urlsplit(demo_url)
+    base = urlsplit(server.url)
+    assert demo.scheme in ("http", "https") and demo.path == f"/apps/{build_id}/", demo_url
+    assert (demo.scheme, demo.hostname, demo.port) != (base.scheme, base.hostname, base.port), demo_url
+    if not BASE_URL:
+        assert demo_url == f"{server.demos_url}/apps/{build_id}/"
+    demos_base = f"{demo.scheme}://{demo.netloc}"
 
     events = _events(api, build_id)
     kinds = [e["kind"] for e in events]
@@ -207,13 +216,18 @@ def test_real_todo_build_end_to_end(server, api_factory):
     for marker in RAW_MARKERS:
         assert marker not in body, marker
 
+    # an old link on code0's origin redirects (307, no redirect following) to demo_url
+    moved = httpx.get(f"{server.url}/apps/{build_id}/", follow_redirects=False, timeout=30)
+    assert moved.status_code == 307 and moved.headers["location"] == demo_url, moved.headers
+
     prefix = f"/apps/{build_id}/"
-    with httpx.Client(base_url=server.url, timeout=30, follow_redirects=True) as client:
+    with httpx.Client(base_url=demos_base, timeout=30, follow_redirects=True) as client:
         page = _get_app(client, prefix)
         assert page.status_code == 200, page.text[:500]
         assert "text/html" in page.headers.get("content-type", "")
+        assert "sandbox" in page.headers.get("content-security-policy", ""), page.headers
         url, marker = _round_trip(client, prefix, page.text)
-        print(f"  MVP round-trip via {url}: {marker!r} listed back")
+        print(f"  MVP round-trip via {demos_base}{url}: {marker!r} listed back")
 
     # Phase 1 gate step 6: structured logs for the run (local server only)
     log = server.log_text()
@@ -223,3 +237,9 @@ def test_real_todo_build_end_to_end(server, api_factory):
         return
     for event in ("request", "claude_call", "highlight"):
         assert re.search(rf'"event":\s*"{event}"', log), f"no event={event} log line"
+    # Phase 5: the demos server asked the service what to serve, and started the demo
+    assert re.search(rf'"path":\s*"/internal/demos/{build_id}",\s*"status":\s*200', log), \
+        "no /internal/demos request answered 200"
+    assert re.search(rf'"event":\s*"demo".*"build_id":\s*"{build_id}".*"action":\s*"started"', log) \
+        or re.search(rf'"event":\s*"demo".*"action":\s*"started".*"build_id":\s*"{build_id}"', log), \
+        "no demo action=started line"

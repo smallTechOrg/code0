@@ -88,7 +88,7 @@ def test_happy_build_succeeds_with_verified_demo(fake_claude, running_build, liv
     with httpx.Client(base_url=live.url, headers=editor.cookie_header, timeout=15) as c:
         detail = c.get(f"/api/builds/{b.id}")
         assert detail.status_code == 200
-        assert detail.json()["status"] == "succeeded" and detail.json()["demo_url"] == f"/apps/{b.id}/"
+        assert detail.json()["status"] == "succeeded" and detail.json()["demo_url"] == f"http://127.0.0.1:8002/apps/{b.id}/"  # Phase 5
         sse = c.get(f"/api/builds/{b.id}/events", headers={"Accept": "text/event-stream"})
     for body in (detail.text, sse.text):
         for marker in PRIVATE:

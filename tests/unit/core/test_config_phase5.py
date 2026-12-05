@@ -265,7 +265,8 @@ def test_middleware_order_log_guard_nudge_bodycap():
                      BodySizeLimitMiddleware]
 
 
-async def test_stub_middlewares_pass_requests_through():
+async def test_origin_guard_refuses_cross_site_and_the_nudge_stub_passes_through():
+    """5B made the origin guard real (tests/unit/core/test_origin_guard.py has the full table)."""
     import httpx
 
     from code0.main import create_app
@@ -273,7 +274,8 @@ async def test_stub_middlewares_pass_requests_through():
     app = create_app()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
         r = await c.get("/api/me", headers={"Sec-Fetch-Site": "cross-site", "Origin": "null"})
-        assert r.status_code == 401   # unauthenticated, not refused by the (stub) guard
+        assert r.status_code == 403 and r.json()["error"]["code"] == "forbidden"
+        assert (await c.get("/api/me")).status_code == 401      # a server call: not refused
         assert (await c.post("/internal/tick")).status_code in (404, 405)   # no route until 5E
 
 

@@ -207,7 +207,8 @@ async def test_partial_demo_stays_described_while_retrying(client, sign_in, make
     r = await _post(client, e, b.id, {"hint": "use the normal stack"})
     d = r.json()
     assert d["status"] == "queued" and d["demo_url"] is None
-    assert d["partial_demo"]["sha"] == SHA_A and d["partial_demo_url"] == f"/apps/{b.id}/"
+    # Phase 5: absolute on the demos origin
+    assert d["partial_demo"]["sha"] == SHA_A and d["partial_demo_url"] == f"http://127.0.0.1:8002/apps/{b.id}/"
     assert _row(b.id).demo_status != "ready"
 
 
@@ -301,18 +302,17 @@ async def _wait_served(client, url: str, timeout: float = 60.0):
 
 
 @pytest.fixture
-async def demo_manager(app):
-    """The app's demo manager (no lifespan → no dispatcher picks the queued build up); every demo it
-    started is stopped afterwards."""
-    from code0.demos.routes import get_manager
-
-    manager = get_manager(app)
-    yield manager
-    await manager.close()
+async def demo_manager(app, demos_stack):
+    """(demos client, manager): the demos app (Phase 5: demos are served on their own origin) asking
+    the service ``app`` (no service lifespan → no dispatcher picks the queued build up); every demo
+    it started is stopped afterwards."""
+    async with demos_stack(app) as (demos, manager, _demos_app):
+        yield demos, manager
 
 
 async def test_partial_demo_page_is_served_while_the_retried_build_is_queued(
         client, sign_in, make_build, demo_manager, tmp_path):
+    demos, demo_manager = demo_manager
     from code0.storage import bundle_key, get_storage
 
     e = sign_in("editor")
@@ -342,7 +342,7 @@ async def test_partial_demo_page_is_served_while_the_retried_build_is_queued(
     assert r.json()["status"] == "queued" and r.json()["partial_demo"]["sha"] == sha_a
     assert _row(b.id).status == "queued" and _row(b.id).retry_count == 1
 
-    page = await _wait_served(client, f"/apps/{b.id}/")
+    page = await _wait_served(demos, f"/apps/{b.id}/")
     assert page.status_code == 200, page.text
     assert FASTAPI_TEXT in page.text                          # commit A, not the broken main (B)
     st = demo_manager.states[b.id]

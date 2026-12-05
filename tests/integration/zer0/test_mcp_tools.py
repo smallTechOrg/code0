@@ -224,7 +224,8 @@ async def test_list_builds_newest_first_with_the_spec_fields(zer0, signer, make_
     assert [b["id"] for b in builds] == [new.id, old.id]
     assert set(builds[0]) == {"id", "title", "status", "stage", "revision", "created_by",
                               "created_at", "url", "demo_url"}
-    assert builds[1]["demo_url"] == f"{BASE}/apps/{old.id}/" and builds[0]["demo_url"] is None
+    # Phase 5: demo URLs are on the demos origin (default local demos server), not under BASE
+    assert builds[1]["demo_url"] == f"http://127.0.0.1:8002/apps/{old.id}/" and builds[0]["demo_url"] is None
     assert builds[0]["url"] == f"{BASE}/b/{new.id}"
     assert builds[0]["created_by"] == "Ana" and builds[0]["revision"] == 1
     assert builds[0]["created_at"].endswith("+00:00")

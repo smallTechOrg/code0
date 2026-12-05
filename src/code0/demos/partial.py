@@ -107,7 +107,10 @@ def partial_eligible(build: Build) -> bool:
 
 
 def demo_url(build_id: str) -> str:
-    return f"/apps/{build_id}/"
+    """The partial demo's URL — absolute on the demos origin (Phase 5, ``demos.urls``)."""
+    from code0.demos import urls
+
+    return urls.demo_url(build_id)
 
 
 def describe(session: Session, build: Build) -> dict | None:
