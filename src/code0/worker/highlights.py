@@ -127,7 +127,11 @@ def _short(text: str, limit: int) -> str:
 
 
 # a ``KEY=VALUE`` word (shell assignment or argument; the value may be quoted) and URL userinfo
-ASSIGNMENT_RE = re.compile(r"""(?:(?<=\s)|^)[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S)*""")
+# — also right after a shell operator (``cd x&&K=v``, ``a|K=v``, ``(K=v``); the value runs through quotes,
+# ``\.`` escapes and ``$(…)`` substitutions up to whitespace or an operator (round 2 audit).
+ASSIGNMENT_RE = re.compile(
+    r"""(?:(?<=[\s;&|(])|^)[A-Za-z_][A-Za-z0-9_]*="""
+    r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|\$\((?:"[^"]*"|'[^']*'|\([^()]*\)|[^()])*\)|[^\s;&|()\\])*""")
 URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]*@")
 
 

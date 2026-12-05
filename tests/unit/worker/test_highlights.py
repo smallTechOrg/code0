@@ -228,6 +228,20 @@ def test_redact_command_strips_assignments_and_url_userinfo(command, shown):
         assert secret not in redact_command(command)
 
 
+@pytest.mark.parametrize("command, shown, secret", [
+    ("cd x&&SECRET=y pytest", "cd x&& pytest", "SECRET=y"),
+    ("pytest|A=b", "pytest|", "A=b"),
+    ("TOKEN=abc\\ def pytest", "pytest", "def"),
+    ("A=$(cat s) pytest", "pytest", "cat s"),
+    ("(K=v1;L=v2 uv run pytest)", "(; uv run pytest)", "v1"),
+    ("B=$(printf '%s' \"x y\") pytest -q", "pytest -q", "printf"),
+])
+def test_redact_command_catches_assignments_glued_to_operators(command, shown, secret):
+    """Round 2 audit (4): an assignment right after ``;&|(``, a ``\\ `` escape or a ``$(…)`` value."""
+    out = redact_command(command)
+    assert out == shown and secret not in out
+
+
 def test_gate_detail_command_is_redacted():
     ex = Extractor()
     ex.feed(tool_use("Bash", {"command": "FOO_URL=postgres://u:pw@db/app uv run pytest -q"}, "g"))
