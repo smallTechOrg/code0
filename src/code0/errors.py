@@ -7,7 +7,6 @@ trace in a response.
 
 from __future__ import annotations
 
-import html
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -81,18 +80,22 @@ def _wants_html(request: Request) -> bool:
 
 
 def error_page(status: int, message: str) -> HTMLResponse:
-    body = (
-        "<!doctype html><html><head><meta charset=utf-8><title>code0</title></head>"
-        f"<body><h1>code0</h1><p>{html.escape(message)}</p><p><a href=\"/\">Back to code0</a></p>"
-        "</body></html>"
-    )
-    return HTMLResponse(body, status_code=status)
+    """The styled HTML error page (spec/ui.md → States & errors); the message is escaped."""
+    from code0.web.pages import error_page as styled  # lazy: the web package is a leaf
+
+    return styled(status, message)
+
+
+def not_found_page() -> HTMLResponse:
+    from code0.web.pages import not_found_page as page
+
+    return page()
 
 
 def _respond(request: Request, status: int, code: str, message: str,
              detail: dict[str, Any] | None = None, headers: dict[str, str] | None = None):
     if _wants_html(request):
-        return error_page(status, message)
+        return not_found_page() if status == 404 else error_page(status, message)
     return JSONResponse(envelope(code, message, detail), status_code=status, headers=headers)
 
 

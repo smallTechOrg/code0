@@ -11,6 +11,10 @@ Signed-out requests to ``/``, ``/b/{id}`` and ``/settings`` get a 302 to ``/logi
 
 Phase 4 (slice 4G): ``/settings`` (tenant settings: the team's Claude login) is admin-only — a signed-in
 viewer/editor gets a plain 403 HTML page "Only code0 admins can change settings".
+
+UI polish round 1: every page links its assets as ``/static/<file>?v=<asset version>`` (``pages.render``);
+``/static`` answers ``Cache-Control: public, max-age=31536000, immutable`` for a versioned request and
+``no-cache`` otherwise; ``/favicon.ico`` serves ``static/favicon.svg``.
 """
 
 from __future__ import annotations
@@ -19,23 +23,39 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, FastAPI, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from starlette.types import Scope
 
 from code0.auth.oidc import is_configured
 from code0.auth.sessions import current_user
 from code0.db.models import Role
 from code0.config import get_settings
+from code0.web import pages
+from code0.web.pages import NO_STORE, STATIC_DIR
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
-NO_STORE = {"Cache-Control": "no-store"}
+IMMUTABLE = "public, max-age=31536000, immutable"
+REVALIDATE = "no-cache"
 
 router = APIRouter()
 
 
+class VersionedStatic(StaticFiles):
+    """``/static``: a year-long immutable cache for ``?v=`` requests (the pages always link those),
+    revalidate-every-time otherwise (ETag/Last-Modified still make that cheap)."""
+
+    async def get_response(self, path: str, scope: Scope):
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            query = scope.get("query_string", b"") or b""
+            versioned = any(part.startswith(b"v=") and len(part) > 2 for part in query.split(b"&"))
+            response.headers["Cache-Control"] = IMMUTABLE if versioned else REVALIDATE
+        return response
+
+
 def setup(app: FastAPI) -> None:
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    app.mount("/static", VersionedStatic(directory=STATIC_DIR), name="static")
 
 
 def start(app: FastAPI) -> None:
@@ -47,7 +67,7 @@ def stop(app: FastAPI) -> None:
 
 
 def _page(name: str) -> str:
-    return (STATIC_DIR / name).read_text(encoding="utf-8")
+    return pages.render(name)
 
 
 async def _signed_in(request: Request) -> bool:
@@ -76,6 +96,12 @@ def render_home() -> str:
     default = answer_timeout_default_label(get_settings().answer_timeout_min)
     return _page("index.html").replace('data-answer-timeout-default="30"',
                                        f'data-answer-timeout-default="{default}"', 1)
+
+
+@router.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml",
+                        headers={"Cache-Control": "public, max-age=86400"})
 
 
 @router.get("/login", response_class=HTMLResponse)
@@ -115,5 +141,5 @@ async def build_page(build_id: str, request: Request):
 
 
 __all__ = ["router", "setup", "start", "stop", "render_login", "render_home", "render_settings_forbidden",
-           "FORBIDDEN_SETTINGS",
+           "FORBIDDEN_SETTINGS", "VersionedStatic",
            "answer_timeout_default_label"]
