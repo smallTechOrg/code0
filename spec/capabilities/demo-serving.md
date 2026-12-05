@@ -1,7 +1,7 @@
 # Capability: Demo serving
 
 ## What It Does
-Serves each finished MVP publicly at `/apps/<build_id>/`, starting it on demand from its stored repo snapshot and stopping it when idle.
+Serves each finished MVP publicly at `/apps/<build_id>/` on code0's separate demos origin (Phase 5), starting it on demand from its stored repo snapshot and stopping it when idle.
 
 ## Inputs
 | Input | Type | Source | Required |
@@ -21,11 +21,15 @@ Serves each finished MVP publicly at `/apps/<build_id>/`, starting it on demand 
 ## External Calls
 | System | Operation | On Failure |
 |---|---|---|
-| Storage | fetch bundle | 404 page "No demo for this build" |
+| code0 service (Phase 5) | ask what to serve + a short-lived bundle link (`GET /internal/demos/<id>`) | 404 page "No demo for this build"; service unreachable → 503 page "Demos are unavailable right now" |
+| Storage | fetch bundle (through that link) | 404 page "No demo for this build" |
 | Dependency install for the MVP (isolated per demo) | install from the MVP's lockfile | 503 page with the last 20 lines of install output; state `broken` for 5 min, then retried on next hit |
 | MVP process | start on a free local port with its base path set; health probe | 502 page "The demo failed to start" + last 20 log lines |
 
 ## Business Rules
+- (Phase 5) Demos live on their own origin (`CODE0_DEMOS_URL`), never on code0's: a demo page's scripts cannot use the viewer's code0 session. `/apps/<id>/` on code0's origin redirects there. Every demo response carries a sandbox Content-Security-Policy. In the cloud demos run in a separate service that holds no secrets and whose identity has no permissions.
+- (Phase 5) At most `CODE0_DEMO_MAX_RUNNING` demos are being prepared at once; further first hits wait (they see "Starting demo…"); one network may start at most `CODE0_DEMO_FIRST_HITS_PER_MIN` demos per minute; more than `CODE0_DEMO_MAX_QUEUED` waiting starts → "Demos are busy right now".
+- (Phase 5) The MVP's web server comes from its own lockfile; nothing is downloaded at start (older MVPs without it use a pinned server version).
 - Public: no sign-in, no code0 cookies forwarded to the MVP (the `code0_session` cookie is stripped from proxied requests).
 - Only builds with `demo_status = ready` are served (their `main`); others get the 404 page — except (Phase 3) a failed or being-retried build with a gated commit, which serves that commit as a **partial demo** (spec/data.md → "Partial demo"). A running demo is replaced when the commit to serve changes (e.g. the retried build succeeded).
 - (Phase 4) Each revision of a lineage is its own build and is served at its own `/apps/<revision id>/`; serving one never touches another.
@@ -47,3 +51,6 @@ Serves each finished MVP publicly at `/apps/<build_id>/`, starting it on demand 
 - [ ] A build without `demo_status = ready` returns 404 with the plain page; a manifest pointing at a missing module returns 502 with the log tail.
 - [ ] The proxied request never contains the `code0_session` cookie.
 - [ ] (Phase 3) A failed build whose events hold `gate_pass` → `commit A` → `commit B` serves commit A's page text at `/apps/<id>/`; after the build becomes `succeeded` the next request serves `main`.
+- [ ] (Phase 5) A signed-in viewer opening the `mvp_spy` fixture demo: the page's origin differs from code0's, its attempts to read code0's `/api/me` get no session (no CSRF token reaches the page), and the response carries `Content-Security-Policy: sandbox …`.
+- [ ] (Phase 5) `GET <code0>/apps/<id>/` answers 307 to `<CODE0_DEMOS_URL>/apps/<id>/`.
+- [ ] (Phase 5) With `max_running=1` and a prepare that blocks, 10 concurrent first hits on 10 builds (per-IP limit raised for the test) run exactly one prepare at a time and all get "Starting…"; with the default limit, the 7th new start from one IP within a minute gets 429.

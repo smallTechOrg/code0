@@ -27,20 +27,21 @@ Signs a person in through Zer0 (OIDC authorization code + PKCE, client `code0`) 
 | Zer0 token endpoint | POST code exchange, `client_secret_basic` | sign-in refused ("Sign-in expired, try again"); logged |
 
 ## Business Rules
-- Implements `zer0/spec/identity.md` section B exactly: `scope=openid email profile`, `state`, `nonce`, PKCE S256, `tenant=<CODE0_ZER0_TENANT>`; verify RS256 signature, `iss`, `aud == "code0"`, `exp`/`iat` with 60 s skew, `typ == "zer0-identity"`, `nonce`, `tenant == CODE0_ZER0_TENANT`.
+- Implements `zer0/spec/identity.md` section B exactly: `scope=openid email profile`, `state`, `nonce`, PKCE S256, `tenant=<CODE0_ZER0_TENANT>`; verify RS256 signature, `iss`, `aud == "code0"` (Phase 5, L1: strictly the string — a list containing `code0` is refused — and an `azp`, when present, must be `code0`), `exp`/`iat` with 60 s skew, `typ == "zer0-identity"`, `nonce`, `tenant == CODE0_ZER0_TENANT`.
 - `roles` is a one-element list; compare with order `viewer < editor < admin`. A token with no `code0` role is refused.
 - Users are keyed on (`tenant`, `sub`) only; email is display data, never a join key.
 - Read endpoints need `viewer`+; starting builds, answering questions and cancelling need `editor`+; tenant settings (later) need `admin`.
-- Role is captured at sign-in and stored on the session; it refreshes at next sign-in. Session lifetime 7 days; logout ends the code0 session only.
+- Role is captured at sign-in and stored on the session; it refreshes at next sign-in. Session lifetime 7 days (Phase 5, M4: **12 hours**, so a role change in Zer0 reaches code0 within 12 h; expired sessions are deleted); logout ends the code0 session only.
+- (Phase 5) Browser API calls coming from another site (e.g. a demo page) are refused, whatever cookies they carry.
 - Dev login exists only when `CODE0_DEV_LOGIN=1` AND `CODE0_ENV=local`; the app refuses to start if `CODE0_DEV_LOGIN=1` with any other environment. The dev login page is labelled "DEV SIGN-IN — local only".
 - When `CODE0_ZER0_ISSUER` is unset and dev login is off, the login page says "Sign-in is not configured" (no bypass).
 - Tokens are never logged; log `sub`, `tenant`, `decision`.
 - State-changing requests from the browser carry the session's CSRF token in header `X-CSRF-Token`.
-- Demo paths `/apps/*` and `/healthz` need no session.
+- Demo paths `/apps/*` and `/healthz` need no session (Phase 5: `/apps/*` on code0's origin only redirects to the demos origin).
 
 ## Success Criteria
 - [ ] Against a fake issuer (local RSA key, served discovery + JWKS): a valid flow creates a user + session and redirects to `/`.
-- [ ] Refused with a plain reason: wrong `aud`, wrong `iss`, expired, bad signature, wrong `tenant`, missing role, `state` mismatch, `nonce` mismatch, code-exchange 4xx.
+- [ ] Refused with a plain reason: wrong `aud` (incl. `["code0", "other"]`, Phase 5), wrong `iss`, expired, bad signature, wrong `tenant`, missing role, `state` mismatch, `nonce` mismatch, code-exchange 4xx.
 - [ ] Unknown `kid` triggers exactly one JWKS refetch, after which a token signed by the new key verifies.
 - [ ] The PKCE `code_verifier` sent to the token endpoint hashes (S256) to the `code_challenge` sent to authorize.
 - [ ] A `viewer` session gets 403 `forbidden` on `POST /api/builds`; an `editor` gets 201.

@@ -24,7 +24,7 @@ Lets an editor rescue a failed build with a short hint: the same build goes back
 | Storage | restore bundle + session snapshot | missing → fresh workspace / fresh session |
 
 ## Business Rules
-- Only `failed` builds; at most `CODE0_MAX_RETRIES` (3) retries per build; editors only.
+- Only `failed` builds; at most `CODE0_MAX_RETRIES` (3) retries per build; editors only. (Phase 5) Only the latest revision of a project can be retried — retrying an older one would fork its history ("Retry the latest revision: <id>").
 - The build keeps its id, page, demo URL, timeline and commits; the retry goes to the back of the tenant's queue.
 - The active-time cap restarts for each attempt; total time keeps counting.
 - The hint is the person's guidance: it wins over the brief where they conflict but never over code0's binding rules.

@@ -6,7 +6,8 @@ code0 is smallTech's build agent, part of the Zer0 product line. A smallTech tea
 their Zer0 identity, types an idea into a web page, answers a short friendly Q&A ("intake"), and walks
 away. code0 then builds a working MVP of the idea autonomously — driving the `claude` CLI headless,
 authenticated with the tenant owner's Claude Pro subscription and guided by the zero-shot-harness build
-doctrine — and serves the finished MVP as a public demo link at `/apps/<build_id>/`.
+doctrine — and serves the finished MVP as a public demo link at `/apps/<build_id>/` (from Phase 5 on a
+separate demos origin, `CODE0_DEMOS_URL`).
 
 While a build runs, the person sees **key highlights only** (stage milestones, slices, gate pass/fail,
 commits, "needs you" question cards), a total timer and per-stage timers, and the Claude usage-limit
@@ -20,7 +21,7 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 | teammate watching | `viewer` | see the build list, timelines, timers, demo links; cannot start or answer |
 | code0 admin | `admin` | everything an editor can, plus tenant settings (the team's Claude login, Phase 4) |
 | Zer0 (on behalf of a Slack user) | the Slack user's role, sent as `X-Zer0-Identity` | list/get builds (`viewer`), start a build (`editor`) — Phase 4 |
-| anyone with the link | none | open a finished demo at `/apps/<build_id>/` (public, no sign-in) |
+| anyone with the link | none | open a finished demo at `/apps/<build_id>/` (public, no sign-in; Phase 5: on the demos origin, where a demo page can never act with a visitor's code0 session) |
 
 ## Success Criteria (product level)
 
@@ -37,6 +38,8 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 - [ ] (Phase 3) A failed build that had a commit whose checks passed serves that commit at `/apps/<build_id>/`.
 - [ ] (Phase 4) A finished build can be changed by chat; each change is a new revision with its own demo link that starts from the previous revision's code.
 - [ ] (Phase 4) A build session on Cloud Run cannot read the database or any other build's stored files.
+- [ ] (Phase 5) A demo page's scripts cannot read or act with the visitor's code0 session, and demo code never runs where code0's secrets live.
+- [ ] (Phase 5) With nobody using code0, a queued build starts within ~1 minute of the usage limit resetting, and an unanswered intake card turns into defaults within ~1 minute of its deadline.
 
 ## Out of Scope (whole product, until a phase below adds it)
 
@@ -60,7 +63,8 @@ Test-tier flags (see `spec/architecture.md` → Conventions → Tests):
 - `CODE0_REAL_CLAUDE=1` — additionally runs the small real-CLI tests (cheap single calls). Skipped ≠ passed: gates that list this flag are BLOCKED if the CLI is not logged in.
 - `CODE0_REAL_E2E=1` — the one long real end-to-end build (many minutes, burns Pro quota).
 
-**Rules for Phases 3 and 4** (they apply to every slice gate below):
+**Rules for Phases 3, 4 and 5** (they apply to every slice gate below; Phase 5 relaxes file ownership,
+see its preamble):
 
 - **Strictly sequential.** Slices are built one at a time, in the listed **build order**, on the
   owner's single Claude Pro quota (NOTES.md: a parallel fan-out lost a whole phase to one limit hit).
@@ -433,3 +437,222 @@ with no seeded parent. No new capability; no migration.
 
 **How the user tests it:** run the real e2e above, or start a build in the UI and see `Gate passed`
 highlights appear even when the agent runs its tests as `env -u VIRTUAL_ENV uv run pytest`.
+
+---
+
+### Phase 5 — Hardening
+
+**Goal:** code0 is safe and dependable to run unattended on Cloud Run: a demo page can never act as the
+person viewing it and generated code never runs next to code0's secrets; queued builds, intake
+deadlines and notifications advance while nobody has code0 open; a usage-limit pause costs nothing and
+survives any length; the worker never stalls its Claude session on the network; a cancelled or failed
+revision never bricks its project. No new capability; every change is user-invisible except the demo
+links (now on the demos origin) and the "Starting…"/"busy" demo pages.
+
+Source: the independent review `hardening-round1` (B1–B2, H1–H5, M1–M10, L1–L9; verdict BLOCKED; baseline
+suite 1866 passed / 7 skipped). Design: spec/architecture.md → "Hardening (Phase 5)" and "Phase 5 deploy
+plan"; contracts: spec/api.md → "Phase 5", spec/data.md → `0005_hardening`, allowed edges, retention;
+spec/agent.md §4.4 (M3), §4.9 "Non-blocking I/O", §4.10 (pause-exit).
+
+Capabilities touched: `demo-serving` (origin, start control), `autonomous-build` (pause-exit, scheduled
+tick, non-blocking worker), `intake` (lease, actionable query, idle cancel), `iterate` / `hint-retry`
+(a revision's code, retry the latest only), `sign-in` (strict `aud`, 12 h sessions, origin guard).
+
+**Phase 5 rules on top of the shared ones above:**
+- **Strictly sequential:** 5A → 5B → 5C → 5D → 5E → 5F → 5G → 5H → 5I, then the gate 5J.
+- **File ownership is section-scoped, not file-scoped.** Hardening cuts across files earlier phases owned
+  (`main.py`, `builds/routes.py`, `worker/session.py`, `deploy/deploy.sh` …). A file may be changed by more
+  than one Phase 5 slice; each slice's row says exactly what it changes in a shared file ("only: …"), and
+  the auditor rejects edits outside that. Every `deploy/**` change of the phase is made by **5D**.
+- **Fresh DB per gate run**, named `code0_hard_<slice>_<n>_test` (`<slice>` = `5a` … `5j`, `<n>` = attempt
+  from 1); scratch migration DB `code0_hard_<slice>_<n>_mig`.
+- **Every slice gate** (written with `n = 1`):
+
+  ```sh
+  createdb code0_hard_<slice>_1_test
+  CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_<slice>_1_test?host=/tmp' uv run pytest -q
+  CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_<slice>_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py -q
+  ```
+  → 0 failed, 7 skipped, passed ≥ 1866 + the slice's new tests (an existing test changed for a Phase 5
+  contract change is fine; a deleted test must be named in the slice report with its replacement). Slices
+  that change `deploy/**` (5D) also run `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_hard_plan.txt`
+  (dry run) and `tests/unit/deploy/test_deploy_static.py` must show **0 gcloud calls** in dry-run mode.
+- Real-CLI budget: none in slice gates; ONE real e2e at the phase gate.
+
+**Finding → slice map** (every review item; "+" = a secondary part in another slice):
+
+| Finding | Slice | Notes |
+|---|---|---|
+| B1 demo JS acts as the viewer | **5B** (+5D cloud) | demos on their own origin; CSP sandbox; origin guard; Playwright `mvp_spy` regression |
+| B2 generated code inside the service container | **5B** (local split) + **5D** (`code0-demos` service, role-less SA, no secrets/VPC) | Secret-Manager-in-memory part deferred as unnecessary (architecture → "Demos on their own origin") |
+| H1 unbounded concurrent demo starts | **5C** | semaphore, dedicated executor, per-IP first-hit limit, queue cap |
+| H2 cancelled/failed revision bricks the project | **5H** | code key = `repo.bundle` else `base.bundle`; `bundle_kind` |
+| H3 job timeout vs pauses | **5F** (+5D task timeout) | pause = checkpoint + exit; parked re-dispatch; timeout 23 400 s |
+| H4 scale-to-zero background work | **5E** (+5D scheduler deploy) | `/internal/tick` + Cloud Scheduler + per-request nudge |
+| H5 worker blocks the stdout reader | **5G** | uploader + sender threads; checkpoint registration |
+| M1 intake holds pooled connections | **5I** | lease column, one executor, pool sizing |
+| M2 per-build intake polling, error intakes forever | **5E** | one actionable SQL; idle cancel |
+| M3 indirect prompt injection | **5I** | `<user_text>` wrapping in build/iterate prompts, MCP start_build |
+| M4 7-day frozen role; sessions never deleted | **5I** (+5E pruning) | 12 h sessions; hourly prune |
+| M5 SSE starves the worker API | **5I** (+5D concurrency 250) | per-user / per-process caps, 10-min lifetime |
+| M6 unpinned server fetched per start | **5C** | server from the lockfile, `--no-sync`; pinned legacy fallback |
+| M7 N+1 on polled endpoints | **5H** (+5G sets `bundle_kind`) | batched gated commits; no storage call in detail |
+| M8 no state machine | **5F** | `lifecycle.ALLOWED` + `transition`; `_succeed` cancels pending cards |
+| M9 migration breaks the old revision | **5A** | expand/contract convention + test; `root_build_id` trigger |
+| M10 structure / duplicates | **5F** (queue split) + **5I** (helper dedupe) | `worker/session.py` / `build.js` splits deferred |
+| L1 `strict_aud` | **5I** | |
+| L2 retry on a non-latest revision | **5H** | |
+| L3 watchdog's serial Cloud Run calls | deferred | ≤ one slot-holding build per tenant (one tenant today) and `is_alive` is cached 10 s; revisit with many tenants |
+| L4 unbounded history reads | deferred | bounded by one build's events (hundreds–low thousands); revisit past ~10k events per build |
+| L5 unbounded `start_count` / broken states | **5C** | |
+| L6 request ids, retention | **5I** (+5E pruning) | metrics/alerts for stuck builds and failing outbox deferred (no monitoring stack yet) |
+| L7 LocalRunner wrapper claim race | deferred | local/test-only (`CODE0_WORKER_CMD` wrappers); production runs `CloudRunJobRunner` |
+| L8 `run_job` retry → two executions | deferred | unverified; the claim guard already refuses the duplicate, cost is one resume attempt on a rare network failure; revisit with evidence |
+| L9 SSE authorizes only at open | **5I** | 60-s re-check + 10-min lifetime |
+| Test gaps (B1, H1, H2, H3, M8, H4) | 5B, 5C, 5H, 5F, 5F, 5E | each slice's required tests below |
+| Spec drift (architecture ~411, ~763, ~800, ~809, sign-in `aud`) | this spec pass | re-checked by the 5J drift audit |
+
+| Slice | Owns / changes | Depends on |
+|---|---|---|
+| **5A Foundations** | `src/code0/db/migrations/versions/0005_hardening.py` (new), `src/code0/db/models.py` (`bundle_kind` + check, `intake_lease_until`, `parked_at`), `src/code0/config.py` (every Phase 5 setting in spec/architecture.md → Configuration; process role `demos` — no session secret, refuses `CODE0_ENV=local`; production service without `CODE0_DEMOS_URL` → refuse to start; `CODE0_DEMOS_URL` with the same origin as `CODE0_PUBLIC_URL` → refuse; `job_timeout_s: int \| None` + `effective_job_timeout_s`, `effective_demos_url`), `.env.example`, `src/code0/builds/runner_cloudrun.py` (only: the timeout from `effective_job_timeout_s`), `src/code0/main.py` (registers `code0.demos.internal_routes` and `code0.builds.tick` routers; adds `OriginGuardMiddleware` (from `code0/origin_guard.py`) and `NudgeMiddleware` (from `code0/builds/tick.py`) outside `BodySizeLimitMiddleware`, inside `RequestLoggingMiddleware`), **stubs** with the signatures in spec/architecture.md → Interfaces: `src/code0/origin_guard.py` (pass-through), `src/code0/demos/source.py`, `src/code0/demos/internal_routes.py` (empty router), `src/code0/auth/google_idtoken.py` (`verify_internal_caller` always 401), `src/code0/builds/tick.py` (empty router, `run_tick` returning zeros, pass-through `NudgeMiddleware`); tests `tests/unit/core/test_migration_0005.py`, `tests/unit/core/test_migration_conventions.py`, `tests/unit/core/test_config_phase5.py` | Phase 4 close-out |
+| **5B Demos on their own origin (local; B1/B2)** | new `src/code0/demos/app.py`, `demos/urls.py`; `demos/source.py` (`HttpDemoSource`, `LocalProcessTokenProvider`, `GrantedBundleStorage`), `demos/internal_routes.py` (`GET /internal/demos/{id}` incl. the 120/min limit; `db_demo_ref` moves here from `manager.py`), `demos/routes.py` (service side: 307 only), `demos/manager.py` (only: `want_ref` + bundle through the source; no DB import), `src/code0/origin_guard.py` (real), `auth/google_idtoken.py` (only: the local-token branch), `src/code0/__main__.py` (local: both servers in one loop, `CODE0_DEMOS_PORT=0` = none; `demos` subcommand wired to `create_demos_app`, refusing `CODE0_ENV=local`), `builds/routes.py` (only: `summary_dict` demo URLs via `demos.urls`), `demos/partial.py` (only: `describe`'s url), `notify/messages.py` (only: demo URL), `zer0/tools.py` (only: demo URLs), `web/static/build.js` (only the three demo-link spots — **the only `web/**` edit of Phase 5**), `tests/fixtures/mvp_spy/**` (new), `tests/unit/demos/test_demos_no_db.py`, `tests/unit/core/test_origin_guard.py`, `tests/integration/demos/**` (existing tests re-pointed at the demos app; new `test_demos_origin.py`, `test_internal_demos.py`), `tests/e2e/e2e_support.py` (demos port), `tests/e2e/test_ui_fake.py`, `tests/e2e/test_real_build.py`, `test_hint_retry.py`, `test_iterate.py`, `test_real_build_iterate.py` (only: use the API's absolute `demo_url`) | 5A |
+| **5C Demo start control (H1, M6, L5)** | `demos/manager.py` (semaphore, dedicated executor, queue cap, per-IP limiter, bounded counters/states), `demos/app.py` (only: 429 / busy pages, client IP), `demos/launcher.py` (launch argv, `server_in_lock`, `LEGACY_UVICORN`/`LEGACY_GUNICORN` pins), `demos/manifest.py` (missing server = manifest problem), `prompts/_rules.md` (RUN MANIFEST server rule) + the `build.md` golden file, `tests/fixtures/mvp_fastapi/**`, `mvp_flask/**`, `mvp_spy/**` (server in `uv.lock`), new `tests/fixtures/mvp_legacy/**` (no server in its lock), `tests/unit/demos/test_start_control.py`, `tests/unit/demos/test_launch_argv.py`, `tests/integration/demos/test_legacy_server.py`, `tests/integration/worker/test_manifest_server.py` | 5B |
+| **5D Demos service + Google ID tokens + all Phase 5 deploy (B2 cloud)** | `auth/google_idtoken.py` (Google branch), `demos/source.py` (only: `MetadataIdTokenProvider`, `GCE_METADATA_HOST`-aware), `src/code0/__main__.py` (only: the production `demos` entry), `deploy/deploy.sh`, `deploy/README.md`, `deploy/Dockerfile` (only: the import check adds `code0.demos.app`), `tests/unit/deploy/test_deploy_static.py`, `tests/fixtures/fake_google_oidc.py` (new; also serves a fake metadata `identity` endpoint), `tests/unit/auth/test_google_idtoken.py`, `tests/integration/demos/test_demos_service_auth.py` | 5B, 5C |
+| **5E Background work while scaled to zero (H4, M2)** | `builds/tick.py` (real: `run_tick`, `nudge`, `NudgeMiddleware`, `POST /internal/tick`), `intake/service.py` (only: `builds_needing_round` as one SQL, `cancel_idle`), `intake/loop.py` (only: uses the SQL; module-level `submit`), `auth/sessions.py` (only: `prune_expired`), `notify/outbox.py` (only: `prune`), `tests/unit/intake/test_actionable_sql.py`, `tests/integration/builds/test_tick.py`, `tests/integration/builds/test_nudge.py`, `tests/integration/intake/test_idle_cancel.py` | 5D (verifier), 5A |
+| **5F Pause = checkpoint and exit (H3) + state machine (M8) + `queue.py` split (M10)** | new `builds/lifecycle.py`, `builds/dispatcher.py`, `builds/cards.py`; `builds/queue.py` (→ re-export facade), `builds/worker_ops.py` (`parked`, `_succeed` via `transition` + `cancel_pending`, `_pause` edges, claim `after_limit`), `builds/internal_routes.py` (only: claim/transition payloads), new `worker/wip.py`, `worker/session.py` (only: `pause_and_exit`, the `after_limit` start), `worker/api.py` (only: `WorkerBuild.after_limit`), `tests/fixtures/stub_worker.py` (park), `tests/unit/builds/test_lifecycle_edges.py`, `tests/unit/worker/test_wip.py`, `tests/integration/builds/test_pause_exit.py`, `tests/integration/worker/test_pause_exit_worker.py` | 5E (tick re-dispatches parked builds) |
+| **5G Worker I/O off the stream reader (H5)** | new `worker/uploader.py`, `worker/sender.py`; `worker/session.py` (only: `_on_line`, `_post`, `_flush_events`, `_save_session_id`, `_claude_status`, `_snapshot` wiring), `worker/checkpoint.py` (job form, state captured at submit), `worker/api.py` (only: per-call `budget_s`, `checkpoint()`), `builds/internal_routes.py` (only: `POST …/checkpoint`), `builds/worker_ops.py` (only: `register_checkpoint`), `tests/unit/worker/test_uploader.py`, `tests/unit/worker/test_sender.py`, `tests/integration/worker/test_nonblocking_io.py`, `tests/integration/builds/test_checkpoint_registration.py` | 5F |
+| **5H A revision's code (H2, L2, M7)** | new `builds/code.py`; `builds/iterate.py` (copy the code key; `bundle_kind='base'`), `builds/routes.py` (only: `has_bundle`/`phase4_detail` via `code_key`; `list_builds` batching), `builds/retry.py` (L2), `export/download.py`, `export/service.py` (only: the bundle key), `demos/internal_routes.py` (only: the code key), `demos/partial.py` (only: `gated_commits`), `tests/unit/builds/test_code_key.py`, `tests/integration/iterate/test_code_fallback.py`, `tests/integration/builds/test_retry_latest.py`, `tests/integration/builds/test_list_query_count.py` | 5G (`bundle_kind='repo'` registration) |
+| **5I Intake, prompts, sessions, streams, ops, dedupe (M1, M3, M4, M5, L9, L1, L6, M10)** | `intake/service.py` (only: lease instead of `round_guard`'s advisory lock), `intake/loop.py` (only: the shared executor), `intake/routes.py` (no `BackgroundTasks`), `zer0/tools.py` (only: created hook → `intake.loop.submit`), `db/engine.py` (pool sizing), `prompts/build.md`, `prompts/iterate.md`, `worker/session.py` + `worker/iterate.py` (only: prompt value wrapping), the `build.md` golden file, `auth/sessions.py` (12 h), `auth/oidc.py` (`strict_aud`, `azp`), `builds/routes.py` (only: SSE caps, lifetime, re-check), `logging.py` (request id, trace), `worker/api.py` (only: `X-Request-Id`), new `src/code0/timefmt.py`, `src/code0/tokens.py` and the call sites of the deduped helpers (`builds/lifecycle.py`, `builds/worker_ops.py`, `worker/session.py`, `auth/sessions.py`, `builds/routes.py`, `export/routes.py` — only the helper imports), `tests/unit/core/test_no_duplicates.py`, `tests/unit/core/test_request_id.py`, `tests/integration/intake/test_intake_lease.py`, `tests/integration/builds/test_sse_limits.py`, `tests/unit/auth/test_strict_aud.py`, `tests/unit/worker/test_prompt_boundary.py` | 5H |
+| **5J Phase gate** | `README.md` (two ports, Phase 5 settings, demos service, scheduler), `NOTES.md`; fixes only through the owning slice's row | 5A–5I |
+
+**Required tests per slice** (each in addition to the gate above):
+- **5A:** `0005` upgrade/downgrade round-trip on a scratch DB; the three columns are nullable with no
+  default; the check constraint refuses `bundle_kind='x'`; an insert **without** `root_build_id` (a Phase
+  3-shaped insert) gets `root_build_id = id`; a Phase-4-shaped insert is unaffected; the conventions test
+  fails on a synthetic revision that adds a NOT NULL column without `server_default` and passes on
+  `0005`; config: production + role `service` without `CODE0_DEMOS_URL` → `ConfigError`; same origin as
+  `CODE0_PUBLIC_URL` → `ConfigError`; role `demos` needs no session secret; `effective_job_timeout_s` =
+  23400 by default and the runner passes it to `run_job`.
+- **5B (B1 regression + split):** Playwright (`test_ui_fake.py`): dev sign-in on code0, open the
+  `mvp_spy` demo through its BuildSummary `demo_url` → the page's `location.origin` ≠ code0's origin; the
+  page's `fetch(<code0>/api/me, {credentials: "include"})` result shown in the DOM is a failure (no JSON,
+  no `csrf_token` text anywhere in the DOM); its same-origin `fetch("/api/me")` gets 404 from the demos app;
+  the document response has `Content-Security-Policy` containing `sandbox` and `allow-scripts`; the build
+  page's "Open demo" link points at the demos origin. HTTP: `GET /api/me` with a valid session cookie and
+  `Sec-Fetch-Site: cross-site` → 403 `forbidden`; with `same-site` → 403; `Origin: <demos origin>` → 403;
+  `Origin: null` → 403; `Referer: <demos origin>/apps/<id>/` → 403; no `Sec-Fetch`/`Origin` → 200;
+  `same-origin` / `none` → 200; worker endpoints (`/internal/builds/{id}/heartbeat`, claim, blob PUT) with no
+  browser headers still work; `GET /` and `GET /b/<id>` with `Sec-Fetch-Site: cross-site` are not refused;
+  `/apps/<id>/x?q=1` on the service → 307 to `<demos>/apps/<id>/x?q=1` for GET and POST; `/internal/demos`:
+  no/wrong token → 401, succeeded → `main` + a bundle URL that downloads the bundle, failed with a gated
+  commit → `partial` + sha, queued → 404, `bundle=0` → `bundle: null`, 121st call in a minute → 429; the
+  demos app imports no DB engine/driver; the existing 1E/3C demo assertions pass through the demos app;
+  CSP on proxied, starting and error responses; `code0_*` cookies still stripped; BuildSummary/BuildDetail,
+  the `succeeded` notification text and MCP `get_build` carry the absolute demos URL; `python -m code0`
+  answers `/health` on both ports and `CODE0_DEMOS_PORT=0` starts only the service.
+- **5C:** with `max_running=1` and a `prepare` that blocks on a `threading.Event`: 10 concurrent first hits
+  on 10 builds (per-IP limit raised) → every lookup answers "starting" at once; at most 1 prepare runs at any
+  moment (counter); releasing them starts them one by one and never more than 1 demo runs; while prepares
+  block, `asyncio.to_thread(lambda: 1)` in the same loop completes in < 100 ms (dedicated executor); default
+  per-IP limit: the 7th new start from one IP within 60 s → 429, another IP → allowed, hits on a running demo
+  never limited; 13th queued start → 503 busy; after 2000 broken builds `len(states) ≤ 1024` and the start
+  counter ≤ 1024; launch argv has `--no-sync` and no `--with` when the lock has the server; `mvp_legacy`
+  starts with `--with uvicorn==<LEGACY_UVICORN>` and logs `legacy_server`; the worker (fake CLI) on a repo
+  without the server in its lock gets the repair prompt, then `no_manifest`.
+- **5D:** `verify_internal_caller` against `fake_google_oidc.py`: valid demos token → ok; wrong `aud`,
+  `aud` list, wrong `iss`, expired, bad signature, `email_verified` false, other SA email → 401; unknown
+  `kid` → one refetch (a second unknown `kid` within 10 s → no refetch); a scheduler token on
+  `/internal/demos` and a demos token on `/internal/tick` → 401; the local token refused when
+  `CODE0_ENV=production`; no token in any log line. In-process end to end: the demos app with
+  `HttpDemoSource(MetadataIdTokenProvider)` (fake metadata via `GCE_METADATA_HOST`) → the service
+  configured with the fake certs URL and `CODE0_DEMOS_SA_EMAIL` → serves `mvp_fastapi`. Deploy
+  (`test_deploy_static.py`): dry-run plan contains exactly the commands in spec/architecture.md → "Phase 5
+  deploy plan" (demos service with `--service-account code0-demos@…`, `--args demos`, `--clear-network`,
+  `--clear-secrets`, no `--set-secrets`, no `--network`; no IAM binding naming `code0-demos` anywhere; the
+  scheduler SA's only binding is `roles/run.invoker` on service `code0`; `gcloud scheduler jobs create http
+  code0-tick` with the OIDC flags; service `--concurrency 250` and the four new env vars; job
+  `--task-timeout 23400s`); 0 gcloud calls in dry-run; `--apply` against recording stubs: `verify` exits 1
+  when the stubbed project policy lists a role for `code0-demos` or `/apps/` does not answer 307; shellcheck
+  clean.
+- **5E (H4 scale-to-zero):** with the in-process loops **not** running: (a) tenant `limited` until T with a
+  queued build → `POST /internal/tick` (scheduler token) after T dispatches it (stub worker); (b) an intake
+  card past its deadline → one tick turns it `assumed` and runs the next round (fake CLI) **before the tick
+  answers** (`intake_started = 1`, the new card exists); (c) a due outbox row → sent by the tick (fake
+  notify); (d) no token / demos token → 401; (e) two concurrent ticks → one answers `skipped: true`; nudge:
+  20 `/api/*` requests within 1 s → `run_tick` runs once; a nudge blocked on an Event adds < 50 ms to the
+  triggering request; M2: the SQL agrees with `next_action` for every card combination of the existing
+  table; with 50 intake builds waiting on people one intake tick issues a constant number of statements
+  (counted with a SQLAlchemy event hook, independent of 50); an intake untouched for 7 days (incl. one
+  with an error card) → `cancelled` with the title; prune: sessions expired > 24 h deleted, younger kept;
+  notifications `sent` > 90 days deleted, `pending` kept.
+- **5F (H3 + M8):** every (from, to) pair: allowed per spec/data.md table → applied, others → `False` and
+  no row/event change; `paused → paused` refused; `_succeed` from `waiting` cancels the pending card (the
+  ask-bridge give-up case) and the build no longer shows `needs_you`; `_succeed` from `queued`/`paused`
+  refused. Worker (fake CLI, limit stream with an uncommitted file written before the limit): `paused` →
+  `parked`; the worker process exits 0; `parked_at` set, `runner_ref`/`heartbeat_at`/token NULL; the bundle
+  holds `refs/code0/wip`; the watchdog run past `HEARTBEAT_STALE_S` leaves it `paused` with
+  `resume_attempts = 0`; after `paused_until` (test-shortened) and the limit reset, a tick re-dispatches it;
+  the claim has `after_limit: true`; the new worker's workspace has the uncommitted file back, `main` has no
+  wip commit, the CLI runs `--resume <session_id>` with `resume_after_limit.md`; the build reaches
+  `succeeded` with `resume_attempts = 0`. Cancel while parked → 200 `cancelled` at once; parked past 24 h
+  total → `failed usage_limit_stuck`; `recover()` leaves parked builds alone; `{to: "running",
+  paused_seconds}` from a non-parked paused build still works; `from code0.builds import queue` still
+  exposes every name the existing tests use.
+- **5G (H5):** uploader: 3 submits while the first runs → 2 runs (first and last); `drain` timeout; a
+  storage failure 3× surfaces as `failed storage_error` on the main loop. `test_nonblocking_io.py` per
+  spec/agent.md §4.9 (gap < 0.5 s with events + grants blocked 30 s; afterwards every highlight once, in
+  order); session-id / claude-status latest-wins; every buffered event is stored before the terminal
+  `status` event; `POST …/checkpoint` sets `bundle_kind='repo'` and refuses another build's token (401).
+- **5H (H2, L2, M7):** a revision cancelled while queued (only `base.bundle`): BuildDetail `can_iterate`
+  true and `download_url` set; `POST …/iterate` on it → 201, the new revision's `base.bundle` bytes equal
+  its `base.bundle`; its `download.zip` holds the parent's code; iterate on revision 1 → 409 "latest is
+  rev 2" (unchanged rule); the same for a revision that failed before its first commit with retries used
+  up; retry on a failed non-latest revision → 409 `not_latest`; `GET /api/builds` with 50 failed builds →
+  ≤ 6 SQL statements (counted) and the same `partial_demo_url`s as the per-row walk; `GET
+  /api/builds/{id}` makes no storage call when `bundle_kind` is set (storage spy); a terminal build with
+  NULL `bundle_kind` → one lookup, then persisted.
+- **5I:** M1: during a round whose fake CLI sleeps 5 s, `engine.pool.checkedout() == 0` (sampled
+  mid-call); two concurrent claims → one wins; an expired lease is reclaimable; rounds from `POST
+  /api/builds` and MCP `start_build` run on `code0-intake-*` threads only; 20 concurrent ideas with
+  `pool_size=2, max_overflow=0` → no 5xx, all first rounds done. M3: the rendered `build.md` has the four
+  BRIEF values inside `<user_text>` and the data rule; a brief containing `</user_text>` renders without an
+  early closer; MCP `start_build`'s idea reaches the fake CLI wrapped; `iterate.md` wraps the brief; golden
+  file regenerated. M4: a new session expires 12 h after creation, cookie `Max-Age=43200`. L1: `aud =
+  ["code0","x"]` and a mismatching `azp` → refused. M5/L9: a 5th stream of one user closes the 1st; the
+  151st stream → 503; a stream ends at its (test-shortened) lifetime; deleting the session mid-stream ends
+  it within the (test-shortened) re-check. L6: all lines logged during one request share a `request_id`;
+  `X-Request-Id` is echoed and a malformed one replaced; worker calls carry `X-Request-Id`;
+  `X-Cloud-Trace-Context` → the trace field. M10: `def _iso`, `def resume_label`, `def hash_token` are each
+  defined exactly once under `src/code0`.
+
+**Phase 5 gate (5J — all must pass, in order):**
+1. Migration on a scratch DB: `createdb code0_hard_5j_1_mig && CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_5j_1_mig?host=/tmp' uv run alembic upgrade head && CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_5j_1_mig?host=/tmp' uv run alembic current` → `0005_hardening (head)`; then `alembic downgrade -1 && alembic upgrade head` on the same DB.
+2. `createdb code0_hard_5j_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_5j_1_test?host=/tmp' uv run pytest -q` → 0 failed, 7 skipped, passed ≥ 1866 + all Phase 5 tests.
+3. `CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_5j_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py -q` → green (includes the `mvp_spy` B1 regression).
+4. `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_hard_plan.txt` → exit 0; the plan contains the "Phase 5 deploy plan" commands; `tests/unit/deploy/test_deploy_static.py` (in step 2) saw 0 gcloud calls.
+5. **Real e2e (ONE run):** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build.py -q -s` — local server (both ports), real CLI + harness. Beyond its Phase 1 assertions, the test (updated in 5B) asserts: the build's `demo_url` from `GET /api/builds/<id>` is `http://127.0.0.1:<demos port>/apps/<id>/` and its origin (scheme, host, port) is **different** from the server's base URL origin; `GET <base>/apps/<id>/` (no redirect following) → 307 with `Location` == `demo_url`; `GET <demo_url>` → 200 HTML whose `Content-Security-Policy` contains `sandbox`; the add-todo / list-todos round-trip goes through `demo_url` (the demos origin), not the base URL; the server log has an `/internal/demos/<id>` request answered 200 and a `demo action=started` line for the build.
+6. **Whole-tree drift audit** (qa-auditor): every Phase 5 statement in spec/architecture.md, api.md, data.md, agent.md §4.4/§4.9/§4.10 and the capability files matches the code; no stale claim remains (grep: "same origin", "Single origin", `86400` outside history notes, relative `/apps/` in API outputs, "dispatch on every API hit"); README documents both ports, every new `CODE0_*` setting, the demos service and the tick; `deploy/README.md` documents the new resources, costs, verification and rollback.
+7. Working tree clean; committed by the orchestrator (`phase-5: hardening`).
+
+**PENDING items (Phase 5)**
+- **PENDING-DEPLOY:** in order — `deploy.sh --apply --only apis,accounts,image,migrate` (0005 is
+  expand-only; the running Phase 4 revision keeps working), `--only job,demos,service`, `--only
+  scheduler,verify` (spec/architecture.md → "Phase 5 deploy plan"). Then the deployed e2e
+  (`test_real_build.py` with `CODE0_E2E_BASE_URL` + `CODE0_E2E_SESSION_COOKIE`) must show a `demo_url` on
+  `code0-demos-870371939888.us-central1.run.app`.
+- **PENDING-HUMAN (owner):** accept "What a demo can reach" (spec/architecture.md → "Demos on their own
+  origin"): notably any demo's code can fetch the code of any currently demoable build through the demos
+  service's identity.
+- **PENDING-HUMAN (owner):** decide GCS retention (e.g. a lifecycle rule deleting `builds/*/stream/`
+  after 180 days) — documented, not applied.
+- **PENDING-HUMAN:** apply `0005_hardening` to the local dev DB `code0` (`uv run alembic upgrade head`).
+
+**How the user tests it:** apply the migration; run `uv run python -m code0` — the UI is on
+http://localhost:8001/ and demos open on http://127.0.0.1:8002/apps/<id>/ (the "Open demo" link goes
+there; an old `http://localhost:8001/apps/<id>/` link redirects). In the browser's devtools on a demo
+page, `fetch("http://localhost:8001/api/me", {credentials: "include"})` fails. Locally the in-process
+loops keep running, so "nobody has code0 open" is proven by the 5E tests and in the cloud: after the
+deploy, pick "decide for me after 5 minutes", start a build, close every code0 tab and the laptop; on
+return the intake card shows `Assumed:` and the build went on; a build that hit a usage limit shows
+"Resumed after the usage limit" about a minute after the reset and finishes. `gcloud scheduler jobs
+describe code0-tick` shows it running every minute.

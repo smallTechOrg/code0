@@ -35,6 +35,7 @@ Turns a one-line idea into a written build brief through progressive rounds of i
 - When the brief is ready the build is queued automatically; the person can read the brief and cancel while queued.
 - Only `editor`+ may create builds and answer cards; the build's creator and any other `editor`+ may answer.
 - The whole conversation (idea, rounds, answers, brief) is kept and shown on the build page.
+- (Phase 5) Intake keeps moving while nobody has code0 open (a deadline that passes at night still applies the defaults and asks Claude for the next round within about a minute). An intake nobody touches for `CODE0_INTAKE_IDLE_DAYS` (7) days — including one stuck on an error card — is cancelled.
 
 ## Success Criteria
 - [ ] With the fake CLI, creating a build produces round 1 card with the fixture's questions within 2 s; answering it produces round 2; after the fixture's brief reply the build is `queued` with `brief` set.

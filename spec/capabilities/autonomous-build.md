@@ -34,7 +34,8 @@ Runs one queued build at a time as a headless, harness-guided Claude session tha
 - Default scope `phase1`: the build stops after the MVP's Phase 1 is committed and gated. `full`: continues through every phase in the MVP's roadmap.
 - The UI never shows raw agent text or thinking; only highlights derived by fixed rules from the stream (spec/agent.md §6).
 - When the agent asks a question: build status `waiting`, a "needs you" card appears; any `editor`+ may answer; "let code0 decide" or the `CODE0_ANSWER_TIMEOUT_MIN` timeout applies the default and records an `Assumed:` highlight; the build continues.
-- On a Claude usage-limit hit: status `paused`, highlight "Paused: Claude usage limit, resumes ~HH:MM", tenant Claude status set to limited; at reset + 60 s the same session resumes automatically. Paused time is excluded from active time but shown.
+- On a Claude usage-limit hit: status `paused`, highlight "Paused: Claude usage limit, resumes ~HH:MM", tenant Claude status set to limited; at reset + 60 s the same session resumes automatically. Paused time is excluded from active time but shown. (Phase 5: during the pause no build machine runs — the work, including uncommitted changes, is saved and a new build machine continues after the reset, within about a minute of it, whether or not anyone has code0 open; a pause never uses up a resume-after-interruption attempt.)
+- (Phase 5) Queued builds start, intake deadlines turn into defaults and notifications go out even while nobody has code0 open (a scheduled tick every minute).
 - A build exceeding `CODE0_BUILD_MAX_HOURS` of active time fails with `timeout`.
 - Cancel stops the session and marks `cancelled` within 10 s; the repo snapshot so far is kept.
 - On success the repo must contain a valid run manifest (spec/agent.md §4.4); code0 verifies the demo boots before marking `succeeded`.
@@ -48,7 +49,7 @@ Runs one queued build at a time as a headless, harness-guided Claude session tha
 - [ ] Replaying `build_happy.jsonl` through the fake CLI yields, in order, highlights: `stage:build_started`, `stage:spec`, `stage:scaffold`, `subagent` (slice), `gate_pass` with "N passed", `commit`, `stage:verify`, `demo_ready`, `done`; status ends `succeeded` (with `verify_snapshot` monkeypatched to ok in unit tests; real in the phase e2e).
 - [ ] Two builds queued back-to-back: the second stays `queued` (position 1) until the first is terminal, then starts within 5 s.
 - [ ] A fake `ask_user` call creates a card and sets `waiting`; answering it via the API returns the chosen labels to the tool and status returns to `running`; with timeout 0.05 min the defaults are returned and an `assumed` highlight is written.
-- [ ] Each rate-limit shape in spec/agent.md §7 sets `paused` with the parsed `resumes_at`; after the (test-shortened) wait the worker re-invokes the CLI with `--resume <session_id>` and status returns to `running`.
+- [ ] Each rate-limit shape in spec/agent.md §7 sets `paused` with the parsed `resumes_at`; after the (test-shortened) wait the worker re-invokes the CLI with `--resume <session_id>` and status returns to `running`. (Phase 5: the first worker exits after parking — `parked_at` set, no live worker; after `paused_until` a tick starts a new worker that restores an uncommitted file saved before the pause, resumes with `--resume <session_id>`, and `resume_attempts` is still 0.)
 - [ ] A `result` with `subtype: error_max_turns` ends `failed` with kind `max_turns` and the taxonomy sentence; `output_tail` holds the last readable lines.
 - [ ] Cancel during a run: worker and CLI processes are gone within 10 s, status `cancelled`.
 - [ ] (Phase 3) A build created with `answer_timeout_min: 5` gets cards whose `deadline_at` is 5 min after creation.
