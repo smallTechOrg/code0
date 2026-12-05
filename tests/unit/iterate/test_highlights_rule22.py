@@ -1,5 +1,5 @@
 """spec/agent.md §6 rule 22 (Phase 4): a commit whose subject starts ``iterate-N``/``iterate N`` →
-``stage`` ``phase`` "Change committed" (detail ``{revision: N}``), first time per build; rule 6 re-arms."""
+``stage`` ``phase`` "Change saved" (detail ``{revision: N}``), first time per build; rule 6 re-arms."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def test_iterate_commit_is_change_committed(subject, rev):
     hs = feed(ex, commit(subject, "c1"))
     assert [h.kind for h in hs] == ["commit", "stage"]
     assert hs[0].title == commit_title(subject)
-    assert stages(hs) == [("Change committed",
+    assert stages(hs) == [("Change saved",
                            {"stage": "phase", "revision": rev, "milestone": "change_committed"})]
 
 
@@ -62,7 +62,7 @@ def test_only_the_first_iterate_commit_per_build():
                                      "iterate: no number"])
 def test_other_subjects_are_not_rule_22(subject):
     hs = feed(Extractor(resuming=True), commit(subject, "c1"))
-    assert all(h.title != "Change committed" for h in hs)
+    assert all(h.title != "Change saved" for h in hs)
 
 
 def test_rule_6_re_arms_after_the_change_commit():
@@ -80,7 +80,7 @@ def test_seeded_extractor_does_not_repeat_change_committed():
     """Resume in a new process: the build's own events seed the milestone."""
     ex = Extractor()
     ex.seed([{"kind": "commit", "title": "Committed: iterate-2: part one", "detail": {}},
-             {"kind": "stage", "title": "Change committed",
+             {"kind": "stage", "title": "Change saved",
               "detail": {"stage": "phase", "revision": 2, "milestone": "change_committed"}}])
     hs = feed(ex, commit("iterate-2: part two", "c9"))
     assert [h.kind for h in hs] == ["commit"]
@@ -90,13 +90,13 @@ def test_phase_and_scaffold_rules_unchanged_beside_rule_22():
     ex = Extractor(resuming=True)
     hs = feed(ex, commit("scaffold: skeleton", "c1") + commit("phase-1: core", "c2")
               + commit("iterate-2: change", "c3"))
-    assert [t for t, _ in stages(hs)] == ["Spec written", "Skeleton built", "Phase 1 committed",
-                                          "Change committed"]
+    assert [t for t, _ in stages(hs)] == ["Spec written", "Skeleton built", "Phase 1 saved",
+                                          "Change saved"]
 
 
 def test_iterate_happy_stream_fixture():
     """``iterate_happy.jsonl`` (the worker integration stream): spec stage, slice, gate, one
-    "Change committed" for three ``iterate-2:`` commits, a passing gate, verify."""
+    "Change saved" for three ``iterate-2:`` commits, a passing gate, verify."""
     ex = Extractor()
     out = []
     for line in (STREAMS / "iterate_happy.jsonl").read_text().splitlines():
@@ -107,9 +107,9 @@ def test_iterate_happy_stream_fixture():
             continue
         out.extend(ex.feed(json.loads(line.replace("{{session_id}}", "s1"))))
     titles = [h.title for h in out if h.kind == "stage"]
-    assert titles == ["Build started", "Writing the spec", "Change committed", "Checking quality",
-                      "Agent finished (14 turns, 3m) — checking the demo"]
+    assert titles == ["Build started", "Writing the spec", "Change saved", "Checking quality",
+                      "Build agent finished (3m) — checking the demo"]
     assert [h.kind for h in out].count("commit") == 3
     assert any(h.kind == "gate_pass" and h.title == "Tests passed (6)" for h in out)
-    change = next(h for h in out if h.title == "Change committed")
+    change = next(h for h in out if h.title == "Change saved")
     assert change.detail["revision"] == 2

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 
-from code0.worker.highlights import Extractor, commit_message, format_duration, gate_title
+from code0.worker.highlights import (Extractor, commit_message, commit_title, format_duration, gate_title,
+                                     redact_command)
 
 STREAMS = Path(__file__).resolve().parents[2] / "fixtures" / "streams"
 
@@ -191,7 +193,9 @@ def test_ask_user_tool_progress_text_and_thinking_produce_nothing():
 
 @pytest.mark.parametrize("event, titles", [
     ({"type": "result", "subtype": "success", "is_error": False, "num_turns": 42, "duration_ms": 4_320_000,
-      "result": "CODE0_DONE phase=1"}, ["Agent finished (42 turns, 1h 12m) — checking the demo"]),
+      "result": "CODE0_DONE phase=1"}, ["Build agent finished (1h 12m) — checking the demo"]),
+    ({"type": "result", "subtype": "success", "is_error": False, "num_turns": 3,
+      "result": "CODE0_DONE phase=1"}, ["Build agent finished — checking the demo"]),
     ({"type": "result", "subtype": "error_max_turns", "is_error": True}, []),
     ({"type": "result", "subtype": "success", "is_error": False, "result": "CODE0_BLOCKED nope"}, []),
     ({"type": "result", "subtype": "success", "is_error": False,
@@ -204,6 +208,53 @@ def test_result_rules(event, titles):
 def test_format_duration():
     assert (format_duration(4_320_000), format_duration(125_000), format_duration(9_000),
             format_duration(None)) == ("1h 12m", "2m", "9s", "0s")
+
+
+# ---- round 2 (2): the gate command shown to every viewer never carries a secret --------------------
+@pytest.mark.parametrize("command, shown", [
+    ("FOO_URL=postgres://u:pw@db.local:5432/app uv run pytest -q", "uv run pytest -q"),
+    ("DATABASE_URL='postgresql://sai:hunter2@/x?host=/tmp' PGPASSWORD=s3cret uv run pytest",
+     "uv run pytest"),
+    ('API_KEY="sk live 123" uv run pytest tests/unit', "uv run pytest tests/unit"),
+    ("env -u VIRTUAL_ENV TOKEN=abc uv run pytest", "env -u VIRTUAL_ENV uv run pytest"),
+    ("uv run alembic -x url=postgresql://admin:pw@h/db upgrade head", "uv run alembic -x upgrade head"),
+    ("uv run pytest --db https://user:tok@example.com/x", "uv run pytest --db https://example.com/x"),
+    ("uv run pytest -q tests/x.py::test_a[k=v]", "uv run pytest -q tests/x.py::test_a[k=v]"),
+    ("uv run pytest", "uv run pytest"),
+])
+def test_redact_command_strips_assignments_and_url_userinfo(command, shown):
+    assert redact_command(command) == shown
+    for secret in ("pw@", "hunter2", "s3cret", "sk live", "abc", "tok@"):
+        assert secret not in redact_command(command)
+
+
+@pytest.mark.parametrize("command, shown, secret", [
+    ("cd x&&SECRET=y pytest", "cd x&& pytest", "SECRET=y"),
+    ("pytest|A=b", "pytest|", "A=b"),
+    ("TOKEN=abc\\ def pytest", "pytest", "def"),
+    ("A=$(cat s) pytest", "pytest", "cat s"),
+    ("(K=v1;L=v2 uv run pytest)", "(; uv run pytest)", "v1"),
+    ("B=$(printf '%s' \"x y\") pytest -q", "pytest -q", "printf"),
+])
+def test_redact_command_catches_assignments_glued_to_operators(command, shown, secret):
+    """Round 2 audit (4): an assignment right after ``;&|(``, a ``\\ `` escape or a ``$(…)`` value."""
+    out = redact_command(command)
+    assert out == shown and secret not in out
+
+
+def test_gate_detail_command_is_redacted():
+    ex = Extractor()
+    ex.feed(tool_use("Bash", {"command": "FOO_URL=postgres://u:pw@db/app uv run pytest -q"}, "g"))
+    (h,) = ex.feed(tool_result("g", "3 passed in 0.1s"))
+    assert h.title == "Tests passed (3)"
+    assert h.detail["command"] == "uv run pytest -q"
+    assert "pw" not in repr(h.detail)
+
+
+def test_gate_detail_command_redacted_before_clipping():
+    long = "X=" + "s" * 300 + " uv run pytest " + "a" * 250
+    _, detail = gate_title(long, "1 passed", True)
+    assert "sss" not in detail["command"] and len(detail["command"]) <= 200
 
 
 def test_gate_title_without_counts():
@@ -245,6 +296,11 @@ def test_titles_are_clipped():
     ("chore(deps)!:   bump", "Saved progress: bump"),
     ("phase-1: todo MVP", "Saved progress: phase-1: todo MVP"),       # \w has no hyphen
     ("iterate-2: add a footer", "Saved progress: iterate-2: add a footer"),
+    # round 2 (8): the hyphen-less forms rules 21/22 also accept keep theirs too
+    ("phase1: todo MVP", "Saved progress: phase1: todo MVP"),
+    ("iterate2: add a footer", "Saved progress: iterate2: add a footer"),
+    ("Phase_3: polish", "Saved progress: Phase_3: polish"),
+    ("phases: plan", "Saved progress: plan"),                          # not phase-N → a plain prefix
     ("scaffold: FastAPI skeleton", "Saved progress: FastAPI skeleton"),
     ("feat:", "Saved progress: feat:"),                               # only a prefix → kept whole
     ("Update README", "Saved progress: Update README"),
@@ -279,6 +335,10 @@ def test_no_title_uses_engineer_jargon_on_the_happy_fixture():
     titles = [h.title for h in feed_all(Extractor(), _events("build_happy.jsonl"))]
     for word in ("Slice ", "Review:", "Committed:", "Gate", "Check passed", "Check failed"):
         assert not any(t.startswith(word) for t in titles), (word, titles)
+    # round 2 (7): no stage title says "commit" or counts turns (spec/agent.md §6 "Titles are for people")
+    stages = [h.title for h in feed_all(Extractor(), _events("build_happy.jsonl")) if h.kind == "stage"]
+    assert not any(re.search(r"(?i)commit|\bturns?\b", t) for t in stages), stages
+    assert stages[-1] == "Build agent finished (1h 12m) — checking the demo"
     assert "Checking the work: Gate phase 1" in titles
 
 

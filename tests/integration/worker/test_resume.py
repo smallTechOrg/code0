@@ -143,7 +143,7 @@ def test_killed_worker_resumes_from_checkpoint_in_a_new_process(fake_claude, que
     assert [e["title"] for e in resumed] == ["Resumed from checkpoint"]
     assert resumed[0]["detail"]["session"] is True and resumed[0]["detail"]["commits"] == 2
     titles = _stage_titles(h, b.id)
-    for once in ("Build started", "Spec written", "Skeleton built", "Phase 1 committed"):
+    for once in ("Build started", "Spec written", "Skeleton built", "Phase 1 saved"):
         assert titles.count(once) == 1, (once, titles)
     assert [e["title"] for e in evs if e["kind"] == "commit"][-1] == "Saved progress: phase-1: handoff"
     assert evs[-1]["kind"] == "done"
@@ -171,7 +171,7 @@ def _make_checkpoint(b, storage, settings, h, *, with_session=True):
         events.append(s, b.id, "commit", "Committed: scaffold: skeleton", {})
         events.append(s, b.id, "stage", "Skeleton built", {"stage": "scaffold",
                                                             "milestone": "skeleton_built"})
-        events.append(s, b.id, "stage", "Phase 1 committed", {"stage": "phase", "phase": 1,
+        events.append(s, b.id, "stage", "Phase 1 saved", {"stage": "phase", "phase": 1,
                                                                "milestone": "phase_1_committed"})
     if with_session:
         t = claude_session.project_dir(ws) / "fake-session-0001.jsonl"
@@ -212,7 +212,7 @@ def test_resume_on_gcs_restores_bundle_and_session(fake_claude, running_build, l
     assert call["argv"][call["argv"].index("--resume") + 1] == "fake-session-0001"
     assert RESUME_PHRASE in call["stdin"]
     titles = [e["title"] for e in h.build_events(b.id)]
-    assert titles.count("Resumed from checkpoint") == 1 and titles.count("Phase 1 committed") == 1
+    assert titles.count("Resumed from checkpoint") == 1 and titles.count("Phase 1 saved") == 1
     assert "Resumed" not in titles                       # the CLI's init didn't add a second one
 
 

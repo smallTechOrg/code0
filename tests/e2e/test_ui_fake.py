@@ -715,6 +715,57 @@ def assert_phone_layout(page: Page, what: str) -> None:
     assert res["wrapped"] == [], (what, res["wrapped"])
 
 
+def assert_topbar_one_row(page: Page, what: str) -> None:
+    """Round 2 (9): the top bar never wraps to a second row (on a phone the user name is hidden)."""
+    expect(page.get_by_test_id("sign-out")).to_be_visible()
+    boxes = page.evaluate("""() => [...document.getElementById('topbar').children]
+      .map(n => n.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0)
+      .map(r => [r.top, r.bottom, r.left, r.right])""")
+    # one row: every visible item overlaps every other vertically
+    assert max(b[0] for b in boxes) < min(b[1] for b in boxes), (what, boxes)
+    if page.viewport_size["width"] < 600:
+        expect(page.get_by_test_id("current-user")).to_be_hidden()
+    else:
+        expect(page.get_by_test_id("current-user")).to_be_visible()
+
+
+def assert_visual_home(page: Page, never_started: str, needs_you: str) -> None:
+    """Round 2 (9): no "· 0s" for a build that never started; the needs-you dot is the badge's amber."""
+    never = page.locator(f'[data-testid="build-row"][data-id="{never_started}"]')
+    expect(never.get_by_test_id("row-elapsed")).to_have_text("")
+    for text in page.get_by_test_id("row-elapsed").all_text_contents():
+        assert text != " · 0s", text
+    row = page.locator(f'[data-testid="build-row"][data-id="{needs_you}"]')
+    dot = row.get_by_test_id("needs-you-dot")
+    expect(dot).to_be_visible()
+    badge = row.get_by_test_id("build-row-status")
+    expect(badge).to_have_text("Needs you")
+    r, g, b = (int(x) for x in re.findall(r"\d+", dot.evaluate("n => getComputedStyle(n).backgroundColor"))[:3])
+    assert r > g > b and 0.45 <= g / r <= 0.75 and r >= 150, ("not amber", r, g, b)   # amber, not red (#b3261e)
+
+
+def assert_rail_note_not_cut(page: Page) -> None:
+    """Round 2 (9): the Building step's note ("3 of 5 steps done") wraps instead of being cut."""
+    note = page.get_by_test_id("stage-phase").locator(".rail-note")
+    expect(note).to_have_text("3 of 5 steps done")
+    cut = note.evaluate("n => n.scrollWidth > n.clientWidth + 1 || getComputedStyle(n).whiteSpace === 'nowrap'")
+    assert cut is False
+
+
+def assert_timeline_top_fades(page: Page) -> None:
+    """Round 2 (9): the inner-scrolling timeline fades its top edge once scrolled (no half-cut row)."""
+    timeline = page.get_by_test_id("timeline")
+    overflow = timeline.evaluate("n => n.scrollHeight > n.clientHeight + 2")
+    assert overflow, "the seeded running build should overflow 60vh at 1280×900"
+    expect(timeline).to_have_class(re.compile(r"\bscrolled\b"))          # auto-scrolled to the newest
+    assert timeline.evaluate("n => getComputedStyle(n).maskImage || getComputedStyle(n).webkitMaskImage") \
+        not in ("", "none")
+    timeline.evaluate("n => { n.scrollTop = 0; n.dispatchEvent(new Event('scroll')); }")
+    expect(timeline).not_to_have_class(re.compile(r"\bscrolled\b"))
+    timeline.evaluate("n => { n.scrollTop = n.scrollHeight; n.dispatchEvent(new Event('scroll')); }")
+    expect(timeline).to_have_class(re.compile(r"\bscrolled\b"))
+
+
 @pytest.mark.parametrize("viewport", [{"width": 375, "height": 800}, {"width": 1280, "height": 900}],
                          ids=["phone", "desktop"])
 def test_every_page_fits_the_viewport(server, browser, polly, viewport):
@@ -722,9 +773,13 @@ def test_every_page_fits_the_viewport(server, browser, polly, viewport):
     phone = viewport["width"] < 600
     tag = "375" if phone else "1280"
     states = seed_states()
+    never = seed_build("cancelled", title="Never started", started_at=None, queued_at=None, story=STORY[:1],
+                       last_event_ago=None, finished_at=None)
     page = page_for(browser, server, "editor", POLLY[0], POLLY[1], viewport)
     try:
         expect(page.get_by_test_id("build-row").first).to_be_visible()
+        assert_visual_home(page, never, states["waiting"])
+        assert_topbar_one_row(page, "home")
         if phone:
             # M8: with builds in the list the form hides behind "+ New build"
             expect(page.get_by_test_id("idea-form")).to_be_hidden()
@@ -749,10 +804,16 @@ def test_every_page_fits_the_viewport(server, browser, polly, viewport):
             else:
                 expect(page.get_by_test_id("rail-summary")).to_be_hidden()
             assert_phone_layout(page, state)
+            assert_topbar_one_row(page, state)
+            if state == "running" and not phone:
+                assert_rail_note_not_cut(page)
+                assert_timeline_top_fades(page)
             shot(page, f"build-{state}-{tag}")
         if phone:
             # H1: title → "[Building] 18m 20s" on one line → meta
             page.goto(f"{server.url}/b/{states['running']}")
+            expect(page.get_by_test_id("build-head")).to_be_visible()      # #build-root shown before measuring
+            expect(page.get_by_test_id("timer-total")).to_be_visible()
             title = page.get_by_test_id("build-title").bounding_box()
             badge = page.get_by_test_id("build-status").bounding_box()
             timer = page.get_by_test_id("timer-total").bounding_box()
@@ -771,18 +832,41 @@ def test_every_page_fits_the_viewport(server, browser, polly, viewport):
             assert_phone_layout(page, "running, all highlights")
         page.goto(f"{server.url}/settings")      # an editor: the 403 page
         assert_phone_layout(page, "forbidden")
+        shot(page, f"forbidden-{tag}")
         page.goto(f"{server.url}/no-such-page")
         expect(page.get_by_test_id("not-found-page")).to_be_visible()
         assert_phone_layout(page, "404")
         shot(page, f"notfound-{tag}")
     finally:
         page.context.close()
+    # round 2 (10): a viewer on a build page (no Cancel, no answer controls, the "View only" badge)
+    viewer = page_for(browser, server, "viewer", "vic-ui@smalltech.in", "Vic Viewer", viewport)
+    try:
+        for state in ("running", "waiting"):
+            viewer.goto(f"{server.url}/b/{states[state]}")
+            expect(viewer.get_by_test_id("view-only")).to_be_visible()
+            expect(viewer.get_by_test_id("timeline-item").first).to_be_attached()
+            expect(viewer.get_by_test_id("cancel-build")).to_be_hidden()
+            if state == "waiting":
+                expect(viewer.get_by_test_id("now-text")).to_have_text(
+                    "code0 is waiting for an editor to answer below.")
+            assert_phone_layout(viewer, f"viewer {state}")
+            assert_topbar_one_row(viewer, f"viewer {state}")
+            shot(viewer, f"build-{state}-viewer-{tag}")
+    finally:
+        viewer.context.close()
     # settings (admin) and sign-in
     admin = page_for(browser, server, "admin", "ada-ui@smalltech.in", "Ada Admin", viewport)
     try:
         admin.goto(f"{server.url}/settings")
         expect(admin.get_by_test_id("claude-login-source")).to_be_visible()
         assert_phone_layout(admin, "settings")
+        assert_topbar_one_row(admin, "settings")
+        # round 2 (9): env store — no save form, no Remove, and no empty ruled row under "Test login"
+        expect(admin.get_by_test_id("claude-token-form")).to_be_hidden()
+        current = admin.get_by_test_id("claude-current")
+        expect(current).to_be_visible()
+        expect(current).to_have_css("border-bottom-width", "0px")
         shot(admin, f"settings-{tag}")
         admin.get_by_test_id("sign-out").click()
         expect(admin.get_by_test_id("dev-login-form")).to_be_visible()
@@ -903,7 +987,11 @@ def test_tab_titles_and_now_line_per_status(server, browser, polly):
                 expect(line).to_be_visible()
                 expect(line).to_have_attribute("data-status", status)
                 expect(page.get_by_test_id("now-text")).to_have_text(re.compile(now_line))
-                expect(page.get_by_test_id("now-text")).to_have_attribute("role", "status")
+                # round 2 (3): the visible sentence is not a live region; the sr-only announcer is,
+                # and it stays empty on load (the page is not a change)
+                expect(page.get_by_test_id("now-text")).not_to_have_attribute("role", "status")
+                expect(page.get_by_test_id("now-announcer")).to_have_attribute("role", "status")
+                expect(page.get_by_test_id("now-announcer")).to_have_text("")
         page.goto(f"{server.url}/b/{run}")
         expect(page.get_by_test_id("now-updated")).to_have_text(re.compile(r"^ Updated (\d+s ago|just now)\.$"))
         expect(page.locator('link[rel="icon"]')).to_have_attribute("data-tone", "base")
@@ -911,6 +999,31 @@ def test_tab_titles_and_now_line_per_status(server, browser, polly):
         expect(page.locator('link[rel="icon"]')).to_have_attribute("data-tone", "red")
     finally:
         page.context.close()
+
+
+def test_now_line_announces_only_when_its_tone_changes(server, browser, polly):
+    """Round 2 (3): a screen reader hears the Now line once per tone/status change — not every progress
+    step, not every minute of "No news for N min"."""
+    bid = seed_build("running", title="Quiet later")
+    ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+    ctx.set_default_timeout(20_000)
+    page = ctx.new_page()
+    try:
+        dev_login(page, server.url, "editor", POLLY[0], POLLY[1])
+        page.clock.install()
+        page.goto(f"{server.url}/b/{bid}")
+        text, announcer = page.get_by_test_id("now-text"), page.get_by_test_id("now-announcer")
+        expect(text).to_have_text(re.compile(r"^Working on: Checking the booking rules"))
+        page.clock.run_for(5_000)                       # ticks re-render the same sentence: silent
+        expect(announcer).to_have_text("")
+        page.clock.run_for(200_000)                     # > 3 min without news → the tone changes once
+        expect(text).to_have_text(re.compile(r"^No news for 3 min — "))
+        expect(announcer).to_have_text(re.compile(r"^No news for 3 min — code0 is still working"))
+        page.clock.run_for(130_000)                     # the minute count moves on: shown, not announced
+        expect(text).to_have_text(re.compile(r"^No news for 5 min — "))
+        expect(announcer).to_have_text(re.compile(r"^No news for 3 min — "))
+    finally:
+        ctx.close()
 
 
 def test_not_found_html_page(server, context, api_factory):
@@ -1132,10 +1245,10 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
     expect(page.get_by_test_id("build-status")).to_have_text("Failed")
     partial = failure.get_by_test_id("partial-demo")
     expect(partial).to_contain_text("The last version that passed its checks is still available.")
-    expect(partial.get_by_test_id("partial-demo-commit")).to_contain_text(
-        "— phase-1: grocery list MVP. Later work is missing from it.")
     sha = api.get(f"/api/builds/{b2}").json()["partial_demo"]["sha"]
-    expect(partial.get_by_test_id("partial-demo-commit")).to_contain_text(f"commit {sha[:7]}")
+    # round 2 (4): plain words, the subject without its "phase-1:" prefix
+    expect(partial.get_by_test_id("partial-demo-commit")).to_have_text(
+        f"Saved version {sha[:7]} — grocery list MVP. Later work is missing from it.")
     link = partial.get_by_test_id("partial-demo-link")
     expect(link).to_have_text("Open partial demo")
     expect(link).to_have_attribute("href", f"/apps/{b2}/")
@@ -1194,8 +1307,12 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
     # ---- the editor types a hint and retries: the same page continues to "Demo ready" ---------
     expect(failure.get_by_test_id("hint-attempt")).to_have_text("Retry 1 of 3")
     failure.get_by_test_id("hint-input").fill(HINT)
+    expect(page.get_by_test_id("now-announcer")).to_have_text("")     # loaded on a failed build: silent
     failure.get_by_test_id("hint-submit").click()
     expect(page.get_by_test_id("failure")).to_have_count(0)
+    # round 2 audit (5): leaving the terminal state is a change — the new live sentence is announced
+    expect(page.get_by_test_id("now-announcer")).to_have_text(
+        re.compile(r"^(Waiting for a free slot|Working on:|No news for|code0 )"), timeout=30_000)
     retry_row = timeline_item(page, "retry", f"Retry 1 — hint from {name}")
     expect(retry_row).to_be_visible(timeout=30_000)
     expect(retry_row).to_have_count(1)
@@ -1322,7 +1439,7 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     assert ex["status"] == "done" and ex["repo_full_name"] == full_name
     assert github4.bare_ref(full_name) == ex["pushed_sha"]          # the fake's bare repo has HEAD
     assert github4.bare_ref(full_name, "refs/tags/code0-rev-1") is not None
-    expect(living.get_by_test_id("export-sha")).to_contain_text(ex["pushed_sha"][:7])
+    expect(living.get_by_test_id("export-sha")).to_have_text(f" · version {ex['pushed_sha'][:7]}")
     shot(page, "build-succeeded-living-1280")
 
     # ---- the chat box: "add a footer saying hello" → a new page for revision 2 --------------------
@@ -1348,8 +1465,17 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     entry2 = history.locator('[data-testid="iterate-entry"][data-revision="2"]')
     expect(entry2.get_by_test_id("iterate-entry-text")).to_have_text(CHANGE)
     expect(entry2).to_contain_text(name)
+    # round 2 audit (2): the current entry says "(this page)" in its header and is aria-current
+    expect(entry2).to_have_attribute("aria-current", "true")
+    expect(entry2).to_contain_text(re.compile(r"^Revision 2 \(this page\) · \d{1,2}:\d\d [AP]M · " + name + " asked for:"))
+    expect(entry2.get_by_test_id("iterate-entry-link")).to_have_count(0)
+    entry1 = history.locator('[data-testid="iterate-entry"][data-revision="1"]')
+    expect(entry1).not_to_have_attribute("aria-current", "true")
+    expect(entry1).not_to_contain_text("this page")
+    # round 2 audit (6): a revision's meta line says "a change", not "a first working demo"
+    expect(page.get_by_test_id("build-meta")).to_contain_text(f"Started by {name} · a change · created")
     expect(history.locator('[data-testid="iterate-entry"][data-revision="1"]')).to_contain_text(IDEA)
-    expect(page.locator('[data-testid="timeline-item"]', has_text="Change committed")).to_be_attached(
+    expect(page.locator('[data-testid="timeline-item"]', has_text="Change saved")).to_be_attached(
         timeout=240_000)
 
     # ---- "Demo ready" at /apps/<rev2>/ -----------------------------------------------------------
@@ -1364,6 +1490,19 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     expect(page.get_by_test_id("iterate-input")).to_be_visible()      # the latest revision continues
     expect(page.get_by_test_id("download-repo")).to_have_attribute("href", f"/api/builds/{rev2}/download.zip")
     _no_stub_chips(page)
+    # round 2 (10): the revision page (rev 2 with its change request), wide and on a phone
+    expect(page.locator('[data-testid="timeline-item"]', has_text="Build agent finished")).to_be_attached()
+    shot(page, "build-revision2-1280")
+    page.set_viewport_size({"width": 375, "height": 800})
+    expect(page.get_by_test_id("revision-request")).to_be_visible()
+    # round 2 audit (1): skipped steps are not "done" — the phone line counts the done ones
+    done = page.locator('[data-testid="stage-rail"] > [data-state="done"]').count()
+    assert 0 < done < 7, done
+    expect(page.get_by_test_id("rail-summary")).to_have_text(f"Done · {done} of 7 steps ({7 - done} not needed)")
+    assert_phone_layout(page, "revision 2")
+    assert_topbar_one_row(page, "revision 2")
+    shot(page, "build-revision2-375")
+    page.set_viewport_size({"width": 1280, "height": 900})
 
     detail = api.get(f"/api/builds/{rev2}").json()
     assert detail["status"] == "succeeded" and detail["revision"] == 2
@@ -1411,6 +1550,7 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
         expect(vpage.get_by_test_id("iterate-viewer")).to_be_visible()
         for testid in ("export-github", "iterate-input", "iterate-submit"):
             expect(vpage.get_by_test_id(testid)).to_have_count(0)
+        shot(vpage, "build-revision2-viewer-1280")
         resp = vpage.goto(f"{base}/settings")
         assert resp.status == 403
         expect(vpage.get_by_test_id("forbidden-message")).to_have_text("Only code0 admins can change settings")

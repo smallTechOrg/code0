@@ -21,12 +21,12 @@ Rule → highlight (titles are plain language for non-engineers, ≤ 120 chars; 
 13 Write/Edit spec/roadmap.md    stage spec "Spec written" (first time)
 19 Write/Edit/Bash redirect → spec/…  stage spec "Writing the spec" (fallback; once, before any commit)
 20 commit "scaffold: …" (first)  stage spec "Spec written" (if not yet) + stage scaffold "Skeleton built"
-21 commit "phase-N: …"           stage phase "Phase N committed" (once per N); "spec…" → "Spec written"
-22 commit "iterate-N: …"         stage phase "Change committed" (detail revision N; once per build;
+21 commit "phase-N: …"           stage phase "Phase N saved" (once per N); "spec…" → "Spec written"
+22 commit "iterate-N: …"         stage phase "Change saved" (detail revision N; once per build;
                                  Phase 4 revisions, spec/agent.md §4.8); rule 6 re-arms
 14 Write code0.json              note "Run manifest written" (first time; quiet — the UI hides it)
 15 mcp__code0__ask_user          nothing (the server writes ``needs_you``)
-17 result success                stage verify "Agent finished (N turns, 1h 12m) — checking the demo"
+17 result success                stage verify "Build agent finished (1h 12m) — checking the demo"
 
 Rule 16 (usage-limit ``paused``) and rule 18 (``failed``) are written by the worker
 (``worker/session.py``) when it acts on the outcome, so each appears exactly once per occurrence.
@@ -126,6 +126,24 @@ def _short(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+# a ``KEY=VALUE`` word (shell assignment or argument; the value may be quoted) and URL userinfo
+# — also right after a shell operator (``cd x&&K=v``, ``a|K=v``, ``(K=v``); the value runs through quotes,
+# ``\.`` escapes and ``$(…)`` substitutions up to whitespace or an operator (round 2 audit).
+ASSIGNMENT_RE = re.compile(
+    r"""(?:(?<=[\s;&|(])|^)[A-Za-z_][A-Za-z0-9_]*="""
+    r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|\$\((?:"[^"]*"|'[^']*'|\([^()]*\)|[^()])*\)|[^\s;&|()\\])*""")
+URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]*@")
+
+
+def redact_command(command: str) -> str:
+    """The check command as shown to every viewer (detail ``command``, the row's tooltip): every
+    ``KEY=VALUE`` word is dropped and URL userinfo (``scheme://user:pw@``) is removed, so
+    ``FOO_URL=postgres://u:pw@h pytest`` never leaks a password (UI polish round 2)."""
+    text = URL_USERINFO_RE.sub(r"\1", command or "")
+    text = ASSIGNMENT_RE.sub("", text)
+    return " ".join(text.split())
+
+
 def gate_title(command: str, text: str, passed: bool) -> tuple[str, dict[str, Any]]:
     """Plain-language title from the test summary line (rule 9); the command goes to the detail."""
     counts: dict[str, int] = {}
@@ -133,8 +151,9 @@ def gate_title(command: str, text: str, passed: bool) -> tuple[str, dict[str, An
         key = "errors" if word.startswith("error") else word
         counts[key] = int(n)  # the last summary line wins
     detail: dict[str, Any] = {k: counts[k] for k in ("passed", "failed", "errors") if k in counts}
-    if command:
-        detail["command"] = _short(command, 200)
+    shown = redact_command(command)
+    if shown:
+        detail["command"] = _short(shown, 200)
     is_tests = re.search(r"(?i)\b(pytest|playwright)\b", command) is not None
     if is_tests and counts:
         if passed:
@@ -155,11 +174,14 @@ def gate_title(command: str, text: str, passed: bool) -> tuple[str, dict[str, An
 
 def commit_title(subject: str | None) -> str:
     """Rule 11 title: ``feat: rooms list`` → "Saved progress: rooms list". A conventional-commit prefix
-    (``feat:``, ``fix(api)!:``) is dropped; ``phase-1: …`` keeps its prefix (``\\w`` has no hyphen); a
-    subject that is only a prefix is kept whole; no subject → "Saved progress"."""
+    (``feat:``, ``fix(api)!:``) is dropped; a milestone prefix the rules 21/22 read (``phase-1:``,
+    ``phase1:``, ``iterate-2:``, ``iterate2:``) is kept; a subject that is only a prefix is kept whole;
+    no subject → "Saved progress"."""
     subject = " ".join(str(subject or "").split())
     if not subject or subject == NO_SUBJECT:
         return COMMIT_TITLE
+    if PHASE_COMMIT_RE.match(subject) or ITERATE_COMMIT_RE.match(subject):
+        return clip_title(f"{COMMIT_TITLE}: {subject}")
     stripped = CONVENTIONAL_PREFIX_RE.sub("", subject, count=1).strip()
     return clip_title(f"{COMMIT_TITLE}: {stripped or subject}")
 
@@ -403,7 +425,7 @@ class Extractor:
         if m:
             if CHANGE_MILESTONE not in ms:
                 ms.add(CHANGE_MILESTONE)
-                out.append(self._stage("phase", "Change committed", revision=int(m.group(1)),
+                out.append(self._stage("phase", "Change saved", revision=int(m.group(1)),
                                        milestone=CHANGE_MILESTONE))
                 self.state.gate_phase = None
             return out
@@ -424,7 +446,7 @@ class Extractor:
             key = f"phase_{n}_committed"
             if key not in ms:
                 ms.add(key)
-                out.append(self._stage("phase", f"Phase {n} committed", phase=n, milestone=key))
+                out.append(self._stage("phase", f"Phase {n} saved", phase=n, milestone=key))
                 self.state.phase = max(self.state.phase, n + 1)
                 self.state.gate_phase = None
             return out
@@ -468,7 +490,7 @@ class Extractor:
         if "CODE0_BLOCKED" in str(event.get("result") or ""):
             return []
         turns = event.get("num_turns")
-        dur = format_duration(event.get("duration_ms"))
-        what = f"{turns} turns, {dur}" if turns is not None else dur
-        return [self._stage("verify", f"Agent finished ({what}) — checking the demo",
+        ms = event.get("duration_ms")
+        took = f" ({format_duration(ms)})" if isinstance(ms, (int, float)) and ms >= 1000 else ""
+        return [self._stage("verify", f"Build agent finished{took} — checking the demo",
                             num_turns=turns)]

@@ -67,6 +67,7 @@
     $("claude-token-remove").hidden = !(perTeam && st.source === "tenant");
     $("claude-token-test").disabled = st.source === "none";
     $("claude-current").hidden = !perTeam && st.source === "none";
+    $("claude-current").classList.toggle("is-last", !perTeam);   // env store: no empty ruled row below
     checkLine(st.check);
   }
 

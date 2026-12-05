@@ -123,12 +123,17 @@
     applyFocus();
   }
 
+  function scopeLabel() {
+    if ((build.revision || 1) > 1) return "a change";      // a revision changes an existing build
+    return build.scope === "full" ? "the full plan" : "a first working demo";
+  }
+
   function renderMeta() {
     var meta = document.getElementById("build-meta");
     c.clear(meta);
     var who = (build.created_by && (build.created_by.name || build.created_by.email)) || "someone";
     meta.appendChild(document.createTextNode(
-      "Started by " + who + " · " + (build.scope === "full" ? "the full plan" : "a first working demo") + " · created "));
+      "Started by " + who + " · " + scopeLabel() + " · created "));
     meta.appendChild(el("time", { datetime: build.created_at, title: c.fmtFull(build.created_at),
                                   class: "ago", text: c.fmtAgo(build.created_at) }));
   }
@@ -279,9 +284,12 @@
     return ev.kind === "subagent" && ev.detail && typeof ev.detail.slice === "number";
   }
 
+  // The Building step's short note: "3 of 5 steps done", else "Building part 2" (the part's description
+  // lives in the Now line and the timeline — round 2: the rail cell is too narrow for it).
   function latestProgress() {
     for (var i = events.length - 1; i >= 0; i--) {
-      if (events[i].kind === "progress" || isPart(events[i])) return events[i].title;
+      if (events[i].kind === "progress") return events[i].title;
+      if (isPart(events[i])) return "Building part " + events[i].detail.slice;
     }
     return "";
   }
@@ -305,7 +313,7 @@
     var rs = railState();
     var paused = build.status === "paused";
     var sliced = events.some(isPart);
-    var current = null;
+    var current = null, doneCount = 0;
     rs.info.forEach(function (x, i) {
       var cls = "pending", note = "";
       // building parts run inside "Building" even when the agent never names a phase
@@ -321,6 +329,7 @@
       var secs = x.secs + (cls === "current" ? sinceFetch() : 0);
       var time = x.has ? c.fmtDuration(secs) : (cls === "skipped" ? "—" : "");
       if (i === rs.cur) current = { i: i, cls: cls, label: x.step.label, time: time };
+      if (cls === "done") doneCount += 1;
       rail.appendChild(el("li", { class: "rail-step rail-" + cls, testid: "stage-" + x.step.key,
                                   dataset: { state: cls }, "aria-current": cls === "current" ? "step" : null }, [
         el("span", { class: "rail-label", text: x.step.label }),
@@ -332,7 +341,10 @@
     var summary = document.getElementById("rail-summary");
     var n = RAIL.length;
     if (!current) summary.textContent = "Getting ready";
-    else if (build.status === "succeeded") summary.textContent = "Done · all " + n + " steps";
+    else if (build.status === "succeeded") {
+      summary.textContent = doneCount >= n ? "Done · all " + n + " steps"
+        : "Done · " + doneCount + " of " + n + " steps (" + (n - doneCount) + " not needed)";
+    }
     else if (current.cls === "failed") summary.textContent = "Stopped at step " + (current.i + 1) + " of " + n + " · " + current.label;
     else summary.textContent = "Step " + (current.i + 1) + " of " + n + " · " +
       (current.cls === "paused" ? "Paused (usage limit)" : current.label) + (current.time ? " · " + current.time : "");
@@ -385,13 +397,38 @@
     return "";
   }
 
-  // The sentence is a role=status region; the ticking "Updated 12s ago" sits outside it (never announced).
+  // Round 2: the visible sentence is not a live region; the sr-only announcer gets the sentence only when
+  // its tone or the build status changes (never per progress step, never per "No news for N min" minute).
+  // A change is spoken once it has held for NOW_SETTLE_MS, so the history replay on load (many events in
+  // a burst) settles silently into the baseline instead of being read out.
+  var NOW_SETTLE_MS = 1500;
+  var nowKey = null, nowSpokenKey = null, nowTimer = null;
+  function settleNow() {
+    nowTimer = null;
+    if (nowKey === null || nowKey === nowSpokenKey) return;
+    var first = nowSpokenKey === null;
+    nowSpokenKey = nowKey;
+    if (!first) c.announce(document.getElementById("now-announcer"), document.getElementById("now-text").textContent);
+  }
+
   function renderNow() {
     var line = document.getElementById("now-line");
     var text = document.getElementById("now-text");
     var updated = document.getElementById("now-updated");
     var now = build ? nowText() : null;
     line.hidden = !now;
+    var key = now ? build.status + "|" + now.tone : null;
+    if (key === null && build) {
+      // finished: whatever goes live next (a retry) is a change worth announcing
+      clearTimeout(nowTimer);
+      nowTimer = null;
+      nowKey = null;
+      nowSpokenKey = "terminal";
+    } else if (key !== nowKey) {
+      nowKey = key;
+      clearTimeout(nowTimer);
+      nowTimer = setTimeout(settleNow, NOW_SETTLE_MS);
+    }
     if (!now) { text.textContent = ""; updated.textContent = ""; return; }
     if (text.textContent !== now.text) text.textContent = now.text;
     updated.textContent = now.updated || "";
@@ -776,6 +813,14 @@
     return f;
   }
 
+  // "scaffold: FastAPI skeleton" / "phase-1: rooms list" → the words after the prefix (a conventional
+  // prefix or a phase-N/iterate-N milestone prefix); a prefix-only subject is kept whole.
+  function plainSubject(subject) {
+    var s = String(subject || "").replace(/\s+/g, " ").trim();
+    var stripped = s.replace(/^[\w-]+(\([^)]*\))?!?:\s*/, "").trim();
+    return stripped || s;
+  }
+
   // "Open partial demo" (spec/ui.md → Phase 3) — null without a partial demo.
   function partialDemo() {
     var pd = build.partial_demo;
@@ -789,7 +834,8 @@
                   testid: "partial-demo-link", text: "Open partial demo" }),
       ]),
       el("p", { class: "muted small", testid: "partial-demo-commit",
-                text: "commit " + sha + (pd.subject ? " — " + pd.subject : "") + ". Later work is missing from it." }),
+                text: "Saved version " + sha + (pd.subject ? " — " + plainSubject(pd.subject) : "") +
+                      ". Later work is missing from it." }),
     ]);
   }
 
@@ -965,7 +1011,7 @@
         url ? el("a", { href: url, target: "_blank", rel: "noopener", testid: "export-link", text: name })
             : el("span", { testid: "export-link", text: name }),
         ex.pushed_sha ? el("span", { class: "muted small", testid: "export-sha",
-                                     text: " · commit " + String(ex.pushed_sha).slice(0, 7) }) : null,
+                                     text: " · version " + String(ex.pushed_sha).slice(0, 7) }) : null,
       ]);
     }
     if (ex.status === "failed") {
@@ -1040,15 +1086,15 @@
       var first = (entry.revision || 1) === 1;
       var when = entry.created_at ? " · " + c.fmtClock(entry.created_at) : "";
       ol.appendChild(el("li", { class: "iterate-entry" + (current ? " is-current" : ""), testid: "iterate-entry",
-                                dataset: { id: entry.id, revision: String(entry.revision || 1) } }, [
+                                "aria-current": current ? "true" : null, dataset: { id: entry.id, revision: String(entry.revision || 1) } }, [
         el("div", { class: "row between small tight" }, [
           el("span", {}, [
-            el("strong", { text: "Revision " + (entry.revision || 1) }),
+            el("strong", { text: "Revision " + (entry.revision || 1) + (current ? " (this page)" : "") }),
             first ? " · the original idea · " + who + when : when + " · " + who + " asked for:",
           ]),
           el("span", { class: "row tight" }, [
             el("span", { class: "badge badge-" + st.tone, testid: "iterate-entry-status", text: st.text }),
-            current ? el("span", { class: "muted small", text: "this page" })
+            current ? null
                     : el("a", { href: "/b/" + enc(entry.id), class: "btn btn-small", testid: "iterate-entry-link",
                                 text: "Open revision " + (entry.revision || 1) }),
           ]),
@@ -1214,6 +1260,7 @@
     document.getElementById("timeline-empty").hidden = true;
     updateTimelineFooter();
     if (stick) list.scrollTop = list.scrollHeight;
+    updateTimelineFade();
     // H7: only events that matter are spoken, and only those arriving while the page is open
     if (ANNOUNCE_KINDS[ev.kind] && (c.parseTime(ev.created_at) || 0) >= PAGE_LOADED - 5000) {
       c.announce(document.getElementById("timeline-announcer"), row.querySelector(".t-title").textContent);
@@ -1336,7 +1383,16 @@
     });
   }
 
+  // Round 2: once the inner-scrolling list is away from its top, its top edge fades (no half-cut row).
+  function updateTimelineFade() {
+    var list = document.getElementById("timeline");
+    list.classList.toggle("scrolled", list.scrollTop > 2 && list.scrollHeight > list.clientHeight + 2);
+  }
+
   function setupTimelineMore() {
+    var list = document.getElementById("timeline");
+    list.addEventListener("scroll", updateTimelineFade, { passive: true });
+    window.addEventListener("resize", updateTimelineFade);
     var more = document.getElementById("timeline-more");
     more.addEventListener("click", function () {
       document.getElementById("timeline").classList.toggle("show-all");
