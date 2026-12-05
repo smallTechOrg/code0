@@ -4,7 +4,9 @@ Phase 5 (B1/B2): locally (``CODE0_DEMOS_URL`` unset) the same process also serve
 (``code0.demos.app``) on ``CODE0_HOST:CODE0_DEMOS_PORT`` (8002) — a different origin — with both
 uvicorn servers in one event loop; ``CODE0_DEMOS_PORT=0`` = no demos server. ``python -m code0 demos``
 is the cloud demos service's entrypoint (process role ``demos``; refuses ``CODE0_ENV=local``, where the
-demos app needs the in-memory local token of the service process).
+demos app needs the in-memory local token of the service process). 5D: in production it also refuses to
+start without ``CODE0_INTERNAL_URL`` and ``CODE0_DEMOS_URL``, and asks code0 with an ID token from the
+metadata server (``demos.source.MetadataIdTokenProvider``, via ``demos.app.default_source``).
 
 ``python -m code0 worker run <build_id>`` runs the build worker instead (same as
 ``python -m code0.worker run <build_id>``) — the one image's container entrypoint is
@@ -133,6 +135,21 @@ def demos_config(app, settings: Settings, port: int) -> uvicorn.Config:
     return _config(app, settings, port, proxy_headers=False)
 
 
+def demos_entry_missing(settings: Settings) -> list[str]:
+    """(5D) What the production demos service (``python -m code0 demos``) lacks: it asks code0 at
+    ``CODE0_INTERNAL_URL`` with a metadata-server ID token whose audience is that URL (the local
+    ``http://127.0.0.1:<port>`` default would point at itself), and links demos under its own
+    ``CODE0_DEMOS_URL``."""
+    missing: list[str] = []
+    if settings.env == "local":      # refused by the config already (process role ``demos``)
+        return missing
+    if not settings.internal_url:
+        missing.append("CODE0_INTERNAL_URL")
+    if not settings.demos_url:
+        missing.append("CODE0_DEMOS_URL")
+    return missing
+
+
 def _settings_or_exit() -> Settings:
     try:
         return get_settings()
@@ -150,6 +167,11 @@ def main(argv: list[str] | None = None) -> None:
     if argv and argv[0] == "demos" and len(argv) == 1:
         set_process_role("demos")
         settings = _settings_or_exit()   # refuses CODE0_ENV=local
+        missing = demos_entry_missing(settings)
+        if missing:
+            print(f"refusing to start: the demos service needs {' and '.join(missing)} (code0's URL, "
+                  "the ID-token audience; and its own public URL)", file=sys.stderr)
+            raise SystemExit(2)
         from code0.demos.app import create_demos_app
 
         code = asyncio.run(serve_all([demos_config(create_demos_app(), settings, settings.port)]))

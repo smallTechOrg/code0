@@ -63,7 +63,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY alembic.ini ./
 COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable \
- && /app/.venv/bin/python -c "import code0, code0.main, code0.worker"
+ && /app/.venv/bin/python -c "import code0, code0.main, code0.worker, code0.demos.app"
 
 USER code0
 ENV HOME=/home/code0 \

@@ -15,6 +15,10 @@ What gets deployed, in project `ai-agent-boilerplate0`, region `us-central1`:
 
 > **Phase 4 (B3 worker isolation) is the default plan** — see [Phase 4 — worker isolation](#phase-4--worker-isolation-b3)
 > below. The table above describes the Phase 2 layout; the job and its service account changed.
+>
+> **Phase 5 (hardening) adds** the `code0-demos` service, the `code0-demos` and `code0-scheduler` service
+> accounts and the `code0-tick` Cloud Scheduler job, and changes the service's concurrency (80 → 250) and the
+> job's task timeout (24 h → 23400 s) — see [Phase 5 — demos service and tick](#phase-5--demos-service-and-tick-b1b2-h3-h4-m5).
 
 `deploy/deploy.sh` is **dry-run by default**: it prints every `gcloud` command and runs none (it does not
 even call `gcloud` to look things up). Only `deploy/deploy.sh --apply` changes anything; re-running it is
@@ -204,6 +208,86 @@ also loses its token), and each stored object is capped at 2 GiB. It cannot reac
 builds' objects, the session secret, the Zer0 secret, the GitHub token, the MCP token or other
 tenants' Claude logins.
 
+## Phase 5 — demos service and tick (B1/B2, H3, H4, M5)
+
+Design: `spec/architecture.md` → "Hardening (Phase 5)" and "Phase 5 deploy plan". Steps are now
+`apis registry bucket accounts secrets database iam image migrate job demos service scheduler verify`.
+
+| Resource | Change |
+|---|---|
+| API `cloudscheduler.googleapis.com` | enabled (step `apis`) |
+| SA `code0-demos@ai-agent-boilerplate0.iam.gserviceaccount.com` | **new** (step `accounts`). **No IAM role anywhere** — not on the project, the bucket, a secret or a service. Generated MVP code runs under it; it only mints its own Google ID tokens from the metadata server (needs no role). `verify` fails if it ever holds a project role |
+| SA `code0-scheduler@ai-agent-boilerplate0.iam.gserviceaccount.com` | **new** (step `accounts`); its only binding is `roles/run.invoker` on the `code0` service (step `scheduler`) |
+| Service `code0-demos` | **new** (step `demos`): same image, `--args demos` (`python -m code0 demos`), SA `code0-demos`, 2 vCPU / 4 GiB, min 0 / max 1 (the demo registry is in memory), concurrency 200, timeout 3600 s, gen2, cpu-boost, public. **No VPC** (`--clear-network`), **no secrets** (`--clear-secrets`); env only `CODE0_ENV`, `CODE0_INTERNAL_URL` (code0's URL), `CODE0_DEMOS_URL` (its own), the four demo limits, `CODE0_LOG_LEVEL`. URL `https://code0-demos-870371939888.us-central1.run.app` (deterministic) |
+| Service `code0` | env + `CODE0_DEMOS_URL`, `CODE0_DEMOS_SA_EMAIL`, `CODE0_SCHEDULER_SA_EMAIL`, `CODE0_JOB_TIMEOUT_S=23400` (was 86400); `--concurrency 250` (was 80); no new secret, no IAM change (`code0-run`'s existing `signBlob` signs the 300 s bundle URLs). It now **refuses to start in production without `CODE0_DEMOS_URL`** and serves no demo itself: `/apps/<id>/…` answers 307 to the demos origin |
+| Job `code0-worker` | `--task-timeout 23400s` (was 86400 s): a usage-limit pause now checkpoints and exits, so one execution needs only the 6 h active cap + 30 min |
+| Cloud Scheduler job `code0-tick` | **new** (step `scheduler`): `* * * * *` UTC, `POST <service URL>/internal/tick`, OIDC token of `code0-scheduler` with audience = the service URL, attempt deadline 300 s, `--max-retry-attempts 0` (the next minute is the retry). An existing job is updated with the same flags (`gcloud scheduler jobs update http code0-tick`) |
+
+How the two services find each other: the demos service calls `GET <CODE0_INTERNAL_URL>/internal/demos/<id>`
+with `Authorization: Bearer <its Google ID token, aud = code0's URL>`; code0 verifies it against Google's
+certs and `CODE0_DEMOS_SA_EMAIL` and answers what to serve plus a 300 s V4 signed GET URL for the code.
+The tick's OIDC token is checked the same way against `CODE0_SCHEDULER_SA_EMAIL`.
+
+**Apply it (PENDING-DEPLOY), in this order:**
+
+```sh
+deploy/deploy.sh                                              # review the plan (runs no gcloud)
+deploy/deploy.sh --apply --only apis,accounts,image,migrate   # 0005 is expand-only: the running revision keeps working
+deploy/deploy.sh --apply --only job,demos,service             # demos first; service refuses if code0-demos is missing
+deploy/deploy.sh --apply --only scheduler,verify
+```
+
+`demos` runs before `service`: the code0 service refuses to start without `CODE0_DEMOS_URL`, so after
+deploying `code0-demos` the script reads its URLs back (`gcloud run services describe code0-demos`) and
+stops (exit 1) if `https://code0-demos-870371939888.us-central1.run.app` is not among them; the `service`
+step makes the same check before switching the service over. On an existing deployment every step is an
+update: `gcloud run deploy` creates or updates, service accounts and the tick job are guarded by a
+describe, IAM bindings are idempotent. Until the new `code0` revision is live, the old one keeps serving
+demos itself. Names are overridable: `DEMOS_SERVICE`, `DEMOS_SA_NAME`, `SCHEDULER_SA_NAME`,
+`SCHEDULER_JOB`, `DEMOS_URL`, `JOB_TIMEOUT_S`, `SERVICE_CONCURRENCY`.
+
+> **Assumed (spec):** `gcloud run deploy` accepts `--clear-network` / `--clear-secrets` when creating a
+> service (they are accepted by the installed gcloud's `run deploy` flag set). If the gcloud in use
+> refuses them on create, deploy `code0-demos` once without those two flags, then re-run `--only demos`
+> (on update they apply). The Cloud Scheduler service agent has its default role (granted when the API
+> is enabled), and the deployer can act as `code0-scheduler`.
+
+**Verify** (the `verify` step runs these read-only checks; a check that cannot be read is a failure, and
+any failure exits 1):
+
+```sh
+gcloud run services describe code0-demos --project ai-agent-boilerplate0 --region us-central1 --format='value(status.url)'
+curl -fsS https://code0-demos-870371939888.us-central1.run.app/health
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' https://code0-870371939888.us-central1.run.app/apps/b_aaaaaaaaaa/   # 307 → the demos origin
+gcloud projects get-iam-policy ai-agent-boilerplate0 --flatten='bindings[].members' --filter='bindings.members:serviceAccount:code0-demos@ai-agent-boilerplate0.iam.gserviceaccount.com' --format='value(bindings.role)'   # must print nothing
+gcloud run services describe code0-demos --project ai-agent-boilerplate0 --region us-central1 --format=json   # no secretKeyRef, no vpc-access / network-interfaces annotation
+gcloud scheduler jobs describe code0-tick --project ai-agent-boilerplate0 --location us-central1 --format='value(state)'   # ENABLED
+```
+
+Then the deployed e2e (`tests/e2e/test_real_build.py` with `CODE0_E2E_BASE_URL` + `CODE0_E2E_SESSION_COOKIE`)
+must show a `demo_url` on `code0-demos-870371939888.us-central1.run.app`.
+
+**Rollback** (the previous image ignores the new env and serves `/apps/*` itself again; `0005` needs no
+downgrade). A pre-Phase-5 worker spends usage-limit pauses inside its execution, so restore the long
+timeout with it:
+
+```sh
+IMAGE_TAG=<previous-git-sha> JOB_TIMEOUT_S=86400 deploy/deploy.sh --apply --only job,service
+gcloud scheduler jobs pause code0-tick --project ai-agent-boilerplate0 --location us-central1   # an old image answers 404 to /internal/tick
+gcloud run services delete code0-demos --region us-central1 --project ai-agent-boilerplate0 --quiet   # optional
+```
+
+**Monthly cost of the Phase 5 additions** (us-central1 list prices):
+
+| Item | Idle month | Typical month (~10 h of demo use; 43 200 ticks) |
+|---|---|---|
+| Service `code0-demos` (2 vCPU / 4 GiB, request-based, min 0) | **$0** (scales to zero) | 36 000 s × (2 × $0.000024 + 4 × $0.0000025) ≈ **$2.10**, usually inside the free tier |
+| Cloud Scheduler `code0-tick` | **$0** (first 3 jobs per billing account free; else $0.10 / job / month) | $0 – $0.10 |
+| `code0` wake-ups by the tick (every minute) | ≈ 43 200 × ~0.3 s × (1 vCPU × $0.000024 + 2 GiB × $0.0000025) ≈ **$0.40** + $0.02 requests | same |
+| Job `code0-worker` | unchanged per build-hour; **less** for builds that hit a usage limit (no paused hours billed) | — |
+
+So Phase 5 adds ≈ **$0.40–0.50 / month idle** (the tick's wake-ups) and ≈ **$2.50 / month** typical.
+
 ## PENDING-DEPLOY gates (Phase 2 gate, run after steps 1–6)
 
 1. **Deployed real build.** Sign in as the dedicated editor account in a browser, copy the
@@ -255,7 +339,8 @@ Builds also use the owner's **Claude Pro** quota (not billed here).
 # previous service revision
 gcloud run revisions list --service code0 --region us-central1 --project ai-agent-boilerplate0
 gcloud run services update-traffic code0 --to-revisions <previous-revision>=100 --region us-central1 --project ai-agent-boilerplate0
-# previous image for job + service (a Phase 3 image also needs B3=0 — see "Phase 4 — worker isolation")
+# previous image for job + service (a Phase 3 image also needs B3=0 — see "Phase 4 — worker isolation";
+# a pre-Phase-5 image also needs JOB_TIMEOUT_S=86400 and the tick paused — see "Phase 5")
 IMAGE_TAG=<previous-git-sha> deploy/deploy.sh --apply --only job,service
 ```
 
@@ -266,6 +351,8 @@ satisfies (or run `alembic downgrade` deliberately through the migrate job with 
 
 ```sh
 P=ai-agent-boilerplate0; R=us-central1
+gcloud scheduler jobs delete code0-tick --location $R --project $P --quiet
+gcloud run services delete code0-demos --region $R --project $P --quiet
 gcloud run services delete code0 --region $R --project $P --quiet
 gcloud run jobs delete code0-worker --region $R --project $P --quiet
 gcloud run jobs delete code0-migrate --region $R --project $P --quiet
@@ -275,7 +362,7 @@ for s in code0-claude-oauth-token code0-zer0-client-secret code0-session-secret 
   gcloud secrets delete $s --project $P --quiet; done
 gcloud sql users delete code0 --instance ai-agent-db --project $P --quiet
 gcloud sql databases delete code0 --instance ai-agent-db --project $P --quiet
-for sa in code0-run code0-worker; do
+for sa in code0-run code0-worker code0-demos code0-scheduler; do
   gcloud iam service-accounts delete $sa@$P.iam.gserviceaccount.com --project $P --quiet; done
 gcloud artifacts repositories delete code0 --location $R --project $P --quiet
 ```
@@ -286,11 +373,12 @@ Then remove the `code0` client from Zer0 (`ZER0_OIDC_CLIENTS` / `/admin/clients`
 
 - **Port:** Cloud Run routes to container port 8080 (`--port 8080`); the image sets `CODE0_HOST=0.0.0.0`
   and `CODE0_PORT=8080`, so code0's config needs no `PORT` handling.
-- **One service instance** (`max-instances 1`): running demos and the background loops live in the
-  instance's memory; a second instance would start its own demo copies. Raise `SERVICE_MAX_INSTANCES` only
-  after demos move out of the service.
+- **One service instance** (`max-instances 1`): the background loops and per-process limits live in the
+  instance's memory. From Phase 5 demos run in `code0-demos` (also `max-instances 1`: its demo registry is
+  in memory).
 - **Request-based CPU billing:** background loops run while a request is in flight (an open timeline
-  SSE stream counts); the worker's finished-nudge and each API hit run the dispatcher (architecture.md).
+  SSE stream counts). From Phase 5 the `code0-tick` scheduler job calls `/internal/tick` every minute
+  (dispatch, intake deadlines, outbox) and each `/api/*` request nudges the same work at most every 5 s.
 - **In-memory filesystem:** workspaces (`/data`), `~/.claude` and the uv cache count against the job's
   4 GiB. Raise `JOB_MEMORY=8Gi` if builds die with out-of-memory.
 - **Database credentials:** the full URL lives in `code0-database-url` (mapped to `CODE0_DATABASE_URL`).

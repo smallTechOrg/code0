@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# code0 → Google Cloud: Cloud Run service `code0` + Cloud Run Job `code0-worker` (one image), GCS bucket,
-# Secret Manager, Cloud SQL database on the shared `ai-agent-db` instance (private IP, Direct VPC egress).
+# code0 → Google Cloud: Cloud Run services `code0` + `code0-demos` and Cloud Run Job `code0-worker` (one image),
+# GCS bucket, Secret Manager, Cloud SQL on the shared `ai-agent-db` instance, Cloud Scheduler `code0-tick`.
 #
 #   deploy/deploy.sh                 # DRY RUN (default): print every gcloud command, run none
 #   deploy/deploy.sh --apply         # really do it (idempotent: re-running only updates)
 #   deploy/deploy.sh --apply --only image,migrate,job,service    # a subset of steps (a redeploy)
 #
-# Steps (in order): apis registry bucket accounts secrets database iam image migrate job service verify
+# Steps: apis registry bucket accounts secrets database iam image migrate job demos service scheduler verify
 # Human-only steps (the script never does them; see deploy/README.md):
 #   (a) the Claude token:  printf %s "$TOKEN" | gcloud secrets versions add code0-claude-oauth-token --data-file=-
 #   (b) register code0 as an OIDC client in Zer0 (redirect <PUBLIC_URL>/auth/zer0/callback).
 #   (c) Phase 4: the GitHub export token -> code0-github-token; tenant Claude logins from /settings.
 # Phase 4 (B3 worker isolation) is the default plan; B3=0 restores the Phase 2 job settings (rollback
 # to a Phase 3 image: IMAGE_TAG=<old> B3=0 deploy/deploy.sh --apply --only iam,job,service).
+# Phase 5: `code0-demos` (role-less SA, no secrets, no VPC) serves the demos; `code0-tick` calls
+# /internal/tick every minute. Live order: --only apis,accounts,image,migrate; then job,demos,service;
+# then scheduler,verify (deploy/README.md → Phase 5).
 # Every name below can be overridden from the environment, e.g. `PROJECT=x REGION=y deploy/deploy.sh`.
 # Never trace: secret values pass through this script (only ever on pipes/stdin, never on argv), and
 # `bash -x deploy.sh` would otherwise print them. Silenced so the `set +x` itself isn't traced.
@@ -49,19 +52,40 @@ INTERNAL_URL="${INTERNAL_URL:-$SERVICE_URL}"
 SERVICE_CPU="${SERVICE_CPU:-1}"
 SERVICE_MEMORY="${SERVICE_MEMORY:-2Gi}"
 SERVICE_MAX_INSTANCES="${SERVICE_MAX_INSTANCES:-1}"  # one instance: demos + background loops stay coherent
-SERVICE_CONCURRENCY="${SERVICE_CONCURRENCY:-80}"
+SERVICE_CONCURRENCY="${SERVICE_CONCURRENCY:-250}"   # Phase 5 (M5): SSE streams are capped in-app (150)
 SERVICE_TIMEOUT="${SERVICE_TIMEOUT:-3600}"           # SSE streams
 JOB_CPU="${JOB_CPU:-2}"
 JOB_MEMORY="${JOB_MEMORY:-4Gi}"
-JOB_TASK_TIMEOUT="${JOB_TASK_TIMEOUT:-86400s}"       # 24 h: 6 h active cap + usage-limit pauses
+# Phase 5 (H3): a usage-limit pause checkpoints and exits, so one execution needs only the 6 h active cap
+# + 30 min (CODE0_BUILD_MAX_HOURS × 3600 + 1800). Rollback to a pre-Phase-5 image: JOB_TIMEOUT_S=86400.
+JOB_TIMEOUT_S="${JOB_TIMEOUT_S:-23400}"
+JOB_TASK_TIMEOUT="${JOB_TASK_TIMEOUT:-${JOB_TIMEOUT_S}s}"
 IMAGE_TAG="${IMAGE_TAG:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo manual)}"
 # Phase 4 B3 (spec/architecture.md -> "Phase 4 deploy plan"): the build job holds no secret, has no
 # VPC and its SA no role; the worker reaches only its own build through the service's internal API.
 B3="${B3:-1}"
 TENANTS="${TENANTS:-smalltech}"                      # one code0-claude-token-<tenant> secret each
+# Phase 5 (B1/B2, H4; spec/architecture.md -> "Phase 5 deploy plan"): demos on their own service and
+# origin, under an SA with NO role anywhere; the scheduler SA may only invoke the code0 service.
+DEMOS_SERVICE="${DEMOS_SERVICE:-code0-demos}"
+DEMOS_SA_NAME="${DEMOS_SA_NAME:-code0-demos}"
+SCHEDULER_SA_NAME="${SCHEDULER_SA_NAME:-code0-scheduler}"
+SCHEDULER_JOB="${SCHEDULER_JOB:-code0-tick}"
+DEMOS_URL="${DEMOS_URL:-https://${DEMOS_SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app}"   # deterministic
+DEMOS_CPU="${DEMOS_CPU:-2}"                          # uv sync + up to 3 MVPs
+DEMOS_MEMORY="${DEMOS_MEMORY:-4Gi}"                  # Cloud Run's disk is in memory
+DEMOS_MAX_INSTANCES="${DEMOS_MAX_INSTANCES:-1}"      # the demo registry is in memory
+DEMOS_CONCURRENCY="${DEMOS_CONCURRENCY:-200}"
+DEMO_MAX_RUNNING="${DEMO_MAX_RUNNING:-3}"
+DEMO_IDLE_MIN="${DEMO_IDLE_MIN:-15}"
+DEMO_FIRST_HITS_PER_MIN="${DEMO_FIRST_HITS_PER_MIN:-6}"
+DEMO_MAX_QUEUED="${DEMO_MAX_QUEUED:-12}"
+TICK_SCHEDULE="${TICK_SCHEDULE:-* * * * *}"          # every minute (UTC)
 
 SERVICE_SA="${SERVICE_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 JOB_SA="${JOB_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
+DEMOS_SA="${DEMOS_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
+SCHEDULER_SA="${SCHEDULER_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/${IMAGE_NAME}:${IMAGE_TAG}"
 
 SECRET_CLAUDE="code0-claude-oauth-token"     # HUMAN adds the value (claude setup-token)
@@ -73,13 +97,13 @@ SECRET_GITHUB="code0-github-token"           # Phase 4: HUMAN adds the value (Gi
 SECRET_MCP="code0-mcp-token"                 # Phase 4: generated here; the bearer Zer0 sends to /mcp
 TENANT_SECRET_PREFIX="code0-claude-token-"   # Phase 4: per-tenant Claude login, set from /settings
 
-ALL_STEPS="apis registry bucket accounts secrets database iam image migrate job service verify"
+ALL_STEPS="apis registry bucket accounts secrets database iam image migrate job demos service scheduler verify"
 
 # ---- args -----------------------------------------------------------------------------------------
 APPLY=0
 ONLY=""
 usage() {
-  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 while [ $# -gt 0 ]; do
@@ -258,7 +282,7 @@ COMMON_ENV=(
   "CODE0_GCP_PROJECT=${PROJECT}"
   "CODE0_GCP_REGION=${REGION}"
   "CODE0_JOB_NAME=${JOB}"
-  "CODE0_JOB_TIMEOUT_S=86400"
+  "CODE0_JOB_TIMEOUT_S=${JOB_TIMEOUT_S}"
   "CODE0_PUBLIC_URL=${PUBLIC_URL}"
   "CODE0_INTERNAL_URL=${INTERNAL_URL}"
   "CODE0_ZER0_ISSUER=${ZER0_ISSUER}"
@@ -267,6 +291,15 @@ COMMON_ENV=(
   "CODE0_LOG_LEVEL=INFO"
 )
 SERVICE_ENV=("${COMMON_ENV[@]}")
+# Phase 5: every demo link points at the demos origin (the service refuses to start in production
+# without it); only these two SAs' Google ID tokens may call /internal/demos/* and /internal/tick.
+SERVICE_ENV+=("CODE0_DEMOS_URL=${DEMOS_URL}" "CODE0_DEMOS_SA_EMAIL=${DEMOS_SA}"
+              "CODE0_SCHEDULER_SA_EMAIL=${SCHEDULER_SA}")
+# The demos service: nothing secret, nothing private — only what it needs to find code0 and run demos.
+DEMOS_ENV=("CODE0_ENV=production" "CODE0_INTERNAL_URL=${INTERNAL_URL}" "CODE0_DEMOS_URL=${DEMOS_URL}"
+           "CODE0_DEMO_MAX_RUNNING=${DEMO_MAX_RUNNING}" "CODE0_DEMO_IDLE_MIN=${DEMO_IDLE_MIN}"
+           "CODE0_DEMO_FIRST_HITS_PER_MIN=${DEMO_FIRST_HITS_PER_MIN}"
+           "CODE0_DEMO_MAX_QUEUED=${DEMO_MAX_QUEUED}" "CODE0_LOG_LEVEL=INFO")
 SERVICE_SECRETS="CLAUDE_CODE_OAUTH_TOKEN=${SECRET_CLAUDE}:latest,CODE0_ZER0_CLIENT_SECRET=${SECRET_ZER0}:latest,CODE0_SESSION_SECRET=${SECRET_SESSION}:latest,CODE0_DATABASE_URL=${SECRET_DB_URL}:latest"
 MIGRATE_SECRETS="CODE0_DATABASE_URL=${SECRET_DB_URL}:latest"
 VPC_FLAGS=(--network "$NETWORK" --subnet "$SUBNET" --vpc-egress private-ranges-only)
@@ -294,6 +327,7 @@ else
 fi
 ENV_FLAG="$(join_by , "${SERVICE_ENV[@]}")"
 JOB_ENV_FLAG="$(join_by , "${JOB_ENV[@]}")"
+DEMOS_ENV_FLAG="$(join_by , "${DEMOS_ENV[@]}")"
 # The worker and the migrate job never sign cookies -> no CODE0_SESSION_SECRET (code0.config process role).
 
 if [ "$APPLY" -eq 1 ]; then
@@ -311,7 +345,7 @@ if want apis; then
   step apis
   run gcloud services enable run.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com \
     secretmanager.googleapis.com sqladmin.googleapis.com storage.googleapis.com iam.googleapis.com \
-    compute.googleapis.com --project "$PROJECT"
+    compute.googleapis.com cloudscheduler.googleapis.com --project "$PROJECT"
 fi
 
 # ---- 2. Artifact Registry -------------------------------------------------------------------------
@@ -341,6 +375,17 @@ if want accounts; then
   fi
   if ! exists gcloud iam service-accounts describe "$JOB_SA" --project "$PROJECT"; then
     run gcloud iam service-accounts create "$JOB_SA_NAME" --display-name "code0 build worker (Cloud Run Job)" \
+      --project "$PROJECT"
+  fi
+  # Phase 5: the demos service's identity. It gets NO role anywhere (verify checks): it only mints its
+  # own ID tokens from the metadata server, which needs none.
+  if ! exists gcloud iam service-accounts describe "$DEMOS_SA" --project "$PROJECT"; then
+    run gcloud iam service-accounts create "$DEMOS_SA_NAME" --display-name "code0 demos (Cloud Run; no roles)" \
+      --project "$PROJECT"
+  fi
+  # Phase 5: Cloud Scheduler's identity for the tick (roles/run.invoker on the code0 service only).
+  if ! exists gcloud iam service-accounts describe "$SCHEDULER_SA" --project "$PROJECT"; then
+    run gcloud iam service-accounts create "$SCHEDULER_SA_NAME" --display-name "code0 tick (Cloud Scheduler invoker)" \
       --project "$PROJECT"
   fi
 fi
@@ -535,10 +580,118 @@ if want job; then
     --member "serviceAccount:${SERVICE_SA}" --role roles/run.viewer
 fi
 
-# ---- 11. the web service --------------------------------------------------------------------------
+# demos_service_ready: APPLY only — code0-demos exists and DEMOS_URL is one of its URLs. The code0
+# service links every demo there (and refuses to start without CODE0_DEMOS_URL), so a missing or
+# mismatched demos service must stop the deploy before the service is switched over.
+demos_service_ready() {
+  local urls
+  urls="$(gcloud run services describe "$DEMOS_SERVICE" --project "$PROJECT" --region "$REGION" \
+          --format='value(status.url,metadata.annotations."run.googleapis.com/urls")' 2>/dev/null)" || {
+    echo "ERROR: the ${DEMOS_SERVICE} service does not exist (or cannot be read): deploy it first:" >&2
+    echo "  deploy/deploy.sh --apply --only demos" >&2
+    return 1
+  }
+  case "$urls" in
+    *"$DEMOS_URL"*) note "${DEMOS_SERVICE} URL ok: ${DEMOS_URL}" ;;
+    *) echo "ERROR: ${DEMOS_URL} is not among ${DEMOS_SERVICE}'s URLs (${urls}); set DEMOS_URL and re-run" >&2
+       return 1 ;;
+  esac
+}
+
+# verify_phase5: the Phase 5 read-only checks (spec/architecture.md → "Phase 5 deploy plan"). Same rule
+# as B3: a check that cannot be read is a failure, never an "ok". Sets verify_failed=1 on any failure:
+# code0-demos holds a project role, has a secret or a VPC, does not answer /health; the code0 service's
+# /apps/<id>/ is not a 307 to the demos origin; the tick job is not ENABLED.
+verify_phase5() {
+  local probe="${SERVICE_URL}/apps/b_aaaaaaaaaa/" out rc
+  if [ "$APPLY" -eq 0 ]; then
+    printf "gcloud run services describe %s --project %s --region %s --format='value(status.url)'\n" \
+      "$DEMOS_SERVICE" "$PROJECT" "$REGION"
+    printf 'curl -fsS %s/health\n' "$DEMOS_URL"
+    printf '%s\n' "curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\\n' ${probe}   # 307 → the demos origin"
+    printf "gcloud projects get-iam-policy %s --flatten='bindings[].members' --filter='bindings.members:serviceAccount:%s' --format='value(bindings.role)'   # must print nothing\n" \
+      "$PROJECT" "$DEMOS_SA"
+    printf 'gcloud run services describe %s --project %s --region %s --format=json   # must show no secret env, no vpc-access annotation\n' \
+      "$DEMOS_SERVICE" "$PROJECT" "$REGION"
+    printf "gcloud scheduler jobs describe %s --project %s --location %s --format='value(state)'   # ENABLED\n" \
+      "$SCHEDULER_JOB" "$PROJECT" "$REGION"
+    return 0
+  fi
+  demos_service_ready || verify_failed=1
+  if curl -fsS --max-time 60 "${DEMOS_URL}/health"; then
+    echo; note "ok: ${DEMOS_SERVICE} /health answered"
+  else
+    note "FAILED: ${DEMOS_URL}/health did not answer"; verify_failed=1
+  fi
+  rc=0
+  out="$(curl -sS --max-time 60 -o /dev/null -w '%{http_code} %{redirect_url}' "$probe")" || rc=$?
+  case "$rc:$out" in
+    "0:307 ${DEMOS_URL}/apps/b_aaaaaaaaaa/") note "ok: ${probe} → 307 ${DEMOS_URL}/apps/b_aaaaaaaaaa/" ;;
+    *) note "FAILED: ${probe} answered '${out}' (curl exit ${rc}), not 307 → ${DEMOS_URL}"; verify_failed=1 ;;
+  esac
+  # code0-demos must hold NO project role (B2: generated code runs under it).
+  rc=0
+  out="$(gcloud projects get-iam-policy "$PROJECT" --flatten='bindings[].members' \
+          --filter="bindings.members:serviceAccount:${DEMOS_SA}" --format='value(bindings.role)')" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: could not read the project IAM policy (exit ${rc}): gcloud projects get-iam-policy ${PROJECT}" >&2
+    note "FAILED: unverified — the roles of ${DEMOS_SA}"; verify_failed=1
+  elif [ -n "$out" ]; then
+    echo "ERROR: ${DEMOS_SA} must hold no role, but has: $(printf '%s' "$out" | tr '\n' ' ')" >&2
+    note "FAILED: ${DEMOS_SA_NAME} has project roles — remove them (gcloud projects remove-iam-policy-binding)"
+    verify_failed=1
+  else
+    note "ok: ${DEMOS_SA_NAME} holds no project role"
+  fi
+  rc=0
+  out="$(gcloud run services describe "$DEMOS_SERVICE" --project "$PROJECT" --region "$REGION" --format=json)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    note "FAILED: unverified — gcloud run services describe ${DEMOS_SERVICE} did not answer"; verify_failed=1
+  elif printf '%s\n' "$out" | grep -Eq 'secretKeyRef|"secretName"|run\.googleapis\.com/(vpc-access|network-interfaces)'; then
+    note "FAILED: ${DEMOS_SERVICE} has a secret or a VPC setting — re-run --only demos"; verify_failed=1
+  else
+    note "ok: ${DEMOS_SERVICE} has no secret and no VPC"
+  fi
+  rc=0
+  out="$(gcloud scheduler jobs describe "$SCHEDULER_JOB" --project "$PROJECT" --location "$REGION" \
+          --format='value(state)')" || rc=$?
+  if [ "$rc" -eq 0 ] && [ "$out" = "ENABLED" ]; then
+    note "ok: ${SCHEDULER_JOB} is ENABLED"
+  else
+    note "FAILED: ${SCHEDULER_JOB} state '${out}' (exit ${rc}), expected ENABLED"; verify_failed=1
+  fi
+}
+
+# ---- 11. the demos service (Phase 5, B1/B2): public demos on their own origin ---------------------
+if want demos; then
+  step demos
+  # Same image, `python -m code0 demos`. SA code0-demos has no role; no secrets (--clear-secrets) and
+  # no VPC (--clear-network) — generated code runs here, so nothing private may be reachable.
+  # --allow-unauthenticated: demos are public links. It asks code0 (/internal/demos/<id>) with its own
+  # Google ID token (audience = code0's URL) and downloads the code through a 300 s signed URL.
+  run gcloud run deploy "$DEMOS_SERVICE" --image "$IMAGE" --project "$PROJECT" --region "$REGION" \
+    --service-account "$DEMOS_SA" --args demos --port 8080 --cpu "$DEMOS_CPU" --memory "$DEMOS_MEMORY" \
+    --min-instances 0 --max-instances "$DEMOS_MAX_INSTANCES" --concurrency "$DEMOS_CONCURRENCY" \
+    --timeout 3600 --execution-environment gen2 --cpu-boost --allow-unauthenticated \
+    --clear-network --clear-secrets --set-env-vars "$DEMOS_ENV_FLAG"
+  if [ "$APPLY" -eq 1 ]; then
+    demos_service_ready || exit 1
+  else
+    printf '# then (checked with: gcloud run services describe %s --project %s --region %s): its URL must be %s\n' \
+      "$DEMOS_SERVICE" "$PROJECT" "$REGION" "$DEMOS_URL"
+  fi
+fi
+
+# ---- 12. the web service --------------------------------------------------------------------------
 if want service; then
   step service
   require_claude_token
+  if [ "$APPLY" -eq 1 ]; then
+    demos_service_ready || exit 1
+  else
+    printf '# requires %s at %s (checked with: gcloud run services describe %s --project %s --region %s)\n' \
+      "$DEMOS_SERVICE" "$DEMOS_URL" "$DEMOS_SERVICE" "$PROJECT" "$REGION"
+  fi
   svc_secrets="$SERVICE_SECRETS"
   if [ "$B3" -eq 1 ]; then
     if [ "$APPLY" -eq 0 ] || secret_has_version "$SECRET_GITHUB"; then
@@ -556,9 +709,31 @@ if want service; then
     "${VPC_FLAGS[@]}" --set-env-vars "$ENV_FLAG" --set-secrets "$svc_secrets"
 fi
 
-# ---- 12. verify (read-only) -----------------------------------------------------------------------
+# ---- 13. the tick (Phase 5, H4): Cloud Scheduler → POST /internal/tick every minute ---------------
+if want scheduler; then
+  step scheduler
+  # The only binding code0-scheduler ever gets: invoker on the code0 service (the service is public
+  # today, so code0's own token check is what lets the call in; this keeps it working if it goes private).
+  run gcloud run services add-iam-policy-binding "$SERVICE" --project "$PROJECT" --region "$REGION" \
+    --member "serviceAccount:${SCHEDULER_SA}" --role roles/run.invoker
+  # OIDC token of code0-scheduler, audience = the service URL (= CODE0_INTERNAL_URL); 300 s deadline;
+  # no retries — the next minute is the retry.
+  tick_flags=(--project "$PROJECT" --location "$REGION" --schedule "$TICK_SCHEDULE" --time-zone Etc/UTC
+              --uri "${INTERNAL_URL}/internal/tick" --http-method POST
+              --oidc-service-account-email "$SCHEDULER_SA" --oidc-token-audience "$INTERNAL_URL"
+              --attempt-deadline 300s --max-retry-attempts 0)
+  if exists gcloud scheduler jobs describe "$SCHEDULER_JOB" --project "$PROJECT" --location "$REGION"; then
+    run gcloud scheduler jobs update http "$SCHEDULER_JOB" "${tick_flags[@]}"
+  else
+    run gcloud scheduler jobs create http "$SCHEDULER_JOB" "${tick_flags[@]}"
+    [ "$APPLY" -eq 1 ] || note "  (an existing job → the same flags with \`gcloud scheduler jobs update http ${SCHEDULER_JOB}\`)"
+  fi
+fi
+
+# ---- 14. verify (read-only) -----------------------------------------------------------------------
 if want verify; then
   step verify
+  verify_failed=0
   if [ "$APPLY" -eq 1 ]; then
     urls="$(gcloud run services describe "$SERVICE" --project "$PROJECT" --region "$REGION" \
             --format='value(status.url,metadata.annotations."run.googleapis.com/urls")' 2>/dev/null || true)"
@@ -568,14 +743,14 @@ if want verify; then
     esac
     if curl -fsS --max-time 60 "${SERVICE_URL}/health"; then echo; else note "/health did not answer yet"; fi
   else
-    printf 'gcloud run services describe %s --project %s --region %s --format=value(status.url)\n' \
+    printf "gcloud run services describe %s --project %s --region %s --format='value(status.url)'\n" \
       "$SERVICE" "$PROJECT" "$REGION"
     printf 'curl -fsS %s/health\n' "$SERVICE_URL"
   fi
+  verify_phase5
   if [ "$B3" -eq 1 ]; then
     # B3: the job SA must appear in none of these policies. A policy that cannot be read is a failed
     # check (never an "ok"): the step reports it and the script exits non-zero.
-    verify_failed=0
     for pol in "storage buckets get-iam-policy gs://${BUCKET}" "secrets get-iam-policy ${SECRET_DB_URL}" \
                "secrets get-iam-policy ${SECRET_CLAUDE}"; do
       if [ "$APPLY" -eq 1 ]; then
@@ -596,10 +771,10 @@ if want verify; then
         printf 'gcloud %s --project %s   # must list no %s member\n' "$pol" "$PROJECT" "$JOB_SA"
       fi
     done
-    if [ "$verify_failed" -eq 1 ]; then
-      echo "ERROR: verify: the B3 IAM check did not pass (see above)." >&2
-      exit 1
-    fi
+  fi
+  if [ "$verify_failed" -eq 1 ]; then
+    echo "ERROR: verify: a check did not pass (see above)." >&2
+    exit 1
   fi
   note "HUMAN STEP (b): register in Zer0: ZER0_OIDC_CLIENTS += code0=${PUBLIC_URL}/auth/zer0/callback"
   note "  with the client secret from ${SECRET_ZER0} (deploy/README.md → Zer0 client registration)."

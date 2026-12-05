@@ -6,7 +6,7 @@ Same protocol as ``LocalRunner`` (``start`` / ``is_alive`` / ``stop``); selected
 * **start(build_id, env)** → Cloud Run Admin API v2 ``jobs.run`` on
   ``projects/<CODE0_GCP_PROJECT>/locations/<CODE0_GCP_REGION>/jobs/<CODE0_JOB_NAME>`` with overrides
   ``container_overrides=[{args: ["worker", "run", <build_id>], env: [CODE0_BUILD_CLAIM=…, …]}]``,
-  ``task_count=1`` and ``timeout=CODE0_JOB_TIMEOUT_S``. Returns ``"cloudrun:<execution name>"``
+  ``task_count=1`` and ``timeout=effective_job_timeout_s`` (23 400 s). Returns ``"cloudrun:<execution name>"``
   (the full resource name ``projects/…/jobs/…/executions/…`` from the operation's metadata). The
   long-running operation is **not** awaited — it completes when the execution does.
 * **Claim passing (Phase 4, slice 4B):** the execution overrides carry the dispatcher's env —

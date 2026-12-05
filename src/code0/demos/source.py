@@ -2,7 +2,7 @@
 "demos/source.py", "Demos on their own origin").
 
 5B: ``HttpDemoSource``, ``LocalProcessTokenProvider``, ``GrantedBundleStorage``. 5D:
-``MetadataIdTokenProvider`` (its body raises ``NotImplementedError`` until then).
+``MetadataIdTokenProvider`` (the Cloud Run demos service's ID token from the metadata server).
 
 DB-free by design: the demos app imports this module and must never load the DB engine or a driver
 (``tests/unit/demos/test_demos_no_db.py``, 5B). The service decides what is demoable
@@ -11,8 +11,12 @@ DB-free by design: the demos app imports this module and must never load the DB 
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,7 +35,10 @@ _SHA_RE = re.compile(r"^[0-9a-fA-F]{4,40}$")
 
 DemoKind = Literal["main", "partial"]
 
-_PENDING = "Phase 5 stub: implemented by a later slice"
+METADATA_HOST = "metadata.google.internal"        # GCE_METADATA_HOST overrides (tests, emulators)
+IDENTITY_PATH = "/computeMetadata/v1/instance/service-accounts/default/identity"
+METADATA_TIMEOUT_S = 5.0
+TOKEN_REFRESH_MARGIN_S = 300                      # refetch 5 min before expiry
 
 
 class DemoSourceError(Exception):
@@ -95,15 +102,68 @@ class HttpDemoSource:
 
 
 class MetadataIdTokenProvider:
-    """5D: a Google ID token of the demos service's SA from the Cloud Run metadata server
-    (``audience`` = ``CODE0_INTERNAL_URL``; ``GCE_METADATA_HOST``-aware)."""
+    """5D: a Google ID token of the demos service's SA from the Cloud Run metadata server —
+    ``GET http://<GCE_METADATA_HOST or metadata.google.internal>/computeMetadata/v1/instance/
+    service-accounts/default/identity?audience=<CODE0_INTERNAL_URL>&format=full`` with
+    ``Metadata-Flavor: Google`` (minting one's own ID token needs no IAM role and no secret).
+
+    The token is cached until 5 min before its ``exp`` (read from the unverified payload — the service
+    verifies it); concurrent callers share one fetch. Any failure → ``DemoSourceError``. The token is
+    never logged."""
 
     def __init__(self, audience: str, transport: Any = None):
         self.audience = audience
         self.transport = transport
+        host = (os.environ.get("GCE_METADATA_HOST") or METADATA_HOST).strip().rstrip("/")
+        self.url = f"http://{host}{IDENTITY_PATH}"
+        self._token: str | None = None
+        self._refresh_at = 0.0           # wall clock (exp is wall clock)
+        self._lock: asyncio.Lock | None = None
 
     async def token(self) -> str:
-        raise NotImplementedError(_PENDING)
+        if self._token is not None and time.time() < self._refresh_at:
+            return self._token
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            if self._token is not None and time.time() < self._refresh_at:
+                return self._token
+            token = await self._fetch()
+            exp = _jwt_exp(token)
+            if exp is None:
+                raise DemoSourceError("the metadata server sent an invalid ID token")
+            self._token, self._refresh_at = token, exp - TOKEN_REFRESH_MARGIN_S
+            return token
+
+    async def _fetch(self) -> str:
+        try:
+            async with httpx.AsyncClient(transport=self.transport, timeout=METADATA_TIMEOUT_S,
+                                         follow_redirects=False, trust_env=False) as client:
+                r = await client.get(self.url, params={"audience": self.audience, "format": "full"},
+                                     headers={"Metadata-Flavor": "Google"})
+        except httpx.HTTPError as exc:
+            log.warning("demo_id_token", extra={"decision": "unreachable", "error": type(exc).__name__})
+            raise DemoSourceError("the metadata server is unreachable") from exc
+        if r.status_code != 200:
+            log.warning("demo_id_token", extra={"decision": "refused", "status": r.status_code})
+            raise DemoSourceError(f"the metadata server answered {r.status_code}")
+        return r.text.strip()
+
+
+def _jwt_exp(token: str) -> float | None:
+    """``exp`` of a JWT's (unverified) payload, or None when it isn't a JWT with a numeric ``exp``."""
+    parts = token.split(".")
+    if len(parts) != 3 or not all(parts):
+        return None
+    try:
+        raw = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")))
+    except (ValueError, UnicodeError):
+        return None
+    exp = payload.get("exp") if isinstance(payload, dict) else None
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return None
+    return float(exp)
 
 
 class LocalProcessTokenProvider:
