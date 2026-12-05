@@ -1,0 +1,51 @@
+[project]
+name = "code0"
+version = "0.1.0"
+description = "code0 — smallTech's build agent (Zer0 line): idea -> intake -> autonomous harness build -> live demo"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "httpx>=0.27,<1",
+    "httpcore>=1.0.5,<2",  # notify/zer0.py builds its own httpcore.ConnectionPool
+    "pydantic>=2.7",
+    "pydantic-settings>=2.4",
+    "sqlalchemy>=2.0.30",
+    "psycopg[binary]>=3.2",
+    "alembic>=1.13",
+    "mcp>=2.3",
+    "pyjwt[crypto]>=2.9",
+    "itsdangerous>=2.2",
+    "python-multipart>=0.0.9",
+    "google-cloud-storage>=3.17.3",
+    "google-cloud-run>=0.16.3",
+    "cryptography>=51",
+    "google-cloud-secret-manager>=2.20",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "pytest-timeout>=2.3",
+    "playwright>=1.47",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/code0"]
+
+[tool.pytest.ini_options]
+# importlib: same-named test files in different tests/unit/<area>/ dirs (no __init__.py) must not clash
+addopts = "--import-mode=importlib"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+timeout = 120
+markers = [
+    "real_claude: runs the real claude CLI (needs CODE0_REAL_CLAUDE=1)",
+    "real_e2e: the long real end-to-end build (needs CODE0_REAL_E2E=1)",
+]
