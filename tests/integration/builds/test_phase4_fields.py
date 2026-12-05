@@ -231,6 +231,7 @@ def test_db_credentials_store_needs_a_key_in_production(monkeypatch):
 
     monkeypatch.setenv("CODE0_ENV", "production")
     monkeypatch.setenv("CODE0_SESSION_SECRET", "s" * 40)
+    monkeypatch.setenv("CODE0_DEMOS_URL", "https://demos.example.test")  # Phase 5: required there
     monkeypatch.setenv("CODE0_CREDENTIALS_STORE", "db")
     monkeypatch.delenv("CODE0_CREDENTIALS_KEY", raising=False)
     with pytest.raises((ConfigError, ValueError), match="CODE0_CREDENTIALS_KEY"):

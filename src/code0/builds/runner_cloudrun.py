@@ -167,7 +167,7 @@ class CloudRunJobRunner:
             container_overrides=[run_v2.RunJobRequest.Overrides.ContainerOverride(
                 args=["worker", "run", build_id], env=env_vars)],
             task_count=1,
-            timeout=f"{int(settings.job_timeout_s)}s",
+            timeout=f"{settings.effective_job_timeout_s}s",   # Phase 5 (H3): active cap + 30 min
         )
         return run_v2.RunJobRequest(name=job_path(settings), overrides=overrides)
 

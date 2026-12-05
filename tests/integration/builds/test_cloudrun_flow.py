@@ -166,7 +166,8 @@ def test_cloud_builds_chain_via_finished_nudge(start_server, fake_cloudrun, stub
     # B3 (4B): only the one-time claim + the service URL + CODE0_STORAGE=service — nothing secret
     assert set(env) == {"CODE0_BUILD_CLAIM", "CODE0_STORAGE", "CODE0_INTERNAL_URL"}
     assert env["CODE0_STORAGE"] == "service" and len(env["CODE0_BUILD_CLAIM"]) >= 40
-    assert req.overrides.task_count == 1 and req.overrides.timeout.total_seconds() == 86400
+    # Phase 5 (H3): pauses checkpoint and exit, so the timeout is the active cap + 30 min
+    assert req.overrides.task_count == 1 and req.overrides.timeout.total_seconds() == 23400
     assert rec["env_claim"] is True and rec["claimed"] is True
     row = load(first.id)
     assert row.runner_ref == f"cloudrun:{EXEC}code0-worker-00001"

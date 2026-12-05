@@ -85,6 +85,7 @@ async def test_dev_login_404_in_production(monkeypatch):
     from code0.main import create_app
 
     monkeypatch.setenv("CODE0_ENV", "production")
+    monkeypatch.setenv("CODE0_DEMOS_URL", "https://demos.example.test")  # Phase 5: required there
     reset_settings()
     app = create_app()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:

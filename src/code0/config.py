@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -27,12 +28,14 @@ class ConfigError(ValueError):
     """Raised when the configuration is invalid; the app refuses to start."""
 
 
-ProcessRole = Literal["service", "worker", "migrate"]
-_PROCESS_ROLES = ("service", "worker", "migrate")
+ProcessRole = Literal["service", "worker", "migrate", "demos"]
+_PROCESS_ROLES = ("service", "worker", "migrate", "demos")
 # Which code0 process this is. Set in code (never from the environment), so a deployment can't talk
 # the web service out of requiring CODE0_SESSION_SECRET. Only the service signs session cookies /
-# OIDC state; the build worker (`python -m code0 worker …`) and the migrate job (`alembic upgrade`)
-# never need the secret, so in production it is withheld from them (deploy/deploy.sh).
+# OIDC state; the build worker (`python -m code0 worker …`), the migrate job (`alembic upgrade`) and
+# the cloud demos service (`python -m code0 demos`, Phase 5) never need the secret, so in production it
+# is withheld from them (deploy/deploy.sh). The `demos` role is cloud-only: locally the demos app runs
+# inside the service process (it needs the in-memory local token), so it refuses CODE0_ENV=local.
 _process_role: ProcessRole = "service"
 
 
@@ -66,6 +69,35 @@ MAX_ANSWER_TIMEOUT_MIN = max(ANSWER_TIMEOUT_CHOICES)
 NotifierName = Literal["none", "log", "zer0"]
 # Phase 4: where tenant Claude logins live (spec/architecture.md → "Tenant Claude logins").
 CredentialsStoreName = Literal["env", "db", "secretmanager"]
+
+
+# Phase 5 (H3): one execution spends only active time (pauses checkpoint and exit) — the active-time cap
+# plus a 30-min margin for the final checkpoint, demo verify and repairs. Cloud Run's task timeout range.
+JOB_TIMEOUT_MARGIN_S = 1800
+JOB_TIMEOUT_MIN_S = 600
+JOB_TIMEOUT_MAX_S = 7 * 86400
+DEFAULT_GOOGLE_CERTS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+DEFAULT_GOOGLE_ISSUERS = "https://accounts.google.com,accounts.google.com"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def url_origin(url: str) -> str | None:
+    """``scheme://host[:port]`` of an http(s) URL, normalised (lower case, default port dropped);
+    None when ``url`` is not an absolute http(s) URL with a host."""
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in _DEFAULT_PORTS or not parts.hostname:
+        return None
+    host = parts.hostname.lower()
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    if port is None or port == _DEFAULT_PORTS[scheme]:
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
 
 
 def _default_worker_cmd() -> str:
@@ -120,7 +152,8 @@ class Settings(BaseSettings):
     gcp_project: str | None = None
     gcp_region: str = "us-central1"
     job_name: str = "code0-worker"
-    job_timeout_s: int = Field(default=86400, ge=600, le=7 * 86400)
+    # unset → effective_job_timeout_s = build_max_hours × 3600 + 1800 (Phase 5, H3)
+    job_timeout_s: int | None = Field(default=None, ge=JOB_TIMEOUT_MIN_S, le=JOB_TIMEOUT_MAX_S)
     uv_bin: str = "uv"
     demo_max_running: int = Field(default=3, ge=1)
     demo_idle_min: float = Field(default=15.0, gt=0)
@@ -147,8 +180,25 @@ class Settings(BaseSettings):
     github_private: bool = True
     mcp_token: SecretStr | None = None        # unset → /mcp answers 404
 
+    # Phase 5 (spec/architecture.md → Configuration, "Hardening (Phase 5)")
+    demos_url: str | None = None              # unset → local in-process demos on demos_port
+    demos_port: int = Field(default=8002, ge=0, le=65535)  # 0 = no local demos server
+    demos_sa_email: str | None = None         # Google-token caller allowed on /internal/demos/*
+    scheduler_sa_email: str | None = None     # Google-token caller allowed on /internal/tick
+    google_certs_url: str = DEFAULT_GOOGLE_CERTS_URL
+    google_issuers: str = DEFAULT_GOOGLE_ISSUERS   # comma-separated
+    demo_first_hits_per_min: int = Field(default=6, ge=1)
+    demo_max_queued: int = Field(default=12, ge=0)
+    intake_idle_days: float = Field(default=7.0, gt=0)
+    db_pool_size: int = Field(default=10, ge=1)
+    db_max_overflow: int = Field(default=10, ge=0)
+    db_pool_timeout_s: float = Field(default=10.0, gt=0)
+    sse_per_user: int = Field(default=4, ge=1)
+    sse_max: int = Field(default=150, ge=1)
+
     @field_validator("harness_dir", "tz", "zer0_issuer", "gcs_bucket", "internal_url",
-                     "gcp_project", "zer0_notify_url", "service_account_email", mode="before")
+                     "gcp_project", "zer0_notify_url", "service_account_email", "demos_url",
+                     "demos_sa_email", "scheduler_sa_email", "job_timeout_s", mode="before")
     @classmethod
     def _empty_is_none(cls, v):
         return None if isinstance(v, str) and v.strip() == "" else v
@@ -158,7 +208,8 @@ class Settings(BaseSettings):
     def _empty_worker_cmd(cls, v):
         return _default_worker_cmd() if isinstance(v, str) and v.strip() == "" else v
 
-    @field_validator("github_org", "github_api_url", mode="before")
+    @field_validator("github_org", "github_api_url", "google_certs_url", "google_issuers",
+                     mode="before")
     @classmethod
     def _empty_is_default(cls, v, info):
         if isinstance(v, str) and v.strip() == "":
@@ -173,6 +224,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check(self) -> "Settings":
+        if _process_role == "demos" and self.env == "local":
+            raise ConfigError("the demos service (python -m code0 demos) refuses CODE0_ENV=local: "
+                              "locally python -m code0 serves the demos app itself")
+        self._check_demos_url()
         if self.dev_login and self.env != "local":
             raise ConfigError("CODE0_DEV_LOGIN=1 is only allowed with CODE0_ENV=local")
         if self.runner == "cloudrun" and not (self.gcp_project and self.gcp_region and self.job_name):
@@ -195,13 +250,28 @@ class Settings(BaseSettings):
         if self.session_secret is None:
             if self.env != "local":
                 if _process_role != "service":
-                    return self  # worker / migrate: no cookies to sign → secret not provisioned
+                    return self  # worker / migrate / demos: no cookies to sign → no secret
                 raise ConfigError("CODE0_SESSION_SECRET is required outside CODE0_ENV=local")
             # Assumed: locally an unset secret gets a random per-process value (login cookies
             # simply don't survive a restart). Production must set it.
             object.__setattr__(self, "session_secret", SecretStr(secrets.token_urlsafe(48)))
             self._session_secret_ephemeral = True
+        if self.env != "local" and _process_role == "service" and self.demos_url is None:
+            # Checked last so the older, more basic refusals keep their messages. The production
+            # service never serves a demo itself (B1/B2): every demo link points at the demos origin.
+            raise ConfigError("CODE0_DEMOS_URL is required with CODE0_ENV=production (the demos "
+                              "origin, e.g. https://code0-demos-<project number>.<region>.run.app)")
         return self
+
+    def _check_demos_url(self) -> None:
+        if self.demos_url is None:
+            return
+        demos = url_origin(self.demos_url)
+        if demos is None:
+            raise ConfigError("CODE0_DEMOS_URL must be an absolute http(s) URL (the demos origin)")
+        if demos == url_origin(self.public_url):
+            raise ConfigError("CODE0_DEMOS_URL must not share an origin with CODE0_PUBLIC_URL "
+                              "(a demo page must never run on code0's origin)")
 
     # Set only by the validator above — a private attribute, so no env var can claim it.
     _session_secret_ephemeral: bool = PrivateAttr(default=False)
@@ -222,6 +292,28 @@ class Settings(BaseSettings):
     @property
     def effective_internal_url(self) -> str:
         return self.internal_url or f"http://127.0.0.1:{self.port}"
+
+    @property
+    def effective_demos_url(self) -> str:
+        """Base URL of the demos origin (no trailing slash): ``CODE0_DEMOS_URL``, else the local
+        in-process demos server ``http://127.0.0.1:<CODE0_DEMOS_PORT>``."""
+        if self.demos_url:
+            return self.demos_url.strip().rstrip("/")
+        return f"http://127.0.0.1:{self.demos_port}"
+
+    @property
+    def effective_job_timeout_s(self) -> int:
+        """Per-execution Cloud Run task timeout: ``CODE0_JOB_TIMEOUT_S``, else
+        ``build_max_hours × 3600 + 1800`` (23 400 s by default), within Cloud Run's 600 s – 7 d."""
+        if self.job_timeout_s is not None:
+            return int(self.job_timeout_s)
+        derived = int(self.build_max_hours * 3600) + JOB_TIMEOUT_MARGIN_S
+        return max(JOB_TIMEOUT_MIN_S, min(JOB_TIMEOUT_MAX_S, derived))
+
+    @property
+    def google_issuer_list(self) -> tuple[str, ...]:
+        """``CODE0_GOOGLE_ISSUERS`` split on commas (blanks dropped)."""
+        return tuple(p.strip() for p in self.google_issuers.split(",") if p.strip())
 
     @property
     def data_path(self) -> Path:
