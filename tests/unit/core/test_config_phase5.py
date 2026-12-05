@@ -47,7 +47,7 @@ def test_phase5_defaults_match_the_configuration_table():
     assert (s.demos_sa_email, s.scheduler_sa_email) == (None, None)
     assert s.google_certs_url == "https://www.googleapis.com/oauth2/v3/certs"
     assert s.google_issuer_list == ("https://accounts.google.com", "accounts.google.com")
-    assert (s.demo_first_hits_per_min, s.demo_max_queued) == (6, 12)
+    assert (s.demo_first_hits_per_min, s.demo_max_queued, s.demo_lookups_per_min) == (6, 12, 30)
     assert s.intake_idle_days == 7
     assert (s.db_pool_size, s.db_max_overflow, s.db_pool_timeout_s) == (10, 10, 10)
     assert (s.sse_per_user, s.sse_max) == (4, 150)
@@ -61,11 +61,12 @@ def test_env_vars_are_read(monkeypatch):
     monkeypatch.setenv("CODE0_GOOGLE_ISSUERS", " https://issuer.test , ,other ")
     monkeypatch.setenv("CODE0_DEMO_FIRST_HITS_PER_MIN", "2")
     monkeypatch.setenv("CODE0_SSE_MAX", "7")
+    monkeypatch.setenv("CODE0_DEMO_LOOKUPS_PER_MIN", "5")
     s = make()
     assert s.effective_demos_url == DEMOS           # trailing slash dropped
     assert s.demos_sa_email.startswith("code0-demos@") and s.scheduler_sa_email.startswith("code0-sch")
     assert s.google_issuer_list == ("https://issuer.test", "other")
-    assert (s.demo_first_hits_per_min, s.sse_max) == (2, 7)
+    assert (s.demo_first_hits_per_min, s.sse_max, s.demo_lookups_per_min) == (2, 7, 5)
 
 
 @pytest.mark.parametrize("name", ["CODE0_DEMOS_URL", "CODE0_DEMOS_SA_EMAIL", "CODE0_SCHEDULER_SA_EMAIL",
@@ -86,6 +87,7 @@ def test_demos_port_follows_the_setting_and_zero_means_no_local_server():
 
 
 @pytest.mark.parametrize("field, bad", [("demo_first_hits_per_min", 0), ("demo_max_queued", -1),
+                                        ("demo_lookups_per_min", 0),
                                         ("db_pool_size", 0), ("db_max_overflow", -1),
                                         ("db_pool_timeout_s", 0), ("sse_per_user", 0), ("sse_max", 0),
                                         ("intake_idle_days", 0)])

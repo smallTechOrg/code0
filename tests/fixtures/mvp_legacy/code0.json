@@ -1,0 +1,1 @@
+{"version": 1, "kind": "asgi", "app": "app.main:app", "health_path": "/healthz"}

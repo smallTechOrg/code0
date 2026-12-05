@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -312,6 +313,7 @@ class _FakeServer:
 
     def __init__(self, config):
         self.name, self.stop_on_its_own = config
+        self.config = SimpleNamespace(host="127.0.0.1", port=0)
         self.should_exit = self.force_exit = False
         self.started = True
         self.seen: tuple[bool, bool] | None = None
@@ -366,6 +368,28 @@ async def test_serve_all_first_signal_is_graceful_second_forces(monkeypatch):
     handlers[signal.SIGINT]()                     # a second signal while shutting down: force
     await asyncio.wait_for(task, 5)
     assert a.seen == b.seen == (True, True)
+
+
+async def test_serve_all_a_signal_before_startup_is_a_clean_stop_not_a_start_failure(monkeypatch,
+                                                                                     caplog):
+    """5B audit carry-over: SIGTERM/SIGINT before both servers started is a deliberate stop → exit 0
+    and no ``server_failed_to_start``."""
+    import asyncio
+    import logging
+
+    task, handlers, (a, b) = await _serve_fakes(monkeypatch, [("a", False), ("b", False)])
+    b.started = False                             # b was still starting when the signal came
+    with caplog.at_level(logging.ERROR, logger="code0"):
+        handlers[signal.SIGINT]()
+        assert await asyncio.wait_for(task, 5) == 0
+    assert "server_failed_to_start" not in caplog.text
+
+    # without a signal, a server that never started is still a start failure (exit 1)
+    task, _, (a, b) = await _serve_fakes(monkeypatch, [("a", False), ("b", True)])
+    b.started = False
+    with caplog.at_level(logging.ERROR, logger="code0"):
+        assert await asyncio.wait_for(task, 5) == 1
+    assert "server_failed_to_start" in caplog.text
 
 
 def _listening_ports(pid: int) -> set[int]:

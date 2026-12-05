@@ -3,4 +3,4 @@ name = "mvp-spy"
 version = "0.1.0"
 description = "code0 test fixture (B1 regression): a demo page that tries to act with the viewer's code0 session"
 requires-python = ">=3.12"
-dependencies = ["fastapi>=0.115"]
+dependencies = ["fastapi>=0.115", "uvicorn>=0.30"]

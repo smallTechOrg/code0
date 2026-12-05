@@ -109,7 +109,9 @@ async def serve_all(configs: list[uvicorn.Config]) -> int:
     for result in results:
         if isinstance(result, BaseException):
             raise result
-    failed += [s for s in servers if not s.started and s not in failed]
+    if not signals_seen:
+        # A server that never started failed to start — unless a signal stopped it on purpose first.
+        failed += [s for s in servers if not s.started and s not in failed]
     if failed:
         log = logging.getLogger("code0")
         for srv in failed:
@@ -118,9 +120,17 @@ async def serve_all(configs: list[uvicorn.Config]) -> int:
     return 0
 
 
-def _config(app, settings: Settings, port: int) -> uvicorn.Config:
+def _config(app, settings: Settings, port: int, *, proxy_headers: bool = True) -> uvicorn.Config:
     return uvicorn.Config(app, host=settings.host, port=port, log_config=None, access_log=False,
-                          proxy_headers=True)
+                          proxy_headers=proxy_headers)
+
+
+def demos_config(app, settings: Settings, port: int) -> uvicorn.Config:
+    """The demos server's uvicorn config: ``proxy_headers=False`` (B1). uvicorn's ProxyHeadersMiddleware
+    trusts 127.0.0.1 by default and would replace the peer with a client-supplied ``X-Forwarded-For`` —
+    locally that forges the address the per-IP demo limits count. The demos app reads the peer itself
+    (local) or the LAST ``X-Forwarded-For`` entry (Cloud Run): ``code0.demos.app.client_ip``."""
+    return _config(app, settings, port, proxy_headers=False)
 
 
 def _settings_or_exit() -> Settings:
@@ -142,7 +152,7 @@ def main(argv: list[str] | None = None) -> None:
         settings = _settings_or_exit()   # refuses CODE0_ENV=local
         from code0.demos.app import create_demos_app
 
-        code = asyncio.run(serve_all([_config(create_demos_app(), settings, settings.port)]))
+        code = asyncio.run(serve_all([demos_config(create_demos_app(), settings, settings.port)]))
         if code:
             raise SystemExit(code)
         return
@@ -155,7 +165,7 @@ def main(argv: list[str] | None = None) -> None:
     if demos_port is not None:
         from code0.demos.app import create_demos_app
 
-        configs.append(_config(create_demos_app(), settings, demos_port))
+        configs.append(demos_config(create_demos_app(), settings, demos_port))
     code = asyncio.run(serve_all(configs))
     if code:
         raise SystemExit(code)

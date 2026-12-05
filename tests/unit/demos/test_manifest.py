@@ -14,7 +14,12 @@ def _repo(tmp_path, manifest, lock=True):
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "pyproject.toml").write_text("[project]\nname='x'\nversion='0'\n")
     if lock:
-        (tmp_path / "uv.lock").write_text("version = 1\n")
+        # Phase 5 (M6): ``check`` also wants the server in the lock
+        # (a regular dependency of the root project, F3)
+        (tmp_path / "uv.lock").write_text(
+            'version = 1\n\n[[package]]\nname = "x"\nversion = "0"\nsource = { virtual = "." }\n'
+            'dependencies = [{ name = "gunicorn" }, { name = "uvicorn" }]\n'
+            '\n[[package]]\nname = "gunicorn"\n\n[[package]]\nname = "uvicorn"\n')
     if manifest is not None:
         (tmp_path / "code0.json").write_text(manifest if isinstance(manifest, str) else json.dumps(manifest))
     return tmp_path

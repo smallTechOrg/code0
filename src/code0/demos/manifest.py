@@ -6,7 +6,8 @@ Format (repo root, UTF-8 JSON object, unknown keys rejected)::
 
 ``health_path`` is relative to the demo's base path (``/apps/<id>``), starts with ``/`` and must
 answer HTTP 200 without login. The repo must also carry ``pyproject.toml`` and a committed ``uv.lock``
-(the launcher runs ``uv sync --frozen``).
+(the launcher runs ``uv sync --frozen``); since Phase 5 (M6) its ``uv.lock`` must also carry the server
+(uvicorn for asgi, gunicorn for wsgi) — ``check`` enforces that for new builds.
 
 ``check(repo_dir)`` is what the build worker calls after a successful session: ``None`` when the
 repo is launchable, else a plain-English problem string that is fed to the repair prompt.
@@ -105,9 +106,23 @@ def load(repo_dir: Path) -> Manifest:
 
 
 def check(repo_dir: Path) -> str | None:
-    """``None`` if the repo has a valid manifest + lockfile, else the problem (plain English)."""
+    """``None`` if the repo has a valid manifest + lockfile whose lock carries the server, else the
+    problem (plain English).
+
+    Phase 5 (M6): the server (uvicorn for asgi, gunicorn for wsgi) must be a regular dependency in
+    ``uv.lock`` — code0 starts it with ``uv run --frozen --no-sync``. A missing server is a manifest
+    problem (repair prompt, then ``no_manifest``). ``load`` does not demand it: serving an MVP built
+    before Phase 5 falls back to the launcher's pinned legacy server instead.
+    """
+    from code0.demos import launcher   # launcher imports this module
+
     try:
-        load(repo_dir)
+        m = load(repo_dir)
     except ManifestError as exc:
         return str(exc)
+    if not launcher.server_in_lock(Path(repo_dir), m.kind):
+        server = launcher.SERVER_FOR_KIND[m.kind]
+        return (f"{server} is not in uv.lock — add {server} as a regular dependency in pyproject.toml "
+                f"and commit the updated uv.lock (code0 starts {m.kind} apps with "
+                f"`uv run --frozen --no-sync {server} …` and installs nothing else)")
     return None

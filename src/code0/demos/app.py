@@ -8,6 +8,9 @@ spec/architecture.md → "Demos on their own origin").
   ``demos.proxy``). While starting, HTML requests get the "Starting demo…" page (200, ``Refresh: 2``),
   others 503 ``demo_starting`` with ``Retry-After: 2``; failures a plain HTML page ("This demo isn't
   available: …" + log tail); the service unreachable or refusing → 503 "Demos are unavailable right now";
+  (5C, H1) a new start beyond the per-IP first-hit limit → 429 page / ``rate_limited``; the start queue
+  full → 503 "Demos are busy right now" page / ``unavailable``, ``Retry-After: 30``. A queued start gets
+  the same "Starting demo…" page as a starting one;
 - ``GET /health`` → ``{"ok": true, "running": n, "starting": n}`` (no DB);
 - anything else → the plain 404 page.
 
@@ -29,7 +32,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from code0.config import get_settings
 from code0.demos import launcher, proxy, urls
-from code0.demos.manager import DemoManager, Lookup
+from code0.demos.manager import BUSY, RATE_LIMITED, DemoManager, Lookup
 from code0.demos.source import DemoSource, HttpDemoSource, IdTokenProvider
 from code0.errors import envelope
 from code0.logging import RequestLoggingMiddleware, get_logger
@@ -125,6 +128,39 @@ def _error(look: Lookup) -> Response:
     return error_page(look.status, look.reason, look.log_tail)
 
 
+def _limited(request: Request) -> Response:
+    """(H1/F2) 429: this client IP started too many demos, or asked about too many that are not running,
+    in the last minute."""
+    headers = {"Retry-After": "60"}
+    if _wants_html(request):
+        return _page("Too many demos", f"<h1>Too many demos</h1><p>{html.escape(RATE_LIMITED)}</p>",
+                     429, headers)
+    return JSONResponse(envelope("rate_limited", RATE_LIMITED), status_code=429,
+                        headers={**headers, **_NO_STORE})
+
+
+def _busy(request: Request) -> Response:
+    """(H1) 503: too many demos are already waiting for a start slot."""
+    headers = {"Retry-After": "30"}
+    if _wants_html(request):
+        return _page("Demos are busy", f"<h1>Demos are busy</h1><p>{html.escape(BUSY)}</p>", 503,
+                     headers)
+    return JSONResponse(envelope("unavailable", BUSY), status_code=503, headers={**headers, **_NO_STORE})
+
+
+def client_ip(request: Request) -> str:
+    """The client address the per-IP limits count. Locally the socket peer (uvicorn runs the demos app
+    with ``proxy_headers=False``, so a forged ``X-Forwarded-For`` never replaces it); on Cloud Run the
+    LAST ``X-Forwarded-For`` entry (the one Google's front end appended — earlier ones are
+    client-supplied). > Assumed (spec): Cloud Run appends it for direct ``*.run.app`` traffic."""
+    peer = request.client.host if request.client else "unknown"
+    if get_settings().env == "local":
+        return peer
+    xff = request.headers.get("x-forwarded-for") or ""
+    last = xff.rsplit(",", 1)[-1].strip()
+    return last or peer
+
+
 # ---- the manager --------------------------------------------------------------------------------------
 
 
@@ -145,7 +181,9 @@ def default_source() -> DemoSource:
 def _new_manager(source: DemoSource) -> DemoManager:
     s = get_settings()
     return DemoManager(demos_dir=s.data_path / "demos", source=source,
-                       max_running=s.demo_max_running, idle_s=s.demo_idle_min * 60)
+                       max_running=s.demo_max_running, idle_s=s.demo_idle_min * 60,
+                       first_hits_per_min=s.demo_first_hits_per_min, max_queued=s.demo_max_queued,
+                       lookups_per_min=s.demo_lookups_per_min)
 
 
 def get_manager(app: FastAPI) -> DemoManager:
@@ -206,9 +244,13 @@ def create_demos_app(source: DemoSource | None = None) -> FastAPI:
         if not launcher.valid_build_id(build_id):
             return error_page(404, NO_DEMO)
         manager = get_manager(request.app)
-        look = await manager.lookup(build_id)
+        look = await manager.lookup(build_id, client_ip=client_ip(request))
         if look.kind == "starting":
             return _starting(request)
+        if look.kind == "limited":
+            return _limited(request)
+        if look.kind == "busy":
+            return _busy(request)
         if look.kind == "error" or look.state is None or look.state.proc is None:
             return _error(look)
         st = look.state

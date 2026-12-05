@@ -189,6 +189,7 @@ class Settings(BaseSettings):
     google_issuers: str = DEFAULT_GOOGLE_ISSUERS   # comma-separated
     demo_first_hits_per_min: int = Field(default=6, ge=1)
     demo_max_queued: int = Field(default=12, ge=0)
+    demo_lookups_per_min: int = Field(default=30, ge=1)
     intake_idle_days: float = Field(default=7.0, gt=0)
     db_pool_size: int = Field(default=10, ge=1)
     db_max_overflow: int = Field(default=10, ge=0)

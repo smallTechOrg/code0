@@ -217,7 +217,7 @@ class FakeLauncher:
         dest.mkdir(parents=True, exist_ok=True)
         return Manifest(version=1, kind="asgi", app="a:b")
 
-    def start(self, build_id, dir, manifest, port):
+    def start(self, build_id, dir, manifest, port, legacy=None):
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                              start_new_session=True)
         return launcher.DemoProcess(build_id, port, p, dir, manifest.kind)

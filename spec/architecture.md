@@ -230,8 +230,15 @@ Demo launch commands (env scrubbed to `PATH`, `HOME`, `LANG`, `UV_CACHE_DIR` plu
 from the MVP's own lockfile — nothing is fetched from PyPI at start:
 - asgi: `uv run --frozen --no-sync uvicorn <app> --host 127.0.0.1 --port <P> --root-path /apps/<id>`
 - wsgi: `uv run --frozen --no-sync gunicorn <app> --bind 127.0.0.1:<P>` with `SCRIPT_NAME=/apps/<id>`
-- `launcher.server_in_lock(dir, kind)`: `uv.lock` has a `[[package]]` named `uvicorn` (asgi) / `gunicorn`
-  (wsgi). New builds must have it (prompt rule in `_rules.md` + the worker's manifest check → a repair
+- `launcher.server_in_lock(dir, kind) -> bool`: `uvicorn` (asgi) / `gunicorn` (wsgi) is reachable in
+  `uv.lock`'s dependency graph from the **root project** — the `[[package]]` whose `source` is
+  `{ editable = "." }` or `{ virtual = "." }`. The walk follows only each package's regular
+  `dependencies`, plus the extras a dependency entry explicitly requests (e.g. `fastapi[standard]` follows
+  `fastapi`'s `standard` optional-dependencies). It ignores the root's own `optional-dependencies` and its
+  `dev-dependencies` / dependency groups (a server present only there does not count). It returns False
+  when `uv.lock` is missing, a symlink, malformed TOML, larger than 4 MB, or has no root project. It is
+  blocking file I/O, so it runs off the event loop: on the demo executor, right after `prepare` (see "Demo
+  start control"). New builds must have it (prompt rule in `_rules.md` + the worker's manifest check → a repair
   round, then `no_manifest`). **Existing MVPs** built before Phase 5 may not: for them only, the launcher
   falls back to `uv run --frozen --no-sync --with uvicorn==<LEGACY_UVICORN> …` (`gunicorn==<LEGACY_GUNICORN>`)
   — exact versions pinned as constants in `demos/launcher.py` (the versions in code0's own `uv.lock` at
@@ -516,6 +523,7 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_SCHEDULER_SA_EMAIL` | unset (no Google-token caller accepted for `/internal/tick`) | (Phase 5) service: the `code0-scheduler` SA email whose Google ID tokens may call `/internal/tick` |
 | `CODE0_GOOGLE_CERTS_URL` / `CODE0_GOOGLE_ISSUERS` | `https://www.googleapis.com/oauth2/v3/certs` / `https://accounts.google.com,accounts.google.com` | (Phase 5) where Google ID tokens are verified; tests point it at `fake_google_oidc.py` |
 | `CODE0_DEMO_FIRST_HITS_PER_MIN` | `6` | (Phase 5, H1) demos app: demo starts one client IP may trigger per minute (429 page beyond) |
+| `CODE0_DEMO_LOOKUPS_PER_MIN` | `30` | (Phase 5, F2) demos app: requests one client IP may make per minute that need a source lookup (no running/starting demo for that build, not answered by the 30 s "no demo" cache); beyond → 429 `rate_limited`, `Retry-After: 60`, source not called |
 | `CODE0_DEMO_MAX_QUEUED` | `12` | (Phase 5, H1) demos app: demos waiting for a start slot at once (beyond → 503 "busy" page) |
 | `CODE0_INTAKE_IDLE_DAYS` | `7` | (Phase 5, M2) an intake untouched this long is cancelled by the tick |
 | `CODE0_DB_POOL_SIZE` / `CODE0_DB_MAX_OVERFLOW` / `CODE0_DB_POOL_TIMEOUT_S` | `10` / `10` / `10` | (Phase 5, M1) explicit SQLAlchemy pool sizing (service; the migrate job uses the defaults) |
@@ -843,7 +851,7 @@ is in spec/roadmap.md → Phase 5. Each subsection describes the design **after*
 | | Local (dev, tests) | Cloud |
 |---|---|---|
 | code0 service | `python -m code0` on `CODE0_PORT` (8001) | Cloud Run `code0` |
-| demos app | the **same process** serves `code0.demos.app:create_demos_app()` as a second uvicorn server on `CODE0_HOST:CODE0_DEMOS_PORT` (8002), both servers in one event loop (`uvicorn.Server(...).serve()` gathered) — a different origin (port; and `127.0.0.1` vs the default `localhost` public URL is a different site too) | Cloud Run `code0-demos` (same image, `python -m code0 demos`), SA `code0-demos` with **no IAM role**, no secrets, no VPC egress, env = only `CODE0_ENV`, `CODE0_INTERNAL_URL` (code0's URL), `CODE0_DEMOS_URL` (its own), demo limits, `CODE0_LOG_LEVEL` |
+| demos app | the **same process** serves `code0.demos.app:create_demos_app()` as a second uvicorn server on `CODE0_HOST:CODE0_DEMOS_PORT` (8002), both servers in one event loop (`uvicorn.Server(...).serve()` gathered; the demos server with `proxy_headers=False`, see "Demo start control") — a different origin (port; and `127.0.0.1` vs the default `localhost` public URL is a different site too) | Cloud Run `code0-demos` (same image, `python -m code0 demos`), SA `code0-demos` with **no IAM role**, no secrets, no VPC egress, env = only `CODE0_ENV`, `CODE0_INTERNAL_URL` (code0's URL), `CODE0_DEMOS_URL` (its own), demo limits, `CODE0_LOG_LEVEL` |
 | `CODE0_DEMOS_URL` | unset → `http://127.0.0.1:<CODE0_DEMOS_PORT>` | `https://code0-demos-<project number>.us-central1.run.app` (deterministic, set on both services) |
 | who calls `/internal/demos/{id}` | the in-process demos app, `Authorization: Bearer <local process token>` | the demos service, `Authorization: Bearer <Google ID token of code0-demos, aud = CODE0_INTERNAL_URL>` |
 | bundle download | `/internal/blob/…` HMAC URL (the existing local grant) | GCS V4 signed GET URL signed by `code0-run` (existing `signBlob`) |
@@ -950,20 +958,46 @@ granted bundle, or the VPC. (Narrowing the last item needs per-tenant demos serv
 All in the demos app's `DemoManager` (`demos/manager.py`), a refactor of the existing class:
 - **`asyncio.Semaphore(max_running)` around prepare + start + health wait.** A state waiting for the
   semaphore is `starting` with `queued = True` (the page and 503 say "Starting…"; log `demo action=queued`).
-  Before spawning, the start evicts least-recently-hit **running** demos until `running < max_running`
-  (the old "return if others are starting" exit is gone: starts are already bounded by the semaphore).
+  Before spawning, the start evicts least-recently-hit **running** demos until fewer than `max_running`
+  demo processes are alive, counting `stopping` demos whose process has not exited, and waits for those
+  stopping demos to finish (see "Eviction invariant"). A stop that is cancelled still counts its process as
+  alive until the stop itself completes. (The old "return if others are starting" exit is gone: starts are
+  already bounded by the semaphore.)
   So at most `max_running` prepares run at once and at most `max_running` demos run.
+- **Eviction invariant:** at most `max_running` demo **processes** are alive at once, counting demos still
+  in `stopping` whose process has not exited yet (an evicted demo holds its slot until its process is
+  gone, not merely until its state changes). A start that needs a slot evicts as above and then **waits
+  for the stopping demo's process to exit** before it spawns its own.
 - **Dedicated executor:** every blocking call of the manager (`prepare`, `launcher.stop`, the source's
   sync parts, cleanup) runs on its own `ThreadPoolExecutor(max_workers=max_running + 2,
   thread_name_prefix="demo")` via `loop.run_in_executor`, never the default executor — so locally a slow
   `uv sync` can't starve the service's dispatcher/intake/outbox threads that share the process.
+- **Lookup check order (F2):** a request with no running or starting state for its build goes through,
+  in order: negative cache → per-IP first-hit check (6/min) together with the queue cap (below) →
+  per-IP lookup budget (check and record) → source call. The first check that answers ends the request,
+  so a "busy" 503 from the queue cap (like a first-hit 429) spends no lookup budget.
+- **Negative cache (F2):** a 404 "no demo" answer from the source is cached per build id for
+  `NO_DEMO_TTL_S` (30 s), in an LRU of at most `MAX_NO_DEMO` (4096) build ids (least recently used dropped
+  first). A request that hits a cached 404 gets the 404 page with no source call and is **free**: it does
+  not count against the lookup budget (nothing is spent). Source errors (unreachable, 5xx, refused) are
+  never cached.
+- **Per-IP lookup budget (F2):** every demos-app request that reaches the source — no running or
+  starting state for that build, not answered by the negative cache, whether or not the build turns out
+  to be demoable — counts against `CODE0_DEMO_LOOKUPS_PER_MIN` (30) per client IP per minute (sliding
+  window, bounded LRU of 4096 IPs). Over the budget → 429 (the same page / JSON `rate_limited` as below,
+  `Retry-After: 60`) and the source is **not** called. Requests to a running or starting demo and
+  negative-cache hits are never counted. This keeps one IP from spending the service's single 120/min
+  `/internal/demos/*` budget and turning every real start into 503.
 - **Per-IP first-hit limit:** a lookup that would create a new start is allowed
   `CODE0_DEMO_FIRST_HITS_PER_MIN` (6) times per client IP per minute (sliding window, bounded LRU of 4096
   IPs); beyond → 429 HTML page "Too many demos were started from your network. Try again in a minute."
-  (JSON `rate_limited` for non-HTML). Hits on running/starting demos are never limited. Client IP:
-  locally the socket peer; on Cloud Run the **last** `X-Forwarded-For` entry (the one Google's front end
-  appended; earlier entries are client-supplied). > **Assumed:** Cloud Run appends the client address as
-  the last `X-Forwarded-For` element for direct `*.run.app` traffic.
+  (JSON `rate_limited` for non-HTML). Hits on running/starting demos are never limited.
+- **Client IP** (`client_ip`, both limits): both demos servers run uvicorn with proxy headers **off**
+  (`proxy_headers=False`), so uvicorn never rewrites the peer from `X-Forwarded-For`. Locally (the
+  in-process demos server) `client_ip` is the raw socket peer and `X-Forwarded-For` is ignored; on Cloud
+  Run (`python -m code0 demos`) the app reads the **last** `X-Forwarded-For` entry itself (the one Google's
+  front end appended; earlier entries are client-supplied). > **Assumed:** Cloud Run appends the client
+  address as the last `X-Forwarded-For` element for direct `*.run.app` traffic.
 - **Queue cap:** more than `CODE0_DEMO_MAX_QUEUED` (12) states waiting for the semaphore → a new start is
   refused with the 503 page "Demos are busy right now. Try again in a minute." (`Retry-After: 30`).
 - **L5:** `start_count` is replaced by a bounded counter (an LRU dict of ≤ 1024 build ids, used only by
@@ -972,8 +1006,8 @@ All in the demos app's `DemoManager` (`demos/manager.py`), a refactor of the exi
 - **M6:** launch commands in "Interfaces" above (`--no-sync`, server from the lockfile, pinned legacy
   fallback). The prompt rule (`prompts/_rules.md`, RUN MANIFEST block): "uvicorn (asgi) or gunicorn (wsgi)
   must be a regular dependency in pyproject.toml/uv.lock — code0 starts it with `uv run --frozen
-  --no-sync`". The worker's manifest check (`demos/manifest.py` + `launcher.server_in_lock`) treats a
-  missing server as a manifest problem (repair prompt, then `no_manifest`); `verify_snapshot` uses the
+  --no-sync`". The worker's manifest check (`demos/manifest.py` + `launcher.server_in_lock`, root-project
+  dependency walk as in "Interfaces") treats a missing server as a manifest problem (repair prompt, then `no_manifest`); `verify_snapshot` uses the
   same launch command as serving.
 
 ### Background work while scaled to zero (H4, M2)

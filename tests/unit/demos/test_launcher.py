@@ -33,10 +33,12 @@ def test_launch_argv(monkeypatch):
     monkeypatch.setenv("CODE0_UV_BIN", "/opt/uv --quiet")
     reset_settings()
     asgi = launcher.launch_argv(BID, Manifest(version=1, kind="asgi", app="app.main:app"), 4321)
-    assert asgi == ["/opt/uv", "--quiet", "run", "--frozen", "--with", "uvicorn>=0.30", "uvicorn",
+    # Phase 5 (M6): the server comes from the MVP's lock (--no-sync, no --with); legacy cases in
+    # tests/unit/demos/test_launch_argv.py
+    assert asgi == ["/opt/uv", "--quiet", "run", "--frozen", "--no-sync", "uvicorn",
                     "app.main:app", "--host", "127.0.0.1", "--port", "4321", "--root-path", f"/apps/{BID}"]
     wsgi = launcher.launch_argv(BID, Manifest(version=1, kind="wsgi", app="wsgi:app"), 4321)
-    assert wsgi[:7] == ["/opt/uv", "--quiet", "run", "--frozen", "--with", "gunicorn>=22", "gunicorn"]
+    assert wsgi[:6] == ["/opt/uv", "--quiet", "run", "--frozen", "--no-sync", "gunicorn"]
     assert "--bind" in wsgi and "127.0.0.1:4321" in wsgi
 
 
