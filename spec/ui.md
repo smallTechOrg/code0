@@ -34,7 +34,7 @@ serving instance's own current version (UI polish round 2: during a rolling depl
 version); any other or missing `v` gets `no-cache`. Pages stay `no-store`.
 
 **Accessibility.** All server text is set with `textContent`. Live regions exist only where named
-below: the build page's Now line (`role=status`), its sr-only highlights announcer, the home page's
+below: the build page's sr-only Now announcer (`now-announcer`), its sr-only highlights announcer, the home page's
 sr-only builds announcer, and error lines (`role=alert`). Lists that refresh in place (builds list,
 timeline) are not live regions.
 
@@ -63,7 +63,9 @@ Header: logo, **Claude status pill** (`claude-status`, a button): green "Claude 
 limit" / amber "Usage limit — resumes ~2:30 PM" (local time, a day name when not today), refreshed every
 30 s; tapping it toggles a small popover (`claude-status-info`) with the explanation, e.g. "Builds
 pause and continue by themselves at ~2:30 PM." (the old tooltip text, now reachable by touch and
-keyboard; Escape closes it); user name + role; Sign out;
+keyboard; Escape closes it); user name + role; Sign out. On a phone (≤ 600 px) the user name and role
+are hidden (`current-user`; round 2) so the top bar stays one row — logo, Claude pill, [View only],
+[Settings], Sign out;
 stub link "Settings" (`stub`, tooltip "Claude account: smallTech owner's Claude Pro") — **Phase 4:** a
 real link **Settings** (`settings-link`) → `/settings`, shown to admins only (others see no link).
 (Phase 4) Side card **Claude account** (`claude-account`): "Builds run on this team's Claude login." +
@@ -99,14 +101,18 @@ Rows that need someone sort first. Filter chips (`builds-filter`, native radios)
 here right now.". The row's stage is in plain words ("Writing the plan", "Setting up the project",
 "Building the app", "Testing", "Checking the demo"). One row per build — title (or idea excerpt), creator,
 status badge (Asking you questions / Queued #2 / Building / Needs you / Paused until 14:30 / Demo ready /
-Failed / Cancelled), current stage, elapsed time, and a **Open demo** link when ready. A red dot "needs
-you" badge on rows with an open card. (Phase 3) failed rows with a partial demo show "Partial demo";
+Failed / Cancelled), current stage, elapsed time, and a **Open demo** link when ready. The elapsed time
+is left out (no "· 0s") when the build finished without ever starting or the time is still under a
+second (round 2). An amber dot "needs you" (`needs-you-dot`, amber like the "Needs you" badge,
+never red; round 2) on rows with an open card. (Phase 3) failed rows with a partial demo show "Partial demo";
 retried builds show "Retry 1". (Phase 4) revisions show a chip "rev 2"; builds started from Slack a
 small Slack mark. On a phone the row stacks (title + meta, then badges and buttons, which wrap).
 
 ## Screen 3 — Build page (`/b/<id>`)
 **Page order (UI polish round 1).** While the build is live: header (with the rail and the Now
-line) → needs-you cards → Highlights → the brief → the change history (`living`) → Q&A history. Once
+line) → needs-you cards → the result panel (`result`; while live it shows only when the build is being
+retried: "Retry N in progress" + the partial demo — round 2) → Highlights → the brief → the change
+history (`living`) → Q&A history. Once
 terminal: header → result panel → Get the code + Ask for a change (`living`) → Highlights
 (collapsed) → the brief → Q&A history. The sections are moved in the DOM (not CSS `order`), so reading
 and tab order follow what is shown.
@@ -129,13 +135,18 @@ the back part is the `revision-parent-link`) followed by the change request in q
 **Stage rail** (`stage-rail`): Questions → Waiting → Plan → Setup → Building → Testing → Demo (keys
 `intake`, `queued`, `spec`, `scaffold`, `phase`, `gate`, `done` unchanged). Done stages show their
 duration (`stage-time-<stage>`), the current stage shows a small pulsing dot (only the dot animates;
-none with reduced motion) and its live timer, a paused segment shows "Paused (usage limit)". On a
+none with reduced motion) and its live timer, a paused segment shows "Paused (usage limit)". The
+Building step's small note is the short step count ("3 of 5 steps done", else "Building part 2") and
+wraps inside the step — never cut with an ellipsis (round 2; the step's own words are in the Now
+line). On a
 phone (≤ 700 px) the rail is a compact line "Step 5 of 7 · Building · 8m 20s" (`rail-summary`) over
 a 7-segment bar (the step labels stay in the DOM, visually hidden).
 
 **Now line** (`now-line`), under the rail while the build is live — what is happening and whether
-anything is needed. The sentence (`now-text`) is a `role=status` region; the ticking "Updated 12s ago."
-(`now-updated`) sits outside it, so the clock is never announced:
+anything is needed. The visible sentence (`now-text`) and the ticking "Updated 12s ago." (`now-updated`)
+are not live regions; a visually hidden `role=status` announcer (`now-announcer`, round 2) receives the
+sentence only when its tone or the build status changes (e.g. running → waiting, or running → "No news
+for 4 min"), so neither a new progress step nor the minute count of "No news for N min" is announced:
 - running: "Working on: Checking the booking rules (3 of 5 steps done). Nothing needed from you — you
   can close this page; we'll message you in Slack if we need you. Updated 12s ago." (the latest
   progress step's own words + its count, else the latest "Building part …" or stage title, else
@@ -180,7 +191,9 @@ unless the user scrolled up; one row per event (`timeline-item`, `data-kind=<kin
 `gate_pass` green check, `gate_fail` red cross, `commit` save icon, `needs_you` amber, `assumed` grey
 "Assumed: …", `paused` clock, `failed` red, `demo_ready` big green row with the link. A gate row's check
 command (detail `command`) is its tooltip. The quiet `note` "Run manifest written" (detail milestone
-`manifest`) is never shown. On wide screens the list scrolls inside the card (max 60vh); on a phone
+`manifest`) is never shown. On wide screens the list scrolls inside the card (max 60vh) and, once
+scrolled away from its top, its top edge fades out (a mask, class `scrolled`; round 2) so no row looks
+cut in half; on a phone
 (≤ 700 px) there is no inner scroll: the newest 8 rows show plus **"Show all N highlights"**
 (`timeline-more`). A visually hidden `role=status` announcer (`timeline-announcer`) speaks only
 needs_you, paused, resumed, failed, demo_ready, done, cancelled and retry rows that arrive live.
@@ -204,8 +217,11 @@ answered or "assumed".
 
 **Phase 3 — recovery on a failed build** (inside the `failure` panel):
 - **Partial demo** (`partial-demo`, when `partial_demo` is set): "The last version that passed its checks
-  is still available" + **Open partial demo** (`partial-demo-link`, `/apps/<id>/`, new tab) + "commit
-  abc1234 — <subject>. Later work is missing from it." Shown while the build is failed or being retried.
+  is still available" + **Open partial demo** (`partial-demo-link`, `/apps/<id>/`, new tab) + "Saved
+  version abc1234 — <subject without its prefix>. Later work is missing from it."
+  (`partial-demo-commit`; round 2: the conventional or milestone prefix is dropped — `scaffold: FastAPI
+  skeleton` → "FastAPI skeleton", `phase-1: rooms list` → "rooms list"; a prefix-only subject is kept
+  whole). Shown while the build is failed or being retried.
 - **Give a hint & retry** (`hint-retry`, editors, when `can_retry`; the shared `textForm()` from
   `app.js`, also used by "Ask for a change" — its counter shows only near the limit, from 87.5 %): textarea (`hint-input`, 3–2000 chars,
   placeholder "e.g. Don't use a login — anyone with the link can edit") + button **Retry with this hint**
@@ -227,7 +243,8 @@ Headings (UI polish round 1): the code area is **"Get the code"** and the chat *
   continue on revision N" with a link). Sending navigates to the new revision's page.
 - **Download repo** (`download-repo`): a plain link to `download.zip` (viewers too).
 - **Export to GitHub** (`export-github`, editors): button → "Exporting…" (polls the export every 2 s) →
-  "Exported to smallTechOrg/<name>" with a link (`export-link`) and the pushed revision; "Export again"
+  "Exported to smallTechOrg/<name>" with a link (`export-link`) and the pushed version (`export-sha`,
+  "· version 06da413" — round 2: not "commit"); "Export again"
   on a newer revision pushes it to the same repo. Errors show the plain sentence. When
   `github_available` is false there is no button, only the muted line "GitHub export isn't set up for
   this team yet." (`export-unavailable`).
@@ -243,6 +260,8 @@ Headings (UI polish round 1): the code area is **"Get the code"** and the chat *
   disabled and the line says "Save a login first.") and, at the far right, **Remove**
   (`claude-token-remove`, confirm "Remove this team's Claude login? New builds will use smallTech's
   shared login (or can't start if there isn't one).").
+- With the env store (no save form, no Remove) the Current login row has no dividers — it is the
+  last thing in the card, so no empty ruled row is drawn under **Test login** (round 2).
 - How-to (`claude-token-howto`): "On a computer with Claude Code installed, run `claude setup-token`,
   sign in, then paste the token it prints (starts with sk-ant-oat01-)." Password field "Paste the
   token" (`claude-token-input`) + **Save** (`claude-token-save`). The token is never shown again after
