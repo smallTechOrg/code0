@@ -21,12 +21,12 @@ Rule → highlight (titles are plain language for non-engineers, ≤ 120 chars; 
 13 Write/Edit spec/roadmap.md    stage spec "Spec written" (first time)
 19 Write/Edit/Bash redirect → spec/…  stage spec "Writing the spec" (fallback; once, before any commit)
 20 commit "scaffold: …" (first)  stage spec "Spec written" (if not yet) + stage scaffold "Skeleton built"
-21 commit "phase-N: …"           stage phase "Phase N committed" (once per N); "spec…" → "Spec written"
-22 commit "iterate-N: …"         stage phase "Change committed" (detail revision N; once per build;
+21 commit "phase-N: …"           stage phase "Phase N saved" (once per N); "spec…" → "Spec written"
+22 commit "iterate-N: …"         stage phase "Change saved" (detail revision N; once per build;
                                  Phase 4 revisions, spec/agent.md §4.8); rule 6 re-arms
 14 Write code0.json              note "Run manifest written" (first time; quiet — the UI hides it)
 15 mcp__code0__ask_user          nothing (the server writes ``needs_you``)
-17 result success                stage verify "Agent finished (N turns, 1h 12m) — checking the demo"
+17 result success                stage verify "Build agent finished (1h 12m) — checking the demo"
 
 Rule 16 (usage-limit ``paused``) and rule 18 (``failed``) are written by the worker
 (``worker/session.py``) when it acts on the outcome, so each appears exactly once per occurrence.
@@ -170,11 +170,14 @@ def gate_title(command: str, text: str, passed: bool) -> tuple[str, dict[str, An
 
 def commit_title(subject: str | None) -> str:
     """Rule 11 title: ``feat: rooms list`` → "Saved progress: rooms list". A conventional-commit prefix
-    (``feat:``, ``fix(api)!:``) is dropped; ``phase-1: …`` keeps its prefix (``\\w`` has no hyphen); a
-    subject that is only a prefix is kept whole; no subject → "Saved progress"."""
+    (``feat:``, ``fix(api)!:``) is dropped; a milestone prefix the rules 21/22 read (``phase-1:``,
+    ``phase1:``, ``iterate-2:``, ``iterate2:``) is kept; a subject that is only a prefix is kept whole;
+    no subject → "Saved progress"."""
     subject = " ".join(str(subject or "").split())
     if not subject or subject == NO_SUBJECT:
         return COMMIT_TITLE
+    if PHASE_COMMIT_RE.match(subject) or ITERATE_COMMIT_RE.match(subject):
+        return clip_title(f"{COMMIT_TITLE}: {subject}")
     stripped = CONVENTIONAL_PREFIX_RE.sub("", subject, count=1).strip()
     return clip_title(f"{COMMIT_TITLE}: {stripped or subject}")
 
@@ -418,7 +421,7 @@ class Extractor:
         if m:
             if CHANGE_MILESTONE not in ms:
                 ms.add(CHANGE_MILESTONE)
-                out.append(self._stage("phase", "Change committed", revision=int(m.group(1)),
+                out.append(self._stage("phase", "Change saved", revision=int(m.group(1)),
                                        milestone=CHANGE_MILESTONE))
                 self.state.gate_phase = None
             return out
@@ -439,7 +442,7 @@ class Extractor:
             key = f"phase_{n}_committed"
             if key not in ms:
                 ms.add(key)
-                out.append(self._stage("phase", f"Phase {n} committed", phase=n, milestone=key))
+                out.append(self._stage("phase", f"Phase {n} saved", phase=n, milestone=key))
                 self.state.phase = max(self.state.phase, n + 1)
                 self.state.gate_phase = None
             return out
@@ -483,7 +486,7 @@ class Extractor:
         if "CODE0_BLOCKED" in str(event.get("result") or ""):
             return []
         turns = event.get("num_turns")
-        dur = format_duration(event.get("duration_ms"))
-        what = f"{turns} turns, {dur}" if turns is not None else dur
-        return [self._stage("verify", f"Agent finished ({what}) — checking the demo",
+        ms = event.get("duration_ms")
+        took = f" ({format_duration(ms)})" if isinstance(ms, (int, float)) and ms >= 1000 else ""
+        return [self._stage("verify", f"Build agent finished{took} — checking the demo",
                             num_turns=turns)]

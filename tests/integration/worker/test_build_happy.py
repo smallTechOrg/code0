@@ -56,7 +56,7 @@ def test_happy_build_succeeds_with_verified_demo(fake_claude, running_build, liv
               "Checking the work: Gate phase 1",
               "Tests passed (23)", "Run manifest written", "Saved progress: phase-1: todo MVP",
               "0 of 4 steps done", "1 of 4 steps done", "4 of 4 steps done",
-              "Agent finished (42 turns, 1h 12m) — checking the demo", "Demo ready", "Done"):
+              "Build agent finished (1h 12m) — checking the demo", "Demo ready", "Done"):
         assert t in titles, (t, titles)
     demo = next(e for e in evs if e["kind"] == "demo_ready")
     assert demo["detail"]["url"] == f"/apps/{b.id}/"

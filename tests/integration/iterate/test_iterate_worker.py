@@ -145,7 +145,7 @@ def test_revision_clones_the_parent_and_succeeds_with_its_own_demo(fake_claude, 
 
     # highlights: rule 22 once, the gate, three commits, the demo of the revision
     evs = h.build_events(child)
-    changes = [e for e in evs if e["title"] == "Change committed"]
+    changes = [e for e in evs if e["title"] == "Change saved"]
     assert len(changes) == 1 and changes[0]["detail"]["revision"] == 2
     assert changes[0]["detail"]["stage"] == "phase"
     assert sum(e["kind"] == "commit" for e in evs) == 3
@@ -186,7 +186,7 @@ def test_third_revision_prompt_carries_the_lineage_history(fake_claude, seed_par
     assert _git(ws, "log", "--format=%s").splitlines() == [
         "iterate-3: add a footer", "iterate-2: handoff", "iterate-2: add /api/ping",
         "iterate-2: spec of the existing app + revision 2", "the hand-written app"]
-    changes = [e for e in h.build_events(rev3) if e["title"] == "Change committed"]
+    changes = [e for e in h.build_events(rev3) if e["title"] == "Change saved"]
     assert [c["detail"]["revision"] for c in changes] == [3]
 
 
@@ -241,7 +241,7 @@ def test_own_checkpoint_wins_over_base_bundle_on_resume(fake_claude, seed_parent
     assert RESUME_PHRASE in second["stdin"] and "iterate-2: part one" in second["stdin"]
     evs = h.build_events(child)
     assert [e["title"] for e in evs if e["kind"] == "resumed"] == ["Resumed from checkpoint"]
-    assert [e["title"] for e in evs].count("Change committed") == 1      # seeded, not repeated
+    assert [e["title"] for e in evs].count("Change saved") == 1      # seeded, not repeated
 
 
 # ---- error path -------------------------------------------------------------------------------------------

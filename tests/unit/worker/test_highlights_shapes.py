@@ -68,8 +68,8 @@ def test_real_inline_build_replay():
     ]
     assert "Writing the spec" in titles and "Spec written" in titles
     assert titles.index("Writing the spec") < titles.index("Spec written") < titles.index("Skeleton built")
-    assert "Phase 1 committed" in titles
-    assert titles[0] == "Build started" and titles[-1].startswith("Agent finished")
+    assert "Phase 1 saved" in titles
+    assert titles[0] == "Build started" and titles[-1].startswith("Build agent finished")
 
 
 def test_real_inline_build_commands_were_qm_commits_and_non_gates():
@@ -173,7 +173,7 @@ def test_commit_subject_falls_back_to_git_log(tmp_path):
     ex = Extractor(workspace=tmp_path)
     ex.feed(tool_use("Bash", {"command": 'git commit -qF "$F"'}, "c"))
     out = ex.feed(tool_result("c", ""))
-    assert [h.title for h in out] == ["Saved progress: phase-1: from the log", "Phase 1 committed"]
+    assert [h.title for h in out] == ["Saved progress: phase-1: from the log", "Phase 1 saved"]
 
 
 def test_changes_saved_only_when_everything_fails(tmp_path):
@@ -193,7 +193,7 @@ def test_inline_shape_stage_fallbacks():
     assert [h.title for h in out] == ["Saved progress: skeleton", "Spec written", "Skeleton built"]
     ex.feed(tool_use("Bash", {"command": 'git commit -m "phase-1: core"'}, "d"))
     out = ex.feed(tool_result("d", "[main abc1235] phase-1: core"))
-    assert [(h.title, h.detail.get("phase")) for h in out][1:] == [("Phase 1 committed", 1)]
+    assert [(h.title, h.detail.get("phase")) for h in out][1:] == [("Phase 1 saved", 1)]
     ex.feed(tool_use("Bash", {"command": 'git commit -m "phase-1: fixup"'}, "e"))
     assert [h.kind for h in ex.feed(tool_result("e", "[main abc1236] phase-1: fixup"))] == ["commit"]
     # a later spec edit does not move the rail back

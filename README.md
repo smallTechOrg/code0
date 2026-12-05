@@ -114,7 +114,7 @@ lineage's latest revision — older revisions say "Changes continue on revision 
 revision's page: "Revision 2 · ← Revision 1" (the link back) and the change request in quotes. The revision starts
 from the previous revision's code (its `repo.bundle` becomes the new build's `base.bundle`), the agent
 gets `prompts/iterate.md` with the request and the lineage's earlier requests, commits `iterate-N: …`
-("Change committed" in the timeline) and gets its **own demo** at `/apps/<revision id>/` — the earlier
+("Change saved" in the timeline) and gets its **own demo** at `/apps/<revision id>/` — the earlier
 revision's demo is untouched. The home list marks revisions with "rev N". API:
 `POST /api/builds/<id>/iterate {"request": "…"}` → 201 with the new revision (409 with a plain reason
 when the build isn't finished, has no code, isn't the latest revision, another revision is running or

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -192,7 +193,9 @@ def test_ask_user_tool_progress_text_and_thinking_produce_nothing():
 
 @pytest.mark.parametrize("event, titles", [
     ({"type": "result", "subtype": "success", "is_error": False, "num_turns": 42, "duration_ms": 4_320_000,
-      "result": "CODE0_DONE phase=1"}, ["Agent finished (42 turns, 1h 12m) — checking the demo"]),
+      "result": "CODE0_DONE phase=1"}, ["Build agent finished (1h 12m) — checking the demo"]),
+    ({"type": "result", "subtype": "success", "is_error": False, "num_turns": 3,
+      "result": "CODE0_DONE phase=1"}, ["Build agent finished — checking the demo"]),
     ({"type": "result", "subtype": "error_max_turns", "is_error": True}, []),
     ({"type": "result", "subtype": "success", "is_error": False, "result": "CODE0_BLOCKED nope"}, []),
     ({"type": "result", "subtype": "success", "is_error": False,
@@ -279,6 +282,11 @@ def test_titles_are_clipped():
     ("chore(deps)!:   bump", "Saved progress: bump"),
     ("phase-1: todo MVP", "Saved progress: phase-1: todo MVP"),       # \w has no hyphen
     ("iterate-2: add a footer", "Saved progress: iterate-2: add a footer"),
+    # round 2 (8): the hyphen-less forms rules 21/22 also accept keep theirs too
+    ("phase1: todo MVP", "Saved progress: phase1: todo MVP"),
+    ("iterate2: add a footer", "Saved progress: iterate2: add a footer"),
+    ("Phase_3: polish", "Saved progress: Phase_3: polish"),
+    ("phases: plan", "Saved progress: plan"),                          # not phase-N → a plain prefix
     ("scaffold: FastAPI skeleton", "Saved progress: FastAPI skeleton"),
     ("feat:", "Saved progress: feat:"),                               # only a prefix → kept whole
     ("Update README", "Saved progress: Update README"),
@@ -313,6 +321,10 @@ def test_no_title_uses_engineer_jargon_on_the_happy_fixture():
     titles = [h.title for h in feed_all(Extractor(), _events("build_happy.jsonl"))]
     for word in ("Slice ", "Review:", "Committed:", "Gate", "Check passed", "Check failed"):
         assert not any(t.startswith(word) for t in titles), (word, titles)
+    # round 2 (7): no stage title says "commit" or counts turns (spec/agent.md §6 "Titles are for people")
+    stages = [h.title for h in feed_all(Extractor(), _events("build_happy.jsonl")) if h.kind == "stage"]
+    assert not any(re.search(r"(?i)commit|\bturns?\b", t) for t in stages), stages
+    assert stages[-1] == "Build agent finished (1h 12m) — checking the demo"
     assert "Checking the work: Gate phase 1" in titles
 
 

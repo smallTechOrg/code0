@@ -1349,7 +1349,7 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     expect(entry2.get_by_test_id("iterate-entry-text")).to_have_text(CHANGE)
     expect(entry2).to_contain_text(name)
     expect(history.locator('[data-testid="iterate-entry"][data-revision="1"]')).to_contain_text(IDEA)
-    expect(page.locator('[data-testid="timeline-item"]', has_text="Change committed")).to_be_attached(
+    expect(page.locator('[data-testid="timeline-item"]', has_text="Change saved")).to_be_attached(
         timeout=240_000)
 
     # ---- "Demo ready" at /apps/<rev2>/ -----------------------------------------------------------
