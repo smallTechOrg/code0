@@ -3,63 +3,84 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#3b5bdb">
 <title>Build — code0</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
+<a class="skip-link" href="#main" data-testid="skip-link">Skip to content</a>
 <header class="topbar" id="topbar"></header>
-<p class="banner" data-testid="reconnecting" id="reconnecting" role="status" hidden>Reconnecting…</p>
+<p class="banner" data-testid="reconnecting" id="reconnecting" role="status" hidden>Reconnecting to live updates… the build itself is not affected.</p>
 <p class="banner" data-testid="global-error" id="global-error" role="alert" hidden></p>
-<main class="build-page">
+<main class="build-page" id="main" tabindex="-1">
   <p class="muted" id="loading" data-testid="build-loading">Loading the build…</p>
   <section class="card" id="not-found" data-testid="build-not-found" hidden>
-    <h2>Build not found</h2>
+    <h1>Build not found</h1>
     <p class="muted">It may belong to another workspace or never existed. <a href="/">Back to all builds</a></p>
   </section>
   <div id="build-root" hidden>
-    <section class="card build-head">
-      <div class="row between wrap">
-        <div>
-          <a href="/" class="small">← All builds</a>
-          <h1 id="build-title" data-testid="build-title">New idea</h1>
-          <p class="small revision-line" id="revision-line" hidden>
-            <span id="revision-label" data-testid="revision-label"></span>
-            <span class="badge badge-slack" id="origin-slack" data-testid="origin-slack" hidden>Started from Slack</span>
-          </p>
-          <p class="muted small" id="build-meta"></p>
-          <div class="build-prefs small" id="build-prefs">
-            <span id="notify-area" data-testid="notify-area"></span>
-            <span class="muted" id="answer-timeout-info" data-testid="answer-timeout-info"></span>
-          </div>
+    <section class="card build-head" id="build-head" data-testid="build-head">
+      <a href="/" class="back-link" data-testid="back-link">← All builds</a>
+      <div class="build-head-grid">
+        <div class="head-title">
+          <h1 id="build-title" data-testid="build-title" tabindex="-1">New idea</h1>
         </div>
-        <div class="head-right">
+        <div class="head-status" data-testid="head-status">
           <span class="badge" id="build-status" data-testid="build-status"></span>
           <div class="timer"><span class="timer-total" id="timer-total" data-testid="timer-total">0s</span>
-            <span class="muted small" id="timer-split" data-testid="timer-split"></span></div>
+            <span class="muted small" id="timer-split" data-testid="timer-split" hidden></span></div>
+        </div>
+        <div class="head-meta">
+          <p class="small revision-line" id="revision-line" hidden>
+            <span id="revision-label" data-testid="revision-label"></span>
+            <span class="revision-request" id="revision-request" data-testid="revision-request" hidden></span>
+            <span class="badge badge-slack" id="origin-slack" data-testid="origin-slack" hidden>Started from Slack</span>
+          </p>
+          <p class="muted small" id="build-meta" data-testid="build-meta"></p>
+        </div>
+        <div class="head-actions">
           <button type="button" class="btn btn-danger" id="cancel-build" data-testid="cancel-build" hidden>Cancel build</button>
         </div>
       </div>
-      <ol class="stage-rail" id="stage-rail" data-testid="stage-rail" aria-label="Build stages"></ol>
+      <details class="build-prefs" id="build-prefs" data-testid="build-prefs">
+        <summary>Notifications &amp; away settings</summary>
+        <div class="build-prefs-body">
+          <span id="notify-area" data-testid="notify-area"></span>
+          <span class="muted" id="answer-timeout-info" data-testid="answer-timeout-info"></span>
+        </div>
+      </details>
+      <p class="rail-summary" id="rail-summary" data-testid="rail-summary" aria-hidden="true"></p>
+      <ol class="stage-rail" id="stage-rail" data-testid="stage-rail" aria-label="Build steps"></ol>
+      <p class="now" id="now-line" data-testid="now-line" hidden><span id="now-text" data-testid="now-text" role="status"></span><span class="muted" id="now-updated" data-testid="now-updated"></span></p>
     </section>
-    <section id="needs-you" data-testid="needs-you" aria-live="polite"></section>
+    <section id="needs-you" data-testid="needs-you" aria-label="Questions for you" hidden></section>
     <section id="result" data-testid="result"></section>
     <section class="card living" id="living" data-testid="living" hidden>
       <div id="living-code"></div>
       <div class="iterate" id="iterate" data-testid="iterate"></div>
     </section>
-    <details class="card" id="brief" data-testid="brief" open hidden>
-      <summary><h2 class="inline">The brief</h2></summary>
-      <div id="brief-body"></div>
-    </details>
-    <section class="card">
-      <h2>Highlights</h2>
-      <ol class="timeline" id="timeline" data-testid="timeline"></ol>
-      <p class="muted small" id="timeline-empty">Nothing yet — highlights appear here as code0 works.</p>
+    <section class="card" id="highlights" data-testid="highlights">
+      <h2 class="disclosure"><button type="button" class="disclosure-btn" id="highlights-toggle" data-testid="highlights-toggle"
+          aria-expanded="true" aria-controls="highlights-body">Highlights <span class="disclosure-count" id="highlights-count"></span></button></h2>
+      <div id="highlights-body">
+        <ol class="timeline" id="timeline" data-testid="timeline" role="log" aria-live="off" aria-label="Highlights"></ol>
+        <p class="muted small" id="timeline-empty">Nothing yet — highlights appear here as code0 works.</p>
+        <button type="button" class="btn btn-small timeline-more" id="timeline-more" data-testid="timeline-more">Show all highlights</button>
+      </div>
+      <p class="visually-hidden" role="status" id="timeline-announcer" data-testid="timeline-announcer"></p>
     </section>
-    <details class="card" id="qa-history" data-testid="qa-history" hidden>
-      <summary><h2 class="inline">Questions &amp; answers</h2></summary>
-      <div id="qa-body"></div>
-    </details>
+    <section class="card" id="brief" data-testid="brief" hidden>
+      <h2 class="disclosure"><button type="button" class="disclosure-btn" data-testid="brief-toggle"
+          aria-expanded="true" aria-controls="brief-body">The brief</button></h2>
+      <div id="brief-body"></div>
+    </section>
+    <section class="card" id="qa-history" data-testid="qa-history" hidden>
+      <h2 class="disclosure"><button type="button" class="disclosure-btn" data-testid="qa-toggle"
+          aria-expanded="false" aria-controls="qa-body">Questions &amp; answers</button></h2>
+      <div id="qa-body" hidden></div>
+    </section>
   </div>
 </main>
 <script src="/static/app.js"></script>

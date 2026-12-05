@@ -1,44 +1,53 @@
-// Build page: status + timers, stage rail, needs-you cards, brief, highlights timeline (SSE), Q&A
-// history and the result area; Phase 3: the Slack-notifications switch, the answer-timeout line and
-// recovery on a failed build (partial demo, give a hint & retry, earlier attempts); Phase 4: a living
-// project — the revision line, the iterate chat (lineage history + "Send change"), Download repo and
-// Export to GitHub (polled every 2 s).
+// Build page: status + timers, stage rail, the Now line, needs-you cards, brief, highlights timeline
+// (SSE), Q&A history and the result area; Phase 3: the Slack-notifications switch, the answer-timeout
+// line and recovery on a failed build (partial demo, give a hint & retry, earlier attempts); Phase 4: a
+// living project — the revision line, the iterate chat ("Ask for a change") and "Get the code"
+// (Download repo, Export to GitHub polled every 2 s). UI polish round 1 (spec/ui.md → Screen 3): the
+// page order follows live/terminal, tab-title prefixes, focus after actions, reconnect with backoff.
 // All server text (hints, names, reasons) goes through textContent (code0.el) — never innerHTML.
 (function () {
   "use strict";
   var c = window.code0, el = c.el;
   var buildId = decodeURIComponent(window.location.pathname.split("/")[2] || "");
   var EVENTS_URL = "/api/builds/" + encodeURIComponent(buildId) + "/events";
+  var PAGE_LOADED = Date.now();
 
   var RAIL = [
     { key: "intake", label: "Questions", stages: ["intake"] },
-    { key: "queued", label: "Queued", stages: ["queued"] },
-    { key: "spec", label: "Spec", stages: ["build_started", "spec"] },
-    { key: "scaffold", label: "Skeleton", stages: ["scaffold"] },
+    { key: "queued", label: "Waiting", stages: ["queued"] },
+    { key: "spec", label: "Plan", stages: ["build_started", "spec"] },
+    { key: "scaffold", label: "Setup", stages: ["scaffold"] },
     { key: "phase", label: "Building", stages: ["phase"] },
-    { key: "gate", label: "Checks", stages: ["gate", "verify"] },
+    { key: "gate", label: "Testing", stages: ["gate", "verify"] },
     { key: "done", label: "Demo", stages: ["done"] },
   ];
   var ICONS = {
     stage: "●", status: "○", progress: "▸", subagent: "◆", gate_pass: "✓", gate_fail: "✗",
-    commit: "⎇", note: "i", intake_round: "?", brief_ready: "≡", needs_you: "!", answered: "✓",
+    commit: "⤓", note: "i", intake_round: "?", brief_ready: "≡", needs_you: "!", answered: "✓",
     assumed: "~", paused: "◷", resumed: "↻", demo_ready: "★", failed: "✗", done: "✓", cancelled: "■",
     retry: "↺",
   };
   var HINT_MIN = 3, HINT_MAX = 2000;
-  var QUIET_KINDS = { progress: true, subagent: true, commit: true, gate_pass: true, gate_fail: true };
+  var QUIET_KINDS = { progress: true, subagent: true, commit: true, gate_pass: true, gate_fail: true, note: true };
+  var ANNOUNCE_KINDS = { needs_you: true, paused: true, resumed: true, failed: true, demo_ready: true, done: true,
+                         cancelled: true, retry: true };
+  var STALE_S = 180;
+  var MOBILE_TIMELINE = 8;
 
   var build = null;          // last BuildDetail
   var fetchedAt = 0;         // Date.now() when `build` was fetched
   var seen = {};             // seq → true (dedupe across reconnects)
   var lastSeq = 0;
   var events = [];           // highlight events in seq order
+  var lastEventAt = 0;       // ms of the newest event (any kind) — the Now line's "updated … ago"
   var es = null;
   var refreshTimer = null;
   var pollTimer = null;
   var cardNodes = {};        // card id → {status, node, deadline}
   var resultKey = null;      // what the result area was last rendered from (keeps a typed hint)
   var notifyBusy = false;    // a notify switch request is in flight
+  var layoutMode = null;     // "live" | "terminal" — the section order last applied
+  var focusNext = null;      // "answer" | "retry" | "cancel" — focus the new state's heading after render
 
   // ---- data ----------------------------------------------------------------------------------
   async function load() {
@@ -54,6 +63,7 @@
       if (e.status === 404) {
         document.getElementById("loading").hidden = true;
         document.getElementById("not-found").hidden = false;
+        document.title = "Build not found — code0";
         stopAll();
       } else if (e.status !== 401) {
         c.showError("Couldn't load the build: " + e.message);
@@ -89,12 +99,8 @@
     document.getElementById("loading").hidden = true;
     document.getElementById("build-root").hidden = false;
     var title = build.title || "New idea";
-    document.title = title + " — code0";
     document.getElementById("build-title").textContent = title;
-    var who = (build.created_by && (build.created_by.name || build.created_by.email)) || "someone";
-    document.getElementById("build-meta").textContent =
-      "Started by " + who + " · " + (build.scope === "full" ? "all phases" : "first phase only") +
-      " · created " + c.fmtClock(build.created_at);
+    renderMeta();
     var st = c.statusInfo(build);
     var badge = document.getElementById("build-status");
     badge.className = "badge badge-" + st.tone;
@@ -111,6 +117,61 @@
     renderResult();
     renderRevision();
     renderLiving();
+    applyLayout();
+    renderNow();
+    renderTabTitle();
+    applyFocus();
+  }
+
+  function renderMeta() {
+    var meta = document.getElementById("build-meta");
+    c.clear(meta);
+    var who = (build.created_by && (build.created_by.name || build.created_by.email)) || "someone";
+    meta.appendChild(document.createTextNode(
+      "Started by " + who + " · " + (build.scope === "full" ? "the full plan" : "a first working demo") + " · created "));
+    meta.appendChild(el("time", { datetime: build.created_at, title: c.fmtFull(build.created_at),
+                                  class: "ago", text: c.fmtAgo(build.created_at) }));
+  }
+
+  // H2: the DOM order follows what matters now (live: what's happening; terminal: the outcome).
+  var LIVE_ORDER = ["build-head", "needs-you", "result", "highlights", "brief", "living", "qa-history"];
+  var DONE_ORDER = ["build-head", "result", "living", "highlights", "brief", "qa-history", "needs-you"];
+  function applyLayout() {
+    var mode = c.isTerminal(build.status) ? "terminal" : "live";
+    if (mode === layoutMode) return;
+    layoutMode = mode;
+    var root = document.getElementById("build-root");
+    (mode === "live" ? LIVE_ORDER : DONE_ORDER).forEach(function (id) {
+      root.appendChild(document.getElementById(id));
+    });
+    document.body.dataset.mode = mode;
+    // finished: the highlights collapse (the outcome comes first); live (also after a retry): they are the story
+    c.setOpen(document.getElementById("highlights-toggle"), mode === "live");
+  }
+
+  // H4: "(!) Needs you — Title — code0" etc., and a status-coloured favicon.
+  function renderTabTitle() {
+    var title = (build.title || "New idea") + " — code0";
+    var pending = (build.cards || []).some(function (cd) { return cd.status === "pending"; });
+    if (pending && !c.isTerminal(build.status)) c.setTabState("(!) Needs you — ", title, "amber");
+    else if (build.status === "succeeded") c.setTabState(build.demo_url ? "✓ Demo ready — " : "✓ Finished — ", title, "green");
+    else if (build.status === "failed") c.setTabState("✗ Failed — ", title, "red");
+    else if (build.status === "paused") c.setTabState("⏸ Paused — ", title, "amber");
+    else c.setTabState("", title, null);
+  }
+
+  // M12: after an action, move focus to the heading of the new state.
+  function applyFocus() {
+    if (!focusNext) return;
+    var what = focusNext, target = null;
+    if (what === "answer") {
+      target = document.querySelector("#needs-you .needs-title");
+    } else if (what === "retry" || what === "cancel") {
+      target = document.querySelector("#result h2");
+    }
+    if (what === "answer" && !target && openCards().length) return;  // the next card is still rendering
+    focusNext = null;
+    (target || document.getElementById("build-title")).focus();
   }
 
   // ---- Phase 3: Slack notifications switch + answer-timeout line -----------------------------
@@ -168,8 +229,10 @@
         }
         notifyBusy = false;
         box.disabled = false;
+        box.setAttribute("aria-checked", box.checked ? "true" : "false");
+        renderNow();
       });
-      area.appendChild(el("label", { class: "switch-label", for: "notify-toggle" }, [box, " Slack notifications"]));
+      area.appendChild(el("label", { class: "switch-label", for: "notify-toggle" }, [box, "Slack notifications"]));
       area.appendChild(err);
     }
     if (!notifyBusy) box.checked = !!build.notify;
@@ -179,6 +242,7 @@
   function live() { return build && !c.isTerminal(build.status); }
   function sinceFetch() { return live() ? Math.max(0, (Date.now() - fetchedAt) / 1000) : 0; }
 
+  // M13: "active · paused" only once the build has actually been paused.
   function renderTimers() {
     var t = build.timers || { total_s: 0, active_s: 0, paused_s: 0, stages: [] };
     var total = document.getElementById("timer-total");
@@ -186,13 +250,16 @@
     if (!build.started_at) {
       total.textContent = c.isTerminal(build.status) ? "Not started" : "Not started yet";
       split.textContent = c.isTerminal(build.status) ? "" : "The clock starts when the build begins";
+      split.hidden = !split.textContent;
       return;
     }
     var d = sinceFetch();
     var paused = build.status === "paused";
     total.textContent = c.fmtDuration(t.total_s + d);
-    split.textContent = "active " + c.fmtDuration(t.active_s + (paused ? 0 : d)) +
-      " · paused " + c.fmtDuration(t.paused_s + (paused ? d : 0));
+    var pausedS = t.paused_s + (paused ? d : 0);
+    split.hidden = !(pausedS > 0 || paused);
+    split.textContent = split.hidden ? "" : "active " + c.fmtDuration(t.active_s + (paused ? 0 : d)) +
+      " · paused " + c.fmtDuration(pausedS);
   }
 
   function railState() {
@@ -208,11 +275,26 @@
     return { info: info, cur: cur };
   }
 
+  function isPart(ev) {
+    return ev.kind === "subagent" && ev.detail && typeof ev.detail.slice === "number";
+  }
+
   function latestProgress() {
     for (var i = events.length - 1; i >= 0; i--) {
-      if (events[i].kind === "progress" || (events[i].kind === "subagent" && /^Slice \d+/.test(events[i].title))) {
-        return events[i].title;
+      if (events[i].kind === "progress" || isPart(events[i])) return events[i].title;
+    }
+    return "";
+  }
+
+  // The Now line's "Working on: …": the current step's own words when the agent gave them.
+  function nowDoing() {
+    for (var i = events.length - 1; i >= 0; i--) {
+      var ev = events[i];
+      if (ev.kind === "progress") {
+        var cur = ev.detail && typeof ev.detail.current === "string" ? ev.detail.current : "";
+        return cur ? cur + " (" + ev.title + ")" : ev.title;
       }
+      if (isPart(ev)) return ev.title;
     }
     return "";
   }
@@ -222,10 +304,11 @@
     c.clear(rail);
     var rs = railState();
     var paused = build.status === "paused";
-    var sliced = events.some(function (e) { return e.kind === "subagent" && /^Slice \d+/.test(e.title); });
+    var sliced = events.some(isPart);
+    var current = null;
     rs.info.forEach(function (x, i) {
       var cls = "pending", note = "";
-      // slices run inside "Building" even when the agent never names a phase
+      // building parts run inside "Building" even when the agent never names a phase
       if (i < rs.cur) cls = x.has || (x.step.key === "phase" && sliced) ? "done" : "skipped";
       else if (i === rs.cur) {
         if (x.open && live()) cls = paused ? "paused" : "current";
@@ -237,6 +320,7 @@
       else if (x.step.key === "phase" && (cls === "current" || cls === "done")) note = latestProgress();
       var secs = x.secs + (cls === "current" ? sinceFetch() : 0);
       var time = x.has ? c.fmtDuration(secs) : (cls === "skipped" ? "—" : "");
+      if (i === rs.cur) current = { i: i, cls: cls, label: x.step.label, time: time };
       rail.appendChild(el("li", { class: "rail-step rail-" + cls, testid: "stage-" + x.step.key,
                                   dataset: { state: cls }, "aria-current": cls === "current" ? "step" : null }, [
         el("span", { class: "rail-label", text: x.step.label }),
@@ -244,6 +328,75 @@
         note ? el("span", { class: "rail-note", text: note }) : null,
       ]));
     });
+    // M1: the phone's compact line ("Step 5 of 7 · Building · 8m 20s")
+    var summary = document.getElementById("rail-summary");
+    var n = RAIL.length;
+    if (!current) summary.textContent = "Getting ready";
+    else if (build.status === "succeeded") summary.textContent = "Done · all " + n + " steps";
+    else if (current.cls === "failed") summary.textContent = "Stopped at step " + (current.i + 1) + " of " + n + " · " + current.label;
+    else summary.textContent = "Step " + (current.i + 1) + " of " + n + " · " +
+      (current.cls === "paused" ? "Paused (usage limit)" : current.label) + (current.time ? " · " + current.time : "");
+  }
+
+  // H3: what is happening, and whether anything is needed from the person.
+  function nowText() {
+    var editor = c.isEditor();
+    var pending = (build.cards || []).some(function (cd) { return cd.status === "pending"; });
+    if (build.status === "waiting" || (build.status === "intake" && pending)) {
+      return { tone: "amber", text: editor ? "code0 is waiting for your answer below."
+                                           : "code0 is waiting for an editor to answer below." };
+    }
+    if (build.status === "intake") return { tone: "quiet", text: "code0 is preparing a few questions…" };
+    if (build.status === "queued") {
+      var pos = build.queue_position || 1;
+      var ahead = pos - 1;
+      return { tone: "quiet", text: "Waiting for a free slot — " +
+        (ahead <= 0 ? "yours is next" : ahead + " build" + (ahead === 1 ? "" : "s") + " ahead of yours") +
+        ". It starts automatically." };
+    }
+    if (build.status === "paused") {
+      return { tone: "amber", text: "Claude's usage limit was reached. code0 carries on by itself" +
+        (build.paused_until ? " at about " + c.fmtClock(build.paused_until) : " once the limit resets") +
+        " — nothing to do." };
+    }
+    if (build.status === "running") {
+      var since = lastEventAt ? (Date.now() - lastEventAt) / 1000 : 0;
+      if (lastEventAt && since > STALE_S) {
+        return { tone: "quiet", text: "No news for " + Math.floor(since / 60) + " min — code0 is still working " +
+          "(long steps like running tests can be quiet)." };
+      }
+      var notify = !!(build.notify && c.state.me && c.state.me.notify_available);
+      var doing = nowDoing() || lastStageTitle() || "getting started";
+      return { tone: "", text: "Working on: " + doing + ". Nothing needed from you — you can close this page" +
+        (notify ? "; we'll message you in Slack if we need you." : " and come back later."),
+        updated: lastEventAt ? " Updated " + agoShort(since) + "." : "" };
+    }
+    return null;
+  }
+
+  function agoShort(s) {
+    if (s < 10) return "just now";
+    if (s < 60) return Math.floor(s) + "s ago";
+    return Math.floor(s / 60) + "m ago";
+  }
+
+  function lastStageTitle() {
+    for (var i = events.length - 1; i >= 0; i--) if (events[i].kind === "stage") return events[i].title;
+    return "";
+  }
+
+  // The sentence is a role=status region; the ticking "Updated 12s ago" sits outside it (never announced).
+  function renderNow() {
+    var line = document.getElementById("now-line");
+    var text = document.getElementById("now-text");
+    var updated = document.getElementById("now-updated");
+    var now = build ? nowText() : null;
+    line.hidden = !now;
+    if (!now) { text.textContent = ""; updated.textContent = ""; return; }
+    if (text.textContent !== now.text) text.textContent = now.text;
+    updated.textContent = now.updated || "";
+    line.dataset.tone = now.tone;
+    line.dataset.status = build.status;
   }
 
   // ---- needs-you cards -----------------------------------------------------------------------
@@ -271,16 +424,81 @@
     tickCountdowns();
   }
 
+  // M4/M5: single-select = radiogroup of role=radio chips (roving tabindex, arrow keys); multi-select =
+  // group of aria-pressed toggles. Suggested (default) options start selected for editors.
+  function chipGroup(q, editor, labelId) {
+    var multi = !!q.multi;
+    var selected = {};
+    var chips = el("div", { class: "chips", role: multi ? "group" : "radiogroup", "aria-labelledby": labelId });
+    var buttons = [];
+    var opts = q.options || [];
+    var defaults = opts.filter(function (o) { return o.default; }).map(function (o) { return o.label; });
+    if (!multi) defaults = defaults.slice(0, 1);
+    if (editor) defaults.forEach(function (l) { selected[l] = true; });
+
+    function sync() {
+      buttons.forEach(function (b) {
+        var on = !!selected[b.dataset.label];
+        b.setAttribute(multi ? "aria-pressed" : "aria-checked", on ? "true" : "false");
+      });
+      if (!multi) {
+        var any = buttons.some(function (b) { return selected[b.dataset.label]; });
+        buttons.forEach(function (b, i) {
+          b.tabIndex = (selected[b.dataset.label] || (!any && i === 0)) ? 0 : -1;
+        });
+      }
+    }
+    function choose(label) {
+      if (multi) {
+        if (selected[label]) delete selected[label]; else selected[label] = true;
+      } else {
+        Object.keys(selected).forEach(function (k) { delete selected[k]; });
+        selected[label] = true;
+      }
+      sync();
+      chips.removeAttribute("aria-invalid");
+      var note = chips.parentNode && chips.parentNode.querySelector(".question-error");
+      if (note) note.hidden = true;
+    }
+    opts.forEach(function (opt) {
+      var attrs = { type: "button", class: "chip", testid: "option-chip", disabled: !editor,
+                    dataset: { question: q.id, label: opt.label } };
+      if (!multi) attrs.role = "radio";
+      var chip = el("button", attrs, [
+        el("span", { class: "chip-label", text: opt.label }),
+        opt.default ? el("span", { class: "chip-suggested", text: "suggested" }) : null,
+        opt.description ? el("span", { class: "chip-desc", text: opt.description }) : null,
+      ]);
+      chip.addEventListener("click", function () { choose(opt.label); });
+      buttons.push(chip);
+      chips.appendChild(chip);
+    });
+    if (!multi) {
+      chips.addEventListener("keydown", function (ev) {
+        var i = buttons.indexOf(document.activeElement);
+        if (i < 0) return;
+        var next = null;
+        if (ev.key === "ArrowRight" || ev.key === "ArrowDown") next = (i + 1) % buttons.length;
+        else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") next = (i - 1 + buttons.length) % buttons.length;
+        else if (ev.key === "Home") next = 0;
+        else if (ev.key === "End") next = buttons.length - 1;
+        if (next === null) return;
+        ev.preventDefault();
+        choose(buttons[next].dataset.label);
+        buttons[next].focus();
+      });
+    }
+    sync();
+    return { node: chips, selected: selected, buttons: buttons };
+  }
+
   function cardView(cd) {
     var editor = c.isEditor();
     var isIntake = cd.source === "intake";
     var header = isIntake ? "Round " + cd.round + " of the questions" : "The build needs you";
     var node = el("article", { class: "card needs-card", testid: "needs-you-card",
                                dataset: { cardId: cd.id, source: cd.source, status: cd.status } });
-    node.appendChild(el("div", { class: "row between wrap" }, [
-      el("h2", { class: "needs-title", text: header }),
-      el("span", { class: "badge badge-amber", text: "Needs you" }),
-    ]));
+    node.appendChild(el("h2", { class: "needs-title", tabindex: "-1", text: header }));
     if (cd.status === "error") {
       node.appendChild(el("p", { class: "form-error", text: "code0 couldn't prepare the next questions." }));
       if (cd.error) node.appendChild(el("p", { class: "muted small", text: cd.error }));
@@ -290,11 +508,11 @@
           retry.disabled = true;
           try {
             await c.api("POST", "/api/builds/" + encodeURIComponent(buildId) + "/intake/retry");
-            node.appendChild(el("p", { class: "muted small", text: "Trying again…" }));
+            node.appendChild(el("p", { class: "muted small", role: "status", text: "Trying again…" }));
             scheduleRefresh();
           } catch (e) {
             retry.disabled = false;
-            node.appendChild(el("p", { class: "form-error", text: e.message }));
+            node.appendChild(el("p", { class: "form-error", role: "alert", text: e.message }));
           }
         });
         node.appendChild(retry);
@@ -305,45 +523,31 @@
     if (!isIntake && cd.context) node.appendChild(el("p", { class: "ack", testid: "card-context", text: cd.context }));
 
     var qviews = [];
-    (cd.questions || []).forEach(function (q) {
-      var selected = {};
-      var chips = el("div", { class: "chips", role: q.multi ? "group" : "radiogroup", "aria-label": q.text });
-      (q.options || []).forEach(function (opt) {
-        var chip = el("button", {
-          type: "button", class: "chip", testid: "option-chip", "aria-pressed": "false",
-          disabled: !editor, dataset: { question: q.id, label: opt.label },
-        }, [
-          el("span", { class: "chip-label", text: opt.label }),
-          opt.default ? el("span", { class: "chip-suggested", text: "suggested" }) : null,
-          opt.description ? el("span", { class: "chip-desc", text: opt.description }) : null,
-        ]);
-        chip.addEventListener("click", function () {
-          var on = !selected[opt.label];
-          if (!q.multi) {
-            Object.keys(selected).forEach(function (k) { delete selected[k]; });
-            chips.querySelectorAll(".chip").forEach(function (b) { b.setAttribute("aria-pressed", "false"); });
-          }
-          if (on) selected[opt.label] = true; else delete selected[opt.label];
-          chip.setAttribute("aria-pressed", on ? "true" : "false");
-        });
-        chips.appendChild(chip);
-      });
+    (cd.questions || []).forEach(function (q, qi) {
+      var legendId = "q-" + cd.id + "-" + qi;
+      var errId = legendId + "-error";
+      var group = chipGroup(q, editor, legendId);
       var other = el("input", { type: "text", class: "other", maxlength: "500", placeholder: "Other…",
                                 testid: "answer-other", "aria-label": "Other answer for: " + q.text,
                                 disabled: !editor });
+      var qerr = el("p", { class: "form-error question-error small", id: errId, testid: "question-error", hidden: true,
+                           text: "Pick an option or type your own." });
+      other.addEventListener("input", function () {
+        if (other.value.trim()) { group.node.removeAttribute("aria-invalid"); qerr.hidden = true; }
+      });
       node.appendChild(el("fieldset", { class: "question", testid: "card-question" }, [
-        el("legend", { class: "q-text", text: q.text }),
+        el("legend", { class: "q-text", id: legendId, text: q.text }),
         el("p", { class: "muted small", text: q.multi ? "Pick any that apply." : "Pick one." }),
-        chips, other,
+        group.node, qerr, other,
       ]));
-      qviews.push({ q: q, selected: selected, other: other });
+      qviews.push({ q: q, selected: group.selected, other: other, group: group, err: qerr });
     });
 
     if (cd.deadline_at) {
       node.appendChild(el("p", { class: "muted small countdown", testid: "answer-countdown",
                                  dataset: { deadline: cd.deadline_at } }));
     }
-    var err = el("p", { class: "form-error", role: "alert", hidden: true });
+    var err = el("p", { class: "form-error", role: "alert", testid: "answer-error", hidden: true });
     node.appendChild(err);
     if (!editor) {
       node.appendChild(el("p", { class: "muted small", testid: "card-readonly",
@@ -359,7 +563,8 @@
         await c.api("POST", "/api/builds/" + encodeURIComponent(buildId) + "/questions/" +
                     encodeURIComponent(cd.id) + "/answer", body);
         node.classList.add("sent");
-        node.appendChild(el("p", { class: "muted small", testid: "answer-sent", text: "Thanks — sent." }));
+        node.appendChild(el("p", { class: "muted small", testid: "answer-sent", role: "status", text: "Thanks — sent." }));
+        focusNext = "answer";
         scheduleRefresh();
       } catch (e) {
         err.textContent = e.status === 409 ? "This card was already answered." : e.message;
@@ -369,18 +574,25 @@
       }
     }
     send.addEventListener("click", function () {
-      var answers = [], missing = false;
+      var answers = [], firstBad = null;
       qviews.forEach(function (v) {
         var sel = Object.keys(v.selected);
         var other = v.other.value.trim();
-        if (!sel.length && !other) missing = true;
+        var bad = !sel.length && !other;
+        if (bad) {
+          v.group.node.setAttribute("aria-invalid", "true");
+          v.group.node.setAttribute("aria-describedby", v.err.id);
+          v.err.hidden = false;
+          if (!firstBad) firstBad = v;
+        }
         var a = { question_id: v.q.id, selected: sel };
         if (other) a.other = other;
         answers.push(a);
       });
-      if (missing) {
-        err.textContent = "Pick at least one option for every question (or type your own under “Other…”).";
+      if (firstBad) {
+        err.textContent = "Pick an option or type your own for each question marked below.";
         err.hidden = false;
+        (firstBad.group.buttons[0] || firstBad.other).focus();
         return;
       }
       submit({ answers: answers });
@@ -466,6 +678,29 @@
       build.status === "cancelled" ? cancelledBy() : ""]);
   }
 
+  function copyLink(abs) {
+    var copy = el("button", { type: "button", class: "btn", testid: "copy-demo-link", text: "Copy link" });
+    var holder = el("div", { class: "copy-fallback", testid: "copy-demo-fallback", hidden: true });
+    copy.addEventListener("click", async function () {
+      try {
+        if (!navigator.clipboard) throw new Error("no clipboard");
+        await navigator.clipboard.writeText(abs);
+        copy.textContent = "Copied";
+      } catch (e) {
+        // M14: no clipboard → a read-only, preselected field to copy from
+        c.clear(holder);
+        var input = el("input", { type: "text", readonly: "readonly", id: "copy-demo-url", value: abs,
+                                  testid: "copy-demo-url" });
+        holder.appendChild(el("label", { class: "label small", for: "copy-demo-url", text: "Copy it from here" }));
+        holder.appendChild(input);
+        holder.hidden = false;
+        input.focus();
+        input.select();
+      }
+    });
+    return { button: copy, fallback: holder };
+  }
+
   function renderResult() {
     var key = resultSignature();
     if (key === resultKey) return;  // unchanged: keep what the person is typing
@@ -474,53 +709,36 @@
     c.clear(box);
     if (build.status === "succeeded") {
       var panel = el("section", { class: "card result-ok", testid: "result-ok" });
-      panel.appendChild(el("h2", { text: build.demo_url ? "Your demo is ready" : "Build finished" }));
+      panel.appendChild(el("h2", { tabindex: "-1", text: build.demo_url ? "Your demo is ready" : "Build finished" }));
       var summary = (build.result_summary || "").split("\n")
         .filter(function (ln) { return !/^\s*CODE0_[A-Z_]+/.test(ln); }).join("\n").trim();
       if (summary) panel.appendChild(el("p", { class: "brief-text", testid: "result-summary", text: summary }));
-      if (build.demo_url) {
-        var abs = window.location.origin + build.demo_url;
-        var copy = el("button", { type: "button", class: "btn", testid: "copy-demo-link", text: "Copy link" });
-        copy.addEventListener("click", async function () {
-          try { await navigator.clipboard.writeText(abs); copy.textContent = "Copied"; }
-          catch (e) { copy.textContent = abs; }
-        });
-        panel.appendChild(el("div", { class: "row wrap" }, [
-          el("a", { href: build.demo_url, target: "_blank", rel: "noopener", class: "btn btn-primary btn-big",
+      var demo = c.safeAppUrl(build.demo_url);
+      if (demo) {
+        var cl = copyLink(window.location.origin + demo);
+        panel.appendChild(el("div", { class: "row" }, [
+          el("a", { href: demo, target: "_blank", rel: "noopener", class: "btn btn-primary btn-big",
                     testid: "demo-link", text: "Open demo" }),
-          copy,
+          cl.button,
         ]));
+        panel.appendChild(cl.fallback);
       }
       var earlier = hintHistory();
       if (earlier) panel.appendChild(earlier);
       box.appendChild(panel);
     } else if (build.status === "failed") {
-      var tail = (build.output_tail || "").split("\n").slice(-40).join("\n");
-      var f = el("section", { class: "card result-failed", testid: "failure" }, [
-        el("h2", { text: "The build failed" }),
-        el("p", { class: "failure-reason", testid: "failure-reason", text: build.failure_reason || "Something went wrong." }),
-        failedStage() ? el("p", { class: "muted small", text: "Stopped during: " + c.stageLabel(failedStage()) }) : null,
-      ]);
-      if (tail.trim()) {
-        f.appendChild(el("h3", { text: "Last output" }));
-        f.appendChild(el("pre", { class: "tail", testid: "output-tail", text: tail }));
-      }
-      var pd = partialDemo();
-      if (pd) f.appendChild(pd);
-      f.appendChild(hintRetry());
-      var hist = hintHistory();
-      if (hist) f.appendChild(hist);
-      box.appendChild(f);
+      box.appendChild(failurePanel());
     } else if (build.status === "cancelled") {
-      box.appendChild(el("section", { class: "card result-cancelled", testid: "cancelled" }, [
-        el("h2", { text: cancelledBy() }),
-      ]));
+      var cancelled = el("section", { class: "card result-cancelled", testid: "cancelled" }, [
+        el("h2", { tabindex: "-1", text: cancelledBy() }),
+      ]);
       var cancelledHist = hintHistory();
-      if (cancelledHist) box.lastChild.appendChild(cancelledHist);
+      if (cancelledHist) cancelled.appendChild(cancelledHist);
+      box.appendChild(cancelled);
     } else if (build.partial_demo || (build.hints || []).length) {
       // being retried: the last version that passed its checks stays available
       var r = el("section", { class: "card result-retrying", testid: "retrying" }, [
-        el("h2", { text: build.retry_count ? "Retry " + build.retry_count + " in progress" : "Working on it" }),
+        el("h2", { tabindex: "-1", text: build.retry_count ? "Retry " + build.retry_count + " in progress" : "Working on it" }),
       ]);
       var pd2 = partialDemo();
       if (pd2) r.appendChild(pd2);
@@ -528,6 +746,34 @@
       if (hist2) r.appendChild(hist2);
       box.appendChild(r);
     }
+  }
+
+  // H11: reason → what you can do → (collapsed) technical details.
+  function failurePanel() {
+    var tail = (build.output_tail || "").split("\n").slice(-40).join("\n");
+    var stage = failedStage();
+    var f = el("section", { class: "card result-failed", testid: "failure" }, [
+      el("h2", { tabindex: "-1", text: "This build didn't finish" }),
+      el("p", { class: "failure-reason", testid: "failure-reason", text: build.failure_reason || "Something went wrong." }),
+      stage ? el("p", { class: "muted small", testid: "failure-stage", text: "It stopped while: " + c.stagePhrase(stage) })
+            : null,
+    ]);
+    var actions = el("div", { class: "failure-actions", testid: "failure-actions" }, [el("h3", { text: "What you can do" })]);
+    var pd = partialDemo();
+    if (pd) actions.appendChild(pd);
+    actions.appendChild(hintRetry());
+    actions.appendChild(el("p", { class: "small", testid: "failure-new-build" }, [
+      "Or ", el("a", { href: "/", text: "start a new build" }), " with a fresh idea."]));
+    f.appendChild(actions);
+    var hist = hintHistory();
+    if (hist) f.appendChild(hist);
+    if (tail.trim()) {
+      f.appendChild(el("details", { class: "failure-tech", testid: "failure-tech" }, [
+        el("summary", { text: "Technical details (last output)" }),
+        el("pre", { class: "tail", testid: "output-tail", text: tail }),
+      ]));
+    }
+    return f;
   }
 
   // "Open partial demo" (spec/ui.md → Phase 3) — null without a partial demo.
@@ -538,7 +784,7 @@
     var sha = String(pd.sha || "").slice(0, 7);
     return el("div", { class: "partial-demo", testid: "partial-demo" }, [
       el("p", { text: "The last version that passed its checks is still available." }),
-      el("div", { class: "row wrap" }, [
+      el("div", { class: "row" }, [
         el("a", { href: url, target: "_blank", rel: "noopener", class: "btn btn-primary",
                   testid: "partial-demo-link", text: "Open partial demo" }),
       ]),
@@ -550,12 +796,11 @@
   // "Give a hint & retry" for editors; the plain reason when it isn't possible.
   function hintRetry() {
     var max = build.max_retries || 0, used = build.retry_count || 0;
-    var wrap = el("div", { class: "hint-retry", testid: "hint-retry" }, [el("h3", { text: "Give a hint & retry" })]);
     if (!c.isEditor()) {
-      wrap.remove();
       return el("p", { class: "muted small", testid: "hint-retry-viewer",
                        text: "An editor can retry this build with a hint." });
     }
+    var wrap = el("div", { class: "hint-retry", testid: "hint-retry" }, [el("h4", { text: "Give a hint & retry" })]);
     if (!build.can_retry) {
       wrap.appendChild(el("p", { class: "muted", testid: "hint-retry-unavailable",
         text: used >= max ? "This build has used its " + max + " retries — start a new build"
@@ -564,45 +809,27 @@
     }
     wrap.appendChild(el("p", { class: "muted small", text:
       "Tell code0 how to get unstuck. The same build continues from its last checkpoint; its earlier work is kept." }));
-    var input = el("textarea", { rows: "3", maxlength: String(HINT_MAX), id: "hint-input", testid: "hint-input",
-                                 "aria-label": "Your hint",
-                                 placeholder: "e.g. Don't use a login — anyone with the link can edit" });
-    var counter = el("span", { class: "muted small", testid: "hint-counter", text: "0 / " + HINT_MAX });
-    input.addEventListener("input", function () { counter.textContent = input.value.length + " / " + HINT_MAX; });
-    var err = el("p", { class: "form-error", testid: "hint-error", role: "alert", hidden: true });
-    var submit = el("button", { type: "button", class: "btn btn-primary", testid: "hint-submit",
-                                text: "Retry with this hint" });
-    submit.addEventListener("click", async function () {
-      var hint = input.value.trim();
-      err.hidden = true;
-      if (hint.length < HINT_MIN || hint.length > HINT_MAX) {
-        err.textContent = "Write a hint of " + HINT_MIN + " to " + HINT_MAX + " characters.";
-        err.hidden = false;
-        input.focus();
-        return;
-      }
-      submit.disabled = true;
-      submit.textContent = "Retrying…";
-      try {
-        var b = await c.api("POST", "/api/builds/" + encodeURIComponent(buildId) + "/retry", { hint: hint });
-        build = b;
-        fetchedAt = Date.now();
-        render();
-        connect();      // the timeline continues on this page
-        schedulePoll();
-      } catch (e) {
-        err.textContent = e.message;
-        err.hidden = false;
-        submit.disabled = false;
-        submit.textContent = "Retry with this hint";
-        if (e.status === 409) scheduleRefresh();
-      }
-    });
-    wrap.appendChild(input);
-    wrap.appendChild(el("div", { class: "row between small" }, [
-      el("span", { class: "muted", testid: "hint-attempt", text: "Retry " + (used + 1) + " of " + max }), counter]));
-    wrap.appendChild(err);
-    wrap.appendChild(el("div", { class: "row" }, [submit]));
+    wrap.appendChild(c.textForm({
+      id: "hint-input", testidPrefix: "hint", label: "Your hint", labelHidden: true,
+      placeholder: "e.g. Don't use a login — anyone with the link can edit",
+      min: HINT_MIN, max: HINT_MAX, rows: 3, submitText: "Retry with this hint", busyText: "Retrying…",
+      lengthError: "Write a hint of " + HINT_MIN + " to " + HINT_MAX + " characters.",
+      footNote: el("span", { class: "muted", testid: "hint-attempt", text: "Retry " + (used + 1) + " of " + max }),
+      onSubmit: async function (hint, ctl) {
+        try {
+          var b = await c.api("POST", "/api/builds/" + encodeURIComponent(buildId) + "/retry", { hint: hint });
+          build = b;
+          fetchedAt = Date.now();
+          focusNext = "retry";
+          render();
+          connect();      // the timeline continues on this page
+          schedulePoll();
+        } catch (e) {
+          ctl.fail(e.message);
+          if (e.status === 409) scheduleRefresh();
+        }
+      },
+    }));
     return wrap;
   }
 
@@ -614,7 +841,7 @@
       return el("li", { class: "hint-entry", testid: "hint-entry" }, [
         el("p", { class: "small muted" }, [
           el("strong", { text: "Retry " + (i + 1) }),
-          " · " + (h.by_name || "someone") + (h.at ? " · " + new Date(h.at).toLocaleString() : ""),
+          " · " + (h.by_name || "someone") + (h.at ? " · " + c.fmtClock(h.at) : ""),
         ]),
         el("p", { class: "hint-text", testid: "hint-text", text: h.hint || "" }),
         h.failure_reason ? el("p", { class: "small muted", testid: "hint-failure",
@@ -635,6 +862,7 @@
   var exportWatching = null;  // export id being polled every 2 s
   var exportPoll = null;
   var exportErr = "";         // the last start-export refusal (plain sentence)
+  var historyOpen = false;    // the live page's collapsed revision history
 
   function enc(v) { return encodeURIComponent(v); }
 
@@ -642,23 +870,25 @@
     return (build.lineage || []).some(function (e) { return e.id !== build.id && !c.isTerminal(e.status); });
   }
 
-  function safeHttpUrl(url) { return typeof url === "string" && /^https?:\/\//i.test(url) ? url : null; }
-
-  // "Revision 2 of <title>" + a link to the previous revision; "Started from Slack" for MCP builds.
+  // M3: "Revision 2 · ← Revision 1" + the change request in quotes; "Started from Slack" for MCP builds.
   function renderRevision() {
     var line = document.getElementById("revision-line");
     var label = document.getElementById("revision-label");
+    var request = document.getElementById("revision-request");
     var rev = build.revision || 1;
     document.getElementById("origin-slack").hidden = build.origin !== "mcp";
     c.clear(label);
     if (rev > 1) {
-      label.appendChild(document.createTextNode("Revision " + rev + " of " + (build.title || "this build")));
+      label.appendChild(el("strong", { text: "Revision " + rev }));
       if (build.parent_build_id) {
+        var parent = (build.lineage || []).filter(function (e) { return e.id === build.parent_build_id; })[0];
         label.appendChild(document.createTextNode(" · "));
         label.appendChild(el("a", { href: "/b/" + enc(build.parent_build_id), testid: "revision-parent-link",
-                                    text: "previous revision" }));
+                                    text: "← Revision " + (parent && parent.revision ? parent.revision : rev - 1) }));
       }
     }
+    request.textContent = rev > 1 && build.change_request ? "“" + build.change_request + "”" : "";
+    request.hidden = !request.textContent;
     label.hidden = rev <= 1;
     line.hidden = rev <= 1 && build.origin !== "mcp";
   }
@@ -675,7 +905,7 @@
     if ((build.revision || 1) > 1 && !rootIdeaAsked) fetchRootIdea();
   }
 
-  // ---- Download repo + Export to GitHub ----
+  // ---- Get the code: Download repo + Export to GitHub ----
   function latestExport() {
     var fromBuild = (build.exports || [])[0] || null;
     if (!exportLocal) return fromBuild;
@@ -696,24 +926,24 @@
     if (key === livingKeys.code && !force) return;
     livingKeys.code = key;
     c.clear(area);
-    if (!terminal || !build.download_url) return;
-    area.appendChild(el("h2", { text: "Take the code" }));
+    var download = c.safeAppUrl(build.download_url);
+    if (!terminal || !download) return;
+    area.appendChild(el("h2", { text: "Get the code" }));
     var actions = el("div", { class: "living-actions" }, [
-      el("a", { href: build.download_url, class: "btn", testid: "download-repo", download: "",
-                text: "Download repo" }),
+      el("a", { href: download, class: "btn", testid: "download-repo", download: "", text: "Download repo" }),
     ]);
-    if (c.isEditor()) actions.appendChild(exportButton(ex));
+    if (c.isEditor() && build.github_available) actions.appendChild(exportButton(ex));
     area.appendChild(actions);
+    if (c.isEditor() && !build.github_available) {
+      area.appendChild(el("p", { class: "muted small", testid: "export-unavailable",
+                                 text: "GitHub export isn't set up for this team yet." }));
+    }
     var line = exportStatusLine(ex);
     if (line) area.appendChild(line);
     if (exportErr) area.appendChild(el("p", { class: "form-error", testid: "export-error", role: "alert", text: exportErr }));
   }
 
   function exportButton(ex) {
-    if (!build.github_available) {
-      return el("button", { type: "button", class: "btn", testid: "export-github", disabled: true,
-                            "aria-disabled": "true", text: "GitHub export isn't set up yet" });
-    }
     var busy = exportBusy(ex);
     var btn = el("button", { type: "button", class: "btn", testid: "export-github", disabled: busy,
       text: busy ? "Exporting…" : (ex && ex.status === "done" ? "Export again" : "Export to GitHub") });
@@ -728,7 +958,7 @@
                        text: "Exporting to GitHub…" });
     }
     if (ex.status === "done") {
-      var url = safeHttpUrl(ex.repo_url);
+      var url = c.safeHttpUrl(ex.repo_url);
       var name = ex.repo_full_name || "GitHub";
       return el("p", { class: "export-status ok-line", testid: "export-status" }, [
         "Exported to ",
@@ -779,7 +1009,7 @@
     exportPoll = setTimeout(tickExport, 2000);
   }
 
-  // ---- the iterate chat ----
+  // ---- Ask for a change (the iterate chat) ----
   function fetchRootIdea() {
     rootIdeaAsked = true;
     var root = (build.lineage || [])[0];
@@ -808,15 +1038,15 @@
       var st = entryStatus(entry.status);
       var who = entry.created_by && entry.created_by.name ? entry.created_by.name : "someone";
       var first = (entry.revision || 1) === 1;
+      var when = entry.created_at ? " · " + c.fmtClock(entry.created_at) : "";
       ol.appendChild(el("li", { class: "iterate-entry" + (current ? " is-current" : ""), testid: "iterate-entry",
                                 dataset: { id: entry.id, revision: String(entry.revision || 1) } }, [
-        el("div", { class: "row between wrap small" }, [
+        el("div", { class: "row between small tight" }, [
           el("span", {}, [
             el("strong", { text: "Revision " + (entry.revision || 1) }),
-            " · " + (first ? "the original idea" : "change") + " · " + who +
-              (entry.created_at ? " · " + new Date(entry.created_at).toLocaleString() : ""),
+            first ? " · the original idea · " + who + when : when + " · " + who + " asked for:",
           ]),
-          el("span", { class: "row", style: "margin:0" }, [
+          el("span", { class: "row tight" }, [
             el("span", { class: "badge badge-" + st.tone, testid: "iterate-entry-status", text: st.text }),
             current ? el("span", { class: "muted small", text: "this page" })
                     : el("a", { href: "/b/" + enc(entry.id), class: "btn btn-small", testid: "iterate-entry-link",
@@ -839,7 +1069,23 @@
     var old = box.querySelector("#iterate-input");
     var typed = old ? old.value : "";
     c.clear(box);
-    box.appendChild(el("h2", { text: "Iterate on this build" }));
+    if (!terminal) {
+      // live: the history is secondary — a collapsed "Revision history"
+      var toggle = el("button", { type: "button", class: "disclosure-btn", "aria-expanded": historyOpen ? "true" : "false",
+                                  "aria-controls": "iterate-body", testid: "iterate-toggle",
+                                  text: "Revision history (" + (build.lineage || []).length + ")" });
+      var body = el("div", { id: "iterate-body", hidden: !historyOpen }, [historyList(),
+        el("p", { class: "muted small", testid: "iterate-wait",
+                  text: "You can ask for the next change once this revision has finished." })]);
+      toggle.addEventListener("click", function () {
+        historyOpen = toggle.getAttribute("aria-expanded") !== "true";
+        c.setOpen(toggle, historyOpen);
+      });
+      box.appendChild(el("h2", { class: "disclosure" }, [toggle]));
+      box.appendChild(body);
+      return;
+    }
+    box.appendChild(el("h2", { text: "Ask for a change" }));
     box.appendChild(historyList());
     var latestId = build.latest_revision_id || build.id;
     if (latestId !== build.id) {
@@ -849,11 +1095,6 @@
         el("a", { href: "/b/" + enc(latestId), testid: "iterate-latest-link",
                   text: "revision " + (latest.revision || "") }),
       ]));
-      return;
-    }
-    if (!terminal) {
-      box.appendChild(el("p", { class: "muted small", testid: "iterate-wait",
-                                text: "You can ask for the next change once this revision has finished." }));
       return;
     }
     if (!c.isEditor()) {
@@ -867,72 +1108,48 @@
                                  : "This build has no code to change yet" }));
       return;
     }
-    box.appendChild(iterateForm(typed));
-  }
-
-  function iterateForm(typed) {
-    var wrap = el("div", { class: "iterate-form" });
-    var input = el("textarea", { rows: "3", maxlength: String(REQUEST_MAX), id: "iterate-input",
-                                 testid: "iterate-input", "aria-label": "Describe a change",
-                                 placeholder: "Describe a change, e.g. add a CSV export" });
-    input.value = typed || "";
-    var counter = el("span", { class: "muted small", testid: "iterate-counter",
-                               text: input.value.length + " / " + REQUEST_MAX });
-    input.addEventListener("input", function () { counter.textContent = input.value.length + " / " + REQUEST_MAX; });
-    var err = el("p", { class: "form-error", testid: "iterate-error", role: "alert", hidden: true });
-    var submit = el("button", { type: "button", class: "btn btn-primary", testid: "iterate-submit", text: "Send change" });
-    submit.addEventListener("click", async function () {
-      var request = input.value.trim();
-      c.clear(err);
-      err.hidden = true;
-      if (request.length < REQUEST_MIN || request.length > REQUEST_MAX) {
-        err.textContent = "Describe the change in " + REQUEST_MIN + " to " + REQUEST_MAX + " characters.";
-        err.hidden = false;
-        input.focus();
-        return;
-      }
-      submit.disabled = true;
-      submit.textContent = "Sending…";
-      try {
-        var child = await c.api("POST", "/api/builds/" + enc(buildId) + "/iterate", { request: request });
-        window.location.assign("/b/" + enc(child.id));
-      } catch (e) {
-        err.appendChild(document.createTextNode(e.message));
-        var latest = e.detail && e.detail.latest_revision_id;
-        if (latest) {
-          err.appendChild(document.createTextNode(" "));
-          err.appendChild(el("a", { href: "/b/" + enc(latest), testid: "iterate-error-latest",
-                                    text: "Open the latest revision" }));
+    box.appendChild(c.textForm({
+      id: "iterate-input", testidPrefix: "iterate", label: "Describe a change",
+      placeholder: "Describe a change, e.g. add a CSV export", value: typed,
+      min: REQUEST_MIN, max: REQUEST_MAX, rows: 3, submitText: "Send change", busyText: "Sending…",
+      lengthError: "Describe the change in " + REQUEST_MIN + " to " + REQUEST_MAX + " characters.",
+      footNote: "A new revision with its own demo starts from this one's code.",
+      onSubmit: async function (request, ctl) {
+        try {
+          var child = await c.api("POST", "/api/builds/" + enc(buildId) + "/iterate", { request: request });
+          window.location.assign("/b/" + enc(child.id));
+        } catch (e) {
+          var latestRev = e.detail && e.detail.latest_revision_id;
+          if (latestRev) {
+            ctl.fail(e.message + " ", el("a", { href: "/b/" + enc(latestRev), testid: "iterate-error-latest",
+                                               text: "Open the latest revision" }));
+          } else {
+            ctl.fail(e.message);
+          }
+          if (e.status === 409) scheduleRefresh();
         }
-        err.hidden = false;
-        submit.disabled = false;
-        submit.textContent = "Send change";
-        if (e.status === 409) scheduleRefresh();
-      }
-    });
-    wrap.appendChild(el("label", { class: "label", for: "iterate-input", text: "Describe a change" }));
-    wrap.appendChild(input);
-    wrap.appendChild(el("div", { class: "row between small" }, [
-      el("span", { class: "muted", text: "A new revision with its own demo starts from this one's code." }), counter]));
-    wrap.appendChild(err);
-    wrap.appendChild(el("div", { class: "row" }, [submit]));
-    return wrap;
+      },
+    }));
   }
 
   // ---- timeline ------------------------------------------------------------------------------
+  // The quiet manifest note stays in the event log (resume seeding) but is never shown.
+  function isHidden(ev) {
+    return ev.kind === "note" && ev.detail && ev.detail.milestone === "manifest";
+  }
+
   function timelineRow(ev) {
-    var isGate = ev.kind === "gate_pass";
-    var label = isGate ? "Gate passed" : ev.kind === "gate_fail" ? "Gate failed" : null;
+    var command = (ev.kind === "gate_pass" || ev.kind === "gate_fail") && ev.detail &&
+      typeof ev.detail.command === "string" ? ev.detail.command : null;
     var row = el("li", { class: "timeline-item k-" + ev.kind, testid: "timeline-item",
                          dataset: { kind: ev.kind, seq: String(ev.seq) } }, [
       el("span", { class: "t-icon", "aria-hidden": "true", text: ICONS[ev.kind] || "•" }),
       el("span", { class: "t-body" }, [
-        label ? el("span", { class: "t-label", text: label }) : null,
-        el("span", { class: "t-title", text: ev.title }),
+        el("span", { class: "t-title", title: command ? "Check: " + command : null, text: ev.title }),
         ev.kind === "progress" && ev.detail && ev.detail.current
           ? el("span", { class: "muted small", text: " — " + ev.detail.current }) : null,
       ]),
-      el("time", { class: "t-time muted small", datetime: ev.created_at, title: new Date(ev.created_at).toLocaleString(),
+      el("time", { class: "t-time muted small", datetime: ev.created_at, title: c.fmtFull(ev.created_at),
                    text: c.fmtAgo(ev.created_at) }),
     ]);
     if (ev.kind === "demo_ready") {
@@ -958,11 +1175,23 @@
               pairEv.seq === statusEv.seq + 1 && FOLD[statusEv.detail.status] === pairEv.kind);
   }
 
+  function updateTimelineFooter() {
+    var list = document.getElementById("timeline");
+    var n = list.children.length;
+    document.getElementById("highlights-count").textContent = n ? "(" + n + ")" : "";
+    var more = document.getElementById("timeline-more");
+    more.classList.toggle("has-more", n > MOBILE_TIMELINE);
+    more.textContent = list.classList.contains("show-all") ? "Show only the latest " + MOBILE_TIMELINE
+                                                           : "Show all " + n + " highlights";
+  }
+
   function addEvent(ev) {
     if (!ev || typeof ev.seq !== "number" || seen[ev.seq]) return;
     seen[ev.seq] = true;
     lastSeq = Math.max(lastSeq, ev.seq);
     events.push(ev);
+    lastEventAt = Math.max(lastEventAt, c.parseTime(ev.created_at) || 0);
+    if (isHidden(ev)) return;
     var list = document.getElementById("timeline");
     var stick = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
     if (folds(ev, eventAt(ev.seq + 1))) {  // its pair already shown (late arrival): no second row
@@ -983,32 +1212,96 @@
     }
     if (after) after.after(row); else list.prepend(row);
     document.getElementById("timeline-empty").hidden = true;
+    updateTimelineFooter();
     if (stick) list.scrollTop = list.scrollHeight;
+    // H7: only events that matter are spoken, and only those arriving while the page is open
+    if (ANNOUNCE_KINDS[ev.kind] && (c.parseTime(ev.created_at) || 0) >= PAGE_LOADED - 5000) {
+      c.announce(document.getElementById("timeline-announcer"), row.querySelector(".t-title").textContent);
+    }
     if (!QUIET_KINDS[ev.kind]) scheduleRefresh();
-    else if (build) renderRail();
+    else if (build) { renderRail(); renderNow(); }
+  }
+
+  // ---- live updates: SSE with a calm reconnect (M7) ------------------------------------------
+  var BACKOFF = [3000, 6000, 12000, 30000];
+  var RECONNECTING = "Reconnecting to live updates… the build itself is not affected.";
+  var OFFLINE = "You're offline — the build keeps running. We'll catch up when you're back.";
+  var downSince = null, attempt = 0, retryTimer = null, bannerTimer = null;
+
+  function banner() { return document.getElementById("reconnecting"); }
+  function showBanner(text) { var b = banner(); b.textContent = text; b.hidden = false; }
+
+  function streamUp() {
+    downSince = null;
+    attempt = 0;
+    clearTimeout(bannerTimer);
+    clearTimeout(retryTimer);
+    banner().hidden = true;
+  }
+
+  function streamDown() {
+    if (downSince) return;
+    downSince = Date.now();
+    clearTimeout(bannerTimer);
+    bannerTimer = setTimeout(function () {
+      if (downSince && live()) showBanner(navigator.onLine === false ? OFFLINE : RECONNECTING);
+    }, 4000);
+  }
+
+  function scheduleReconnect() {
+    clearTimeout(retryTimer);
+    if (navigator.onLine === false) return;  // the "online" event reconnects
+    var delay = BACKOFF[Math.min(attempt, BACKOFF.length - 1)];
+    attempt += 1;
+    retryTimer = setTimeout(reconnectNow, delay);
+  }
+
+  function reconnectNow() {
+    clearTimeout(retryTimer);
+    load().then(function () {
+      if (live()) connect();
+      else { if (es) { es.close(); es = null; } streamUp(); }
+    });
   }
 
   function connect() {
     if (es) es.close();
-    var banner = document.getElementById("reconnecting");
     es = new EventSource(EVENTS_URL + "?since=" + lastSeq);
-    es.addEventListener("open", function () { banner.hidden = true; });
+    var mine = es;
+    es.addEventListener("open", function () { if (es === mine) streamUp(); });
     es.addEventListener("highlight", function (msg) {
       try { addEvent(JSON.parse(msg.data)); } catch (e) { /* ignore a malformed frame */ }
     });
     es.addEventListener("error", function () {
-      var finished = build && c.isTerminal(build.status);
-      if (es.readyState === EventSource.CLOSED) {
-        banner.hidden = true;
-        if (!finished) {  // e.g. a proxy hiccup or 5xx: retry from the last seq
-          banner.hidden = false;
-          setTimeout(function () { load().then(function () {
-            if (!(build && c.isTerminal(build.status))) connect(); else banner.hidden = true;
-          }); }, 3000);
-        }
-      } else {
-        banner.hidden = !!finished;
+      if (es !== mine) return;
+      if (build && c.isTerminal(build.status)) {
+        if (mine.readyState === EventSource.CLOSED) { es = null; streamUp(); }
+        return;
       }
+      streamDown();
+      if (mine.readyState === EventSource.CLOSED) {  // e.g. a proxy hiccup or 5xx: retry from the last seq
+        es = null;
+        scheduleReconnect();
+      }
+    });
+  }
+
+  function setupConnectivity() {
+    window.addEventListener("offline", function () {
+      if (!live()) return;
+      downSince = downSince || Date.now();
+      showBanner(OFFLINE);
+    });
+    window.addEventListener("online", function () {
+      if (!live()) return;
+      showBanner(RECONNECTING);
+      attempt = 0;
+      reconnectNow();
+    });
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState !== "visible" || !build) return;
+      if (live() && (!es || es.readyState === EventSource.CLOSED)) { attempt = 0; reconnectNow(); }
+      else load();
     });
   }
 
@@ -1016,15 +1309,17 @@
   function tick() {
     if (!build) return;
     renderTimers();
-    if (live()) renderRail();
+    if (live()) { renderRail(); renderNow(); }
     tickCountdowns();
   }
 
   function tickAgo() {
-    document.querySelectorAll("#timeline time").forEach(function (t) { t.textContent = c.fmtAgo(t.getAttribute("datetime")); });
+    document.querySelectorAll("#timeline time, #build-meta time").forEach(function (t) {
+      t.textContent = c.fmtAgo(t.getAttribute("datetime"));
+    });
   }
 
-  // ---- cancel --------------------------------------------------------------------------------
+  // ---- cancel + mobile "show all" ------------------------------------------------------------
   function setupCancel() {
     var btn = document.getElementById("cancel-build");
     btn.addEventListener("click", async function () {
@@ -1032,11 +1327,20 @@
       btn.disabled = true;
       try {
         await c.api("POST", "/api/builds/" + encodeURIComponent(buildId) + "/cancel");
+        focusNext = "cancel";
         await load();
       } catch (e) {
         c.showError(e.message);
       }
       btn.disabled = false;
+    });
+  }
+
+  function setupTimelineMore() {
+    var more = document.getElementById("timeline-more");
+    more.addEventListener("click", function () {
+      document.getElementById("timeline").classList.toggle("show-all");
+      updateTimelineFooter();
     });
   }
 
@@ -1048,6 +1352,8 @@
       return;
     }
     setupCancel();
+    setupTimelineMore();
+    setupConnectivity();
     await load();
     if (!build) return;
     connect();

@@ -1,9 +1,15 @@
-// Home: idea form (editors), builds list polled every 5 s (Phase 4: "rev N" chip, Slack mark).
+// Home: idea form (editors), the needs-you strip, filter chips and the builds list polled every 5 s and
+// patched in place (rows keyed by build id + a signature; spec/ui.md → Screen 2). Phase 4: "rev N" chip,
+// Slack mark. A hidden role=status announcer speaks only changes (needs you / demo ready / failed).
 (function () {
   "use strict";
   var c = window.code0, el = c.el;
-  var IDEA_MIN = 10, IDEA_MAX = 4000;
+  var IDEA_MIN = 10, IDEA_MAX = 4000, COUNTER_FROM = 3500;
   var builds = [];
+  var loadedOnce = false;
+  var previous = {};          // id → {needs_you, status, demo} from the last poll (for announcements)
+  var rowSigs = {};           // id → signature of the rendered row
+  var filter = "all";
 
   function elapsedSeconds(b) {
     var start = c.parseTime(b.started_at) || c.parseTime(b.created_at);
@@ -11,49 +17,151 @@
     return start ? (end - start) / 1000 : 0;
   }
 
+  function nameOf(b) { return b.title || b.idea_excerpt || "New idea"; }
+
+  function isMine(b) {
+    var me = c.state.me, by = b.created_by || {};
+    return !!(me && me.user && me.user.email && by.email &&
+              me.user.email.toLowerCase() === String(by.email).toLowerCase());
+  }
+
+  function visible() {
+    var list = builds.filter(function (b) {
+      if (filter === "mine") return isMine(b);
+      if (filter === "needs") return !!b.needs_you;
+      return true;
+    });
+    // needs-you rows first, otherwise the server's order (newest first)
+    return list.map(function (b, i) { return { b: b, i: i }; })
+      .sort(function (x, y) { return (y.b.needs_you ? 1 : 0) - (x.b.needs_you ? 1 : 0) || x.i - y.i; })
+      .map(function (x) { return x.b; });
+  }
+
+  function signature(b) {
+    return JSON.stringify([b.status, b.title, b.idea_excerpt, b.needs_you, b.revision, b.retry_count, b.demo_url,
+      b.partial_demo_url, b.stage, b.queue_position, b.paused_until, b.origin,
+      b.created_by && (b.created_by.name || b.created_by.email)]);
+  }
+
+  function rowView(b) {
+    var st = c.statusInfo(b);
+    var demo = c.safeAppUrl(b.demo_url), partial = c.safeAppUrl(b.partial_demo_url);
+    return el("li", { class: "build-row", testid: "build-row", dataset: { id: b.id, status: b.status } }, [
+      el("div", { class: "build-row-main" }, [
+        el("a", { href: "/b/" + encodeURIComponent(b.id), class: "build-link", testid: "build-link" }, [
+          b.needs_you ? el("span", { class: "dot-red", testid: "needs-you-dot", title: "Needs you",
+                                     role: "img", "aria-label": "Needs you" }) : null,
+          el("span", { class: "build-name", text: nameOf(b) }),
+        ]),
+        el("div", { class: "muted small" }, [
+          (b.created_by && (b.created_by.name || b.created_by.email)) || "someone",
+          b.stage && !c.isTerminal(b.status) ? " · " + c.stageLabel(b.stage) : "",
+          " · ",
+          el("span", { class: "elapsed", dataset: { id: b.id }, text: c.fmtDuration(elapsedSeconds(b)) }),
+        ]),
+      ]),
+      el("div", { class: "build-row-side" }, [
+        (b.revision || 1) > 1 ? el("span", { class: "badge badge-grey", testid: "row-revision",
+                                            text: "rev " + b.revision }) : null,
+        b.origin === "mcp" ? el("span", { class: "badge badge-slack", testid: "row-slack",
+                                          title: "Started from Slack", text: "Slack" }) : null,
+        b.retry_count ? el("span", { class: "badge badge-amber", testid: "row-retry",
+                                     text: "Retry " + b.retry_count }) : null,
+        el("span", { class: "badge badge-" + st.tone, testid: "build-row-status", text: st.text }),
+        b.status !== "succeeded" && partial
+          ? el("a", { href: partial, target: "_blank", rel: "noopener", class: "btn btn-small",
+                      testid: "row-partial-demo", text: "Partial demo" }) : null,
+        demo ? el("a", { href: demo, target: "_blank", rel: "noopener", class: "btn btn-small",
+                         testid: "row-demo-link", text: "Open demo" }) : null,
+      ]),
+    ]);
+  }
+
+  // Patch the list in place: unchanged rows (same signature) are left alone, so focus and hover survive.
   function renderList() {
     var box = document.getElementById("builds-list");
-    c.clear(box);
-    if (!builds.length) {
-      box.appendChild(el("p", { class: "empty", testid: "builds-empty",
-                                text: "No builds yet — describe your first idea above." }));
+    var shown = visible();
+    document.body.classList.toggle("has-builds", builds.length > 0);
+    if (!shown.length) {
+      rowSigs = {};
+      c.clear(box);
+      var text = builds.length ? "Nothing here right now."
+        : (c.isEditor() ? "No builds yet — describe your first idea above."
+                        : "No builds yet — they'll appear here when your team starts one.");
+      box.appendChild(el("p", { class: "empty", testid: "builds-empty", text: text }));
       return;
     }
-    var list = el("ul", { class: "build-rows" });
-    builds.forEach(function (b) {
-      var st = c.statusInfo(b);
-      var row = el("li", { class: "build-row", testid: "build-row", dataset: { id: b.id, status: b.status } }, [
-        el("div", { class: "build-row-main" }, [
-          el("a", { href: "/b/" + encodeURIComponent(b.id), class: "build-link", testid: "build-link" }, [
-            b.needs_you ? el("span", { class: "dot-red", testid: "needs-you-dot", title: "Needs you",
-                                       "aria-label": "Needs you" }) : null,
-            el("span", { class: "build-name", text: b.title || b.idea_excerpt || "New idea" }),
-          ]),
-          el("div", { class: "muted small" }, [
-            (b.created_by && (b.created_by.name || b.created_by.email)) || "someone",
-            b.stage && !c.isTerminal(b.status) ? " · " + c.stageLabel(b.stage) : "",
-            " · ",
-            el("span", { class: "elapsed", dataset: { id: b.id }, text: c.fmtDuration(elapsedSeconds(b)) }),
-          ]),
-        ]),
-        el("div", { class: "build-row-side" }, [
-          (b.revision || 1) > 1 ? el("span", { class: "badge badge-grey", testid: "row-revision",
-                                              text: "rev " + b.revision }) : null,
-          b.origin === "mcp" ? el("span", { class: "badge badge-slack", testid: "row-slack",
-                                            title: "Started from Slack", text: "Slack" }) : null,
-          b.retry_count ? el("span", { class: "badge badge-amber", testid: "row-retry",
-                                       text: "Retry " + b.retry_count }) : null,
-          el("span", { class: "badge badge-" + st.tone, testid: "build-row-status", text: st.text }),
-          b.status !== "succeeded" && b.partial_demo_url
-            ? el("a", { href: b.partial_demo_url, target: "_blank", rel: "noopener", class: "btn btn-small",
-                        testid: "row-partial-demo", text: "Partial demo" }) : null,
-          b.demo_url ? el("a", { href: b.demo_url, target: "_blank", rel: "noopener", class: "btn btn-small",
-                                 testid: "row-demo-link", text: "Open demo" }) : null,
-        ]),
-      ]);
-      list.appendChild(row);
+    var list = box.querySelector("ul.build-rows");
+    if (!list) {
+      c.clear(box);
+      list = el("ul", { class: "build-rows" });
+      box.appendChild(list);
+      rowSigs = {};
+    }
+    var existing = {};
+    Array.prototype.forEach.call(list.children, function (li) { existing[li.dataset.id] = li; });
+    var keep = {};
+    var cursor = list.firstElementChild;
+    shown.forEach(function (b) {
+      keep[b.id] = true;
+      var sig = signature(b);
+      var node = existing[b.id];
+      if (!node || rowSigs[b.id] !== sig) {
+        var fresh = rowView(b);
+        if (node) {
+          var hadFocus = node.contains(document.activeElement) ? document.activeElement.dataset.testid : null;
+          if (node === cursor) cursor = fresh;
+          node.replaceWith(fresh);
+          if (hadFocus) { var again = fresh.querySelector('[data-testid="' + hadFocus + '"]'); if (again) again.focus(); }
+        }
+        node = fresh;
+        existing[b.id] = node;
+        rowSigs[b.id] = sig;
+      }
+      if (node !== cursor) list.insertBefore(node, cursor);
+      else cursor = cursor.nextElementSibling;
     });
-    box.appendChild(list);
+    Object.keys(existing).forEach(function (id) {
+      if (!keep[id]) { existing[id].remove(); delete rowSigs[id]; }
+    });
+  }
+
+  function renderStrip() {
+    var strip = document.getElementById("needs-strip");
+    var list = document.getElementById("needs-strip-list");
+    var waiting = builds.filter(function (b) { return b.needs_you; });
+    strip.hidden = waiting.length === 0;
+    var sig = JSON.stringify(waiting.map(function (b) { return [b.id, nameOf(b)]; }));
+    if (strip.dataset.sig === sig) return;
+    strip.dataset.sig = sig;
+    c.clear(list);
+    waiting.forEach(function (b) {
+      list.appendChild(el("li", { testid: "needs-you-strip-row", dataset: { id: b.id } }, [
+        el("span", {}, [el("strong", { text: nameOf(b) }), " is waiting for your answer"]),
+        el("a", { href: "/b/" + encodeURIComponent(b.id), class: "btn btn-small btn-primary", testid: "needs-you-answer",
+                  "aria-label": "Answer — " + nameOf(b), text: "Answer" }),
+      ]));
+    });
+  }
+
+  function announceChanges() {
+    var lines = [];
+    builds.forEach(function (b) {
+      var was = previous[b.id];
+      if (loadedOnce && was) {
+        if (b.needs_you && !was.needs_you) lines.push("‘" + nameOf(b) + "’ needs you");
+        if (b.demo_url && !was.demo && b.status === "succeeded") lines.push("‘" + nameOf(b) + "’ demo is ready");
+        if (b.status === "failed" && was.status !== "failed") lines.push("‘" + nameOf(b) + "’ failed");
+      }
+    });
+    previous = {};
+    builds.forEach(function (b) { previous[b.id] = { needs_you: !!b.needs_you, status: b.status, demo: !!b.demo_url }; });
+    if (lines.length) c.announce(document.getElementById("builds-announcer"), lines.join(". ") + ".");
+  }
+
+  function updateTitle() {
+    var n = builds.filter(function (b) { return b.needs_you; }).length;
+    c.setTabState(n ? "(" + n + ") " : "", "code0", n ? "amber" : null);
   }
 
   function tickElapsed() {
@@ -68,9 +176,14 @@
     try {
       var data = await c.api("GET", "/api/builds?limit=50");
       builds = data.builds || [];
+      renderStrip();
       renderList();
+      announceChanges();
+      updateTitle();
+      loadedOnce = true;
       c.showError("");
-      document.getElementById("builds-updated").textContent = "Updated " + new Date().toLocaleTimeString();
+      document.getElementById("builds-updated").textContent =
+        "Updated " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
     } catch (e) {
       if (e.status === 401) return;
       if (!builds.length) {
@@ -80,6 +193,20 @@
       } else {
         c.showError("Couldn't refresh builds: " + e.message);
       }
+    }
+  }
+
+  function setupFilter() {
+    document.querySelectorAll('input[name="builds-filter"]').forEach(function (radio) {
+      radio.addEventListener("change", function () {
+        if (!radio.checked) return;
+        filter = radio.value;
+        renderList();
+      });
+    });
+    if (!c.isEditor()) {
+      var needs = document.querySelector('[data-testid="filter-needs"]');
+      needs.nextElementSibling.textContent = "Needs someone";
     }
   }
 
@@ -95,6 +222,7 @@
       box.disabled = true;
       label.classList.add("is-off");
       label.setAttribute("aria-disabled", "true");
+      box.setAttribute("aria-describedby", "notify-unavailable");
       note.hidden = false;
     }
     var select = document.getElementById("answer-timeout");
@@ -121,13 +249,33 @@
     return out;
   }
 
+  // On a phone, once there are builds, the form hides behind "+ New build" (CSS decides by width).
+  function setupToggle() {
+    var btn = document.getElementById("new-build-toggle");
+    var form = document.getElementById("idea-form");
+    btn.hidden = false;
+    btn.addEventListener("click", function () {
+      var open = form.classList.toggle("collapsed") === false;
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+      btn.textContent = open ? "Hide the new build form" : "+ New build";
+      if (open) document.getElementById("idea-input").focus();
+    });
+  }
+
   function setupForm() {
     var form = document.getElementById("idea-form");
     var input = document.getElementById("idea-input");
     var counter = document.getElementById("idea-counter");
+    var hint = document.getElementById("idea-hint");
     var error = document.getElementById("idea-error");
     var start = document.getElementById("start-build");
-    function update() { counter.textContent = input.value.length + " / " + IDEA_MAX; }
+    function update() {
+      var n = input.value.length, trimmed = input.value.trim().length;
+      counter.textContent = n + " / " + IDEA_MAX;
+      counter.hidden = n <= COUNTER_FROM;
+      hint.hidden = !(trimmed > 0 && trimmed < IDEA_MIN);
+      if (trimmed >= IDEA_MIN) { input.removeAttribute("aria-invalid"); error.hidden = true; }
+    }
     input.addEventListener("input", update);
     update();
     form.addEventListener("submit", async function (ev) {
@@ -137,6 +285,7 @@
       if (idea.length < IDEA_MIN || idea.length > IDEA_MAX) {
         error.textContent = "Describe the idea in " + IDEA_MIN + " to " + IDEA_MAX + " characters.";
         error.hidden = false;
+        input.setAttribute("aria-invalid", "true");
         input.focus();
         return;
       }
@@ -156,7 +305,7 @@
         error.textContent = e.message;
         error.hidden = false;
         start.disabled = false;
-        start.textContent = "Start";
+        start.textContent = "Start build";
       }
     });
   }
@@ -176,10 +325,13 @@
       document.getElementById("idea-form").hidden = false;
       setupAwayOptions(me);
       setupForm();
+      setupToggle();
     } else {
       document.getElementById("idea-form").remove();
+      document.getElementById("new-build-toggle").remove();
       document.getElementById("viewer-note").hidden = false;
     }
+    setupFilter();
     loadBuilds();
     setInterval(loadBuilds, 5000);
     setInterval(tickElapsed, 1000);

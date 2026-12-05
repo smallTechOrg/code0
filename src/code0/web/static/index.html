@@ -3,49 +3,67 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#3b5bdb">
 <title>code0</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body data-answer-timeout-default="30">
+<a class="skip-link" href="#main" data-testid="skip-link">Skip to content</a>
 <header class="topbar" id="topbar"></header>
 <p class="banner" data-testid="global-error" id="global-error" role="alert" hidden></p>
-<main class="layout">
+<main class="layout" id="main" tabindex="-1">
+  <h1 class="visually-hidden">code0 — builds</h1>
   <section class="main-col">
-    <form class="card" data-testid="idea-form" id="idea-form" novalidate hidden>
+    <section class="card needs-strip" id="needs-strip" data-testid="needs-you-strip" aria-labelledby="needs-strip-title" hidden>
+      <h2 id="needs-strip-title">Needs you</h2>
+      <ul id="needs-strip-list"></ul>
+    </section>
+    <button type="button" class="btn btn-primary new-build-toggle" id="new-build-toggle" data-testid="new-build-toggle"
+            aria-expanded="false" aria-controls="idea-form" hidden>+ New build</button>
+    <form class="card idea-form collapsed" data-testid="idea-form" id="idea-form" novalidate hidden>
       <h2>New build</h2>
       <label for="idea-input" class="label">What should we build?</label>
-      <textarea id="idea-input" data-testid="idea-input" rows="4" maxlength="4000" placeholder="e.g. a booking page for our meeting rooms" required></textarea>
-      <div class="row between small muted"><span>At least 10 characters.</span><span id="idea-counter" data-testid="idea-counter">0 / 4000</span></div>
+      <textarea id="idea-input" data-testid="idea-input" rows="4" maxlength="4000" placeholder="e.g. a booking page for our meeting rooms" required aria-describedby="idea-hint idea-error"></textarea>
+      <div class="row between small muted tight counter-line"><span id="idea-hint" data-testid="idea-hint" hidden>At least 10 characters.</span><span></span><span id="idea-counter" data-testid="idea-counter" hidden></span></div>
       <fieldset class="scope" data-testid="scope">
-        <legend class="label">How far should code0 go?</legend>
-        <label class="radio"><input type="radio" name="scope" value="phase1" checked data-testid="scope-phase1"> First phase only (recommended)</label>
-        <label class="radio"><input type="radio" name="scope" value="full" data-testid="scope-full"> Keep going through all phases</label>
+        <legend class="label">How much should code0 build?</legend>
+        <label class="radio"><input type="radio" name="scope" value="phase1" checked data-testid="scope-phase1"><span>A first working demo (recommended, ~20 min)</span></label>
+        <label class="radio"><input type="radio" name="scope" value="full" data-testid="scope-full"><span>The full plan, phase by phase (can take hours)</span></label>
       </fieldset>
-      <label class="check"><input type="checkbox" id="skip-intake" data-testid="skip-intake"> Just build it — skip the questions</label>
-      <label class="check" id="notify-slack-label" data-testid="notify-slack-label"><input type="checkbox" id="notify-slack" data-testid="notify-slack"> Notify me in Slack when it needs me, finishes or fails</label>
+      <label class="check"><input type="checkbox" id="skip-intake" data-testid="skip-intake"><span>Skip the questions — code0 will make sensible choices</span></label>
+      <label class="check" id="notify-slack-label" data-testid="notify-slack-label"><input type="checkbox" id="notify-slack" data-testid="notify-slack"><span>Notify me in Slack when it needs me, finishes or fails</span></label>
       <p class="muted small note" id="notify-unavailable" data-testid="notify-unavailable" hidden>Slack notifications aren't switched on for code0 yet</p>
       <label for="answer-timeout" class="label spaced">If I'm away, decide for me after</label>
-      <select id="answer-timeout" data-testid="answer-timeout"></select>
-      <p class="muted small">When code0 asks you something and nobody answers in time, it picks the suggested answer and notes it as Assumed.</p>
+      <select id="answer-timeout" data-testid="answer-timeout" aria-describedby="answer-timeout-help"></select>
+      <p class="muted small field-hint" id="answer-timeout-help">When code0 asks you something and nobody answers in time, it picks the suggested answer and marks it "assumed" so you can see what it chose.</p>
       <p class="form-error" id="idea-error" data-testid="idea-error" role="alert" hidden></p>
-      <div class="row"><button type="submit" class="btn btn-primary" id="start-build" data-testid="start-build">Start</button></div>
+      <div class="row"><button type="submit" class="btn btn-primary" id="start-build" data-testid="start-build">Start build</button></div>
     </form>
     <section class="card" id="viewer-note" data-testid="viewer-note" hidden>
       <h2>View only</h2>
       <p class="muted">You can watch every build. Ask a Zer0 admin for editor access to start builds and answer questions.</p>
     </section>
-    <section class="card">
-      <div class="row between"><h2>Builds</h2><span class="muted small" id="builds-updated"></span></div>
-      <div data-testid="builds-list" id="builds-list" aria-live="polite"><p class="muted">Loading builds…</p></div>
+    <section class="card" aria-labelledby="builds-title">
+      <div class="row between tight"><h2 id="builds-title">Builds</h2><span class="muted small" id="builds-updated"></span></div>
+      <fieldset class="filters" id="builds-filter" data-testid="builds-filter">
+        <legend class="visually-hidden">Show</legend>
+        <label class="filter"><input type="radio" name="builds-filter" value="all" checked data-testid="filter-all"><span>All</span></label>
+        <label class="filter"><input type="radio" name="builds-filter" value="mine" data-testid="filter-mine"><span>Mine</span></label>
+        <label class="filter"><input type="radio" name="builds-filter" value="needs" data-testid="filter-needs"><span>Needs me</span></label>
+      </fieldset>
+      <div data-testid="builds-list" id="builds-list"><p class="muted">Loading builds…</p></div>
+      <p class="visually-hidden" role="status" id="builds-announcer" data-testid="builds-announcer"></p>
     </section>
   </section>
   <aside class="side-col">
     <section class="card" data-testid="claude-account">
-      <h3>Claude account</h3>
+      <h2 class="h3">Claude account</h2>
       <p class="muted small">Builds run on this team's Claude login. <span id="claude-account-admin" hidden>Change it in <a href="/settings" data-testid="claude-account-settings">Settings</a>.</span><span id="claude-account-other">A code0 admin manages it.</span></p>
     </section>
     <section class="card">
-      <h3>How it works</h3>
+      <h2 class="h3">How it works</h2>
       <ol class="small steps">
         <li>Describe your idea in plain words.</li>
         <li>Answer a few quick questions (or let code0 decide).</li>
