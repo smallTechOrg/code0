@@ -173,7 +173,7 @@ Capabilities delivered: `sign-in`, `intake`, `autonomous-build`, `demo-serving` 
 1. `uv run alembic upgrade head && uv run alembic current` against `CODE0_DATABASE_URL` → `0001_initial (head)` (or the latest revision if a slice added one).
 2. Boot via `uv run python -m code0` (background, with `CODE0_DEV_LOGIN=1`) → `curl -s http://127.0.0.1:8001/healthz` ok; dev-login and fetch home: `curl -s -c "$TMPDIR/c0" -o /dev/null -d 'email=gate@smalltech.in&name=Gate&role=editor' http://127.0.0.1:8001/auth/dev && curl -s -b "$TMPDIR/c0" http://127.0.0.1:8001/ | grep -q 'data-testid="idea-form"'`; `curl -sf http://127.0.0.1:8001/static/app.css | head -c1` and the same for `/static/app.js` return non-empty.
 3. `uv run pytest -q` → all unit + integration green (fake CLI, real Postgres).
-4. `uv run pytest tests/e2e/test_ui_fake.py -q` → headless browser walks: dev login → idea → intake cards (fake CLI) → answer → build timeline shows `Spec written`, `Slice 1`, `Gate passed`, a needs-you card that the test answers, `Demo ready` → clicking the demo link shows the fixture MVP's page text.
+4. `uv run pytest tests/e2e/test_ui_fake.py -q` → headless browser walks: dev login → idea → intake cards (fake CLI) → answer → build timeline shows `Spec written`, `Slice 1`, `Gate passed` (since UI polish round 1: `Building part 1`, `Tests passed (N)` — spec/agent.md §6), a needs-you card that the test answers, `Demo ready` → clicking the demo link shows the fixture MVP's page text.
 5. **Real end-to-end:** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build.py -q -s` → with the real CLI and the installed harness: creates a build for idea "a todo list: an API to add/list/complete todos and one HTML page to use it", intake limited to one question round answered with "let code0 decide", then the brief (`CODE0_INTAKE_MIN_ROUNDS=1 CODE0_INTAKE_MAX_ROUNDS=2`), scope `phase1`; polls until terminal (timeout 3 h; usage-limit pauses extend it); asserts status `succeeded`, a `demo_ready` highlight exists, `GET /apps/<id>/` returns 200 HTML, and an HTTP round-trip through the MVP (add a todo via its API under `/apps/<id>/`, list it back) returns the added text. Also asserts ≥1 `gate_pass` and ≥1 `commit` highlight and no raw transcript text in `/api/builds/<id>` responses.
 6. Observability: the server log for the run in (5) contains JSON lines `event=request` (method, path, status, latency_ms), `event=claude_call` (kind, model, duration_ms, is_error) and `event=highlight` (build_id, kind).
 7. Working tree clean, `phase-1: …` committed and pushed, README updated with run/test commands and the dev-login note.
@@ -428,8 +428,8 @@ with no seeded parent. No new capability; no migration.
 
 **Gate (all must pass, in order):**
 1. `createdb code0_closeout_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_closeout_1_test?host=/tmp' uv run pytest -q` → green (includes the onboarding, `child_env` and wrapper gate-detection tests).
-2. **Real e2e (one run):** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build_iterate.py -q -s` → passes. (Not asserted by the test, checked by hand: the parent's build page shows ≥ 1 "Gate passed" highlight.)
+2. **Real e2e (one run):** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build_iterate.py -q -s` → passes. (Not asserted by the test, checked by hand: the parent's build page shows ≥ 1 "Gate passed" highlight — since UI polish round 1 a green "Tests passed (N)" row.)
 3. Working tree clean, committed and pushed; README lists the fourth real e2e command.
 
 **How the user tests it:** run the real e2e above, or start a build in the UI and see `Gate passed`
-highlights appear even when the agent runs its tests as `env -u VIRTUAL_ENV uv run pytest`.
+(now "Tests passed (N)") highlights appear even when the agent runs its tests as `env -u VIRTUAL_ENV uv run pytest`.

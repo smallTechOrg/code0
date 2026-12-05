@@ -658,6 +658,11 @@ Rules apply to every `assistant`/`user` message, **including sub-agent messages*
 `parent_tool_use_id`). `Highlight = {kind, title (≤ 120 chars), detail: dict}`. Agent-type names match
 by suffix (`zero-shot-harness:spec-writer` and `spec-writer` both match).
 
+**Titles are for people** (UI polish round 1): a title is what a non-engineer reads in the timeline,
+so it uses plain words — "Building part 2", "Checking the work", "Tests passed (23)", "Saved progress"
+— never harness jargon (slice, gate, review, commit, manifest). Kinds, detail keys and the API fields
+are unchanged; tooling reads `kind`/`detail`, never the title.
+
 The sub-agent rules (2–6, 13) are primary; rules 19–21 are fallbacks so the timeline still shows the
 spec/skeleton/phase stages when the session builds inline (no sub-agents) — regression fixture
 `tests/fixtures/streams/real_inline_build.jsonl` (a real, redacted stream of such a build).
@@ -688,16 +693,16 @@ pytest`, which was not recognised as a gate, so no `gate_pass` highlight was emi
 | 2 | `assistant` `tool_use` `name ∈ {Task, Agent}`, `input.subagent_type` ~ `spec-writer` | `stage` `spec` "Writing the spec" |
 | 3 | … ~ `project-builder` | `stage` `phase` "Building phase N" (N from `[Pp]hase\s*(\d+)` in description/prompt, else 1) |
 | 4 | … ~ `code-generator` and description/prompt matches `(?i)scaffold` | `stage` `scaffold` "Building the skeleton" |
-| 5 | … ~ `code-generator` otherwise | `subagent` "Slice k: <description>" (k = count so far) |
-| 6 | … ~ `qa-auditor` | `stage` `gate` "Checking quality" (once per phase) + `subagent` "Review: <description>" |
+| 5 | … ~ `code-generator` otherwise | `subagent` "Building part k: <description>" (k = count so far; detail `{agent, slice: k}`) |
+| 6 | … ~ `qa-auditor` | `stage` `gate` "Checking quality" (once per phase) + `subagent` "Checking the work: <description>" |
 | 7 | any other Task/Agent | `subagent` "<subagent_type>: <description>" |
 | 8 | `tool_use` `Bash` in which some simple command actually **runs a check runner** (see "Shell scanning" below): `pytest`/`py.test`, `alembic upgrade|check|current`, `ruff`, `mypy`, `pyright`, `tox`/`nox`, `playwright test`, `npm|pnpm|yarn|bun test` / `run test[:*]`, `make|just test|check|gate|lint|e2e|verify` — and the command is not a commit (rule 10; a commit message may name a tool). `ls`, `mkdir`, `cat >`, `which`, `grep`, `uv add`, curl wait loops etc. are never gates | none; remember `id` + the check's simple command as pending gate |
-| 9 | `user` `tool_result` for a pending gate id | `gate_pass` if `is_error` is false and the text has no `\b\d+ (failed|errors?)\b`; else `gate_fail`. Title from the summary line: `Tests: 23 passed`, `Tests failed: 2 failed, 21 passed`, `Migrations applied`, else `Check passed/failed: <check command ≤ 60>` |
+| 9 | `user` `tool_result` for a pending gate id | `gate_pass` if `is_error` is false and the text has no `\b\d+ (failed|errors?)\b`; else `gate_fail`. Titles are plain language (UI polish round 1): tests with a summary line → `Tests passed (23)` / `Tests failed (2 of 23) — code0 is fixing them` (no `passed` count: `Tests failed (1 error) — code0 is fixing them`); `alembic upgrade` → `Migrations applied`; any other check → `A quality check passed` / `A quality check failed — code0 is fixing it`. Detail: the counts (`passed`, `failed`, `errors`) and `command` (the check's simple command ≤ 200 — the UI shows it as the row's tooltip, never in the title) |
 | 10 | `tool_use` `Bash` in which some simple command is `git [-C dir] commit` (heredoc bodies and quoted text don't count) | pending commit |
-| 11 | `tool_result` for a pending commit, not error, not "nothing to commit" | `commit` "Committed: <subject ≤ 100>" → triggers checkpoint. Subject, first that succeeds: the `[main abc1234] msg` output line; the command's `-m`/`-qm`/`-am`/`--message[=]` (any quoting, backslash-newline continuations, `"$(cat <<'EOF' … EOF)"`) or `-F -`/`--file=-` fed by a heredoc; `git -C <workspace> log -1 --format=%h%x00%s` run by the worker (deterministic, no LLM); only then "changes saved" |
+| 11 | `tool_result` for a pending commit, not error, not "nothing to commit" | `commit` "Saved progress: <subject>" → triggers checkpoint. The title drops a conventional-commit prefix (`^\w+(\([^)]*\))?!?:\s*` — `feat: rooms list` → "Saved progress: rooms list"; `phase-1: …`/`iterate-2: …` keep theirs, `\w` has no hyphen; a prefix-only subject is kept whole); detail `{sha, subject}` carries the full subject (≤ 100) — partial demos and the rule-20–22 milestones use the full subject, never the title. No subject found → "Saved progress" with `subject` "changes saved". Subject, first that succeeds: the `[main abc1234] msg` output line; the command's `-m`/`-qm`/`-am`/`--message[=]` (any quoting, backslash-newline continuations, `"$(cat <<'EOF' … EOF)"`) or `-F -`/`--file=-` fed by a heredoc; `git -C <workspace> log -1 --format=%h%x00%s` run by the worker (deterministic, no LLM); only then "changes saved" |
 | 12 | `tool_use` `TodoWrite` | `progress` "k of n steps done" — only when k changes; detail: the `in_progress` item text (≤ 80) |
 | 13 | `tool_use` `Write`/`Edit` with `file_path` ending `spec/roadmap.md` (first time) | `stage` `spec` milestone "Spec written" |
-| 14 | `tool_use` `Write` with `file_path` ending `code0.json` (first time) | `note` "Run manifest written" |
+| 14 | `tool_use` `Write` with `file_path` ending `code0.json` (first time) | `note` "Run manifest written" (detail `{milestone: "manifest"}`) — a **quiet** highlight: kept in the event log (resume seeding, §4.6) but the web timeline never shows it (spec/ui.md) |
 | 19 | `tool_use` `Write`/`Edit`/`MultiEdit` under `spec/`, or a `Bash` redirect/`tee` creating a file under `spec/` (resolved against in-command `cd`) — only while nothing spec-related was emitted, no commit happened yet and the stage is still `build_started` | `stage` `spec` "Writing the spec" (fallback, once) |
 | 20 | commit (rule 11) whose subject starts `scaffold` — first time | `stage` `spec` "Spec written" (only if not emitted yet) + `stage` `scaffold` "Skeleton built"; current phase becomes ≥ 1 and the gate stage (rule 6) re-arms |
 | 21 | commit whose subject starts `phase-N`/`phase N` — first time per N | `stage` `phase` "Phase N committed" (detail phase N); current phase becomes ≥ N+1 and rule 6 re-arms. A subject starting `spec` (or a first commit touching only `spec/`, via `git show --name-only HEAD`) → "Spec written" if not emitted yet |

@@ -42,7 +42,7 @@ whether the worker is a local process or a cloud job.
 | Worker | `worker/__main__.py`, `worker/session.py`, `worker/highlights.py`, `worker/checkpoint.py`, `worker/claude_session.py`, `worker/failures.py`, `worker/workspace.py`, `worker/token.py` | spec/agent.md §4–8 (resume from checkpoint: §4.6) |
 | Ask bridge | `askbridge/__main__.py` | MCP stdio server, HTTP mode (real) and spike mode |
 | Demos | `demos/manifest.py`, `demos/launcher.py`, `demos/manager.py`, `demos/proxy.py`, `demos/routes.py` | manifest validation; install/start/verify; on-demand registry with LRU + idle reaper; streaming reverse proxy |
-| Web | `web/routes.py`, `web/static/` | pages `/login`, `/`, `/b/{id}`, (Phase 4) `/settings`; static assets |
+| Web | `web/routes.py`, `web/pages.py`, `web/static/` | pages `/login`, `/`, `/b/{id}`, (Phase 4) `/settings`; static assets (versioned `?v=`, cached; UI polish round 1); `/favicon.ico`; styled HTML 404/error pages |
 | Prompts | `prompts/*.md` | intake, intake_repair, build, resume_after_limit, resume_from_checkpoint, repair_demo; Phase 3: retry_with_hint; Phase 4: iterate, `_rules` (spec/agent.md) |
 | Notifications (Phase 3) | `notify/base.py`, `notify/zer0.py`, `notify/log.py`, `notify/outbox.py`, `notify/messages.py`, `notify/loop.py`, `notify/routes.py` | `Notifier` selection, outbox sweep (loop every 5 s + bounded sweep inside `/finished`), prefs + per-build toggle API |
 | Partial demos (Phase 3) | `demos/partial.py` (+ `launcher.prepare(ref=)`, ref-aware `manager`) | last gated commit from events; serve it for failed/retrying builds |
@@ -327,8 +327,10 @@ src/code0/
   web/                    # 1F
     __init__.py
     routes.py             # (S0 stub)
+    pages.py              # UI polish round 1: asset version (?v=), page render, styled 404/error pages
     static/
       login.html  index.html  build.html  settings.html (4G)  forbidden.html (4G: /settings 403 page)
+      notfound.html  favicon.svg   # UI polish round 1
       app.css
       app.js              # shared: api() with CSRF + 401 redirect, formatting, timers
       login.js  home.js  build.js  settings.js (4G)
