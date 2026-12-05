@@ -33,12 +33,14 @@ class Wrapper:
 
     ``short``/``long`` are the options that take a value (``-u NAME``, ``-uNAME``, ``--unset NAME``,
     ``--unset=NAME``); every other ``-x``/``--xyz`` word is a flag. ``operands`` = positional words
-    before the command (``timeout``'s duration). ``lookup`` = flags that make it *not* run the command
-    (``command -v pytest``)."""
+    before the command (``timeout``'s duration). ``lookup`` = short flags that make it *not* run the
+    command (``command -v pytest``, ``sudo -l pytest``) — anywhere in a cluster (``command -pv``) before a
+    value-taking option; ``lookup_long`` = their long forms (``sudo --list``)."""
     short: str = ""
     long: frozenset[str] = frozenset()
     operands: int = 0
-    lookup: frozenset[str] = frozenset()
+    lookup: str = ""
+    lookup_long: frozenset[str] = frozenset()
 
 
 WRAPPERS: dict[str, Wrapper] = {
@@ -49,9 +51,13 @@ WRAPPERS: dict[str, Wrapper] = {
     "time": Wrapper("of", frozenset({"--output", "--format"})),
     "sudo": Wrapper("ugCDhprtTU", frozenset({"--user", "--group", "--close-from", "--chdir", "--host",
                                               "--prompt", "--role", "--type", "--command-timeout",
-                                              "--other-user"})),
+                                              "--other-user"}),
+                 # -l list, -v validate, -K remove timestamp, -V version: none runs the command. (-k with
+                 # a command still runs it — it only ignores cached credentials — so it is not a lookup.)
+                 lookup="lvKV", lookup_long=frozenset({"--list", "--validate", "--remove-timestamp",
+                                                       "--version"})),
     "nohup": Wrapper(),
-    "command": Wrapper(lookup=frozenset({"-v", "-V"})),
+    "command": Wrapper(lookup="vV"),
     "exec": Wrapper("a"),
     "stdbuf": Wrapper("ioe", frozenset({"--input", "--output", "--error"})),
     "xargs": Wrapper("nLPsIEdaR", frozenset({"--max-args", "--max-lines", "--max-procs", "--max-chars",
@@ -152,7 +158,8 @@ def segments(text: str) -> list[Segment]:
 
 def _strip_wrapper(w: list[str]) -> list[str] | None:
     """``w`` minus its leading wrapper (``env``, ``timeout``, ``sudo``, …), that wrapper's options and
-    their values, and its operands; ``None`` when the options make it a lookup (``command -v``)."""
+    their values, and its operands; ``None`` when the options make it a lookup (``command -v``,
+    ``command -pv``, ``sudo -l``)."""
     spec = WRAPPERS[posixpath.basename(w[0])]
     name = posixpath.basename(w[0])
     w = w[1:]
@@ -161,8 +168,6 @@ def _strip_wrapper(w: list[str]) -> list[str] | None:
         if word == "--":
             w.pop(0)
             break
-        if word in spec.lookup:
-            return None
         if name == "env" and word == "-":           # ``env -`` == ``env -i``
             w.pop(0)
             continue
@@ -171,12 +176,16 @@ def _strip_wrapper(w: list[str]) -> list[str] | None:
         w.pop(0)
         if word.startswith("--"):
             opt, eq, value = word.partition("=")
+            if opt in spec.lookup_long:
+                return None
             if opt in spec.long and not eq and w:
                 value = w.pop(0)
             if name == "env" and opt == "--split-string":
                 w = _words(value) + w
             continue
-        for k, ch in enumerate(word[1:], start=1):  # a cluster: ``-Eu ci``, ``-uNAME``, ``-oL``
+        for k, ch in enumerate(word[1:], start=1):  # a cluster: ``-Eu ci``, ``-uNAME``, ``-oL``, ``-pv``
+            if ch in spec.lookup:
+                return None
             if ch in spec.short:
                 value = word[k + 1:] or (w.pop(0) if w else "")
                 if name == "env" and ch == "S":

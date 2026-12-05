@@ -284,6 +284,10 @@ def test_primary_subagent_rules_suppress_fallbacks():
     "nohup env -u VIRTUAL_ENV uv run pytest > log.txt 2>&1",
     "command uv run pytest",
     "command -p pytest -q",
+    "command -p pytest",
+    "command pytest",
+    "sudo -u ci pytest",
+    "sudo -k pytest",                    # -k ignores cached credentials but still runs the command
     "exec uv run pytest",
     "exec -a gate uv run pytest",
     "builtin command uv run pytest",
@@ -324,6 +328,13 @@ def test_command_words_skips_wrapper_options(command, head):
     "env -u VIRTUAL_ENV printenv",
     "command -v pytest",                 # a lookup, not a run
     "command -V pytest",
+    "command -pv pytest",                # a lookup flag anywhere in the cluster
+    "command -Vp pytest",
+    "sudo -l pytest",                    # sudo list / validate / version: the command is not run
+    "sudo -v",
+    "sudo -V",
+    "sudo --list pytest",
+    "sudo -lu ci pytest",
     "timeout 60 sleep 1",
     "nice -n 5 make build",
     "sudo -u ci cat pytest.ini",

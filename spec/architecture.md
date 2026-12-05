@@ -321,6 +321,7 @@ src/code0/
     manifest.py
     launcher.py           # (S0 stub with the signatures above)
     manager.py
+    partial.py            # 3C: last gated commit from events → partial demo ref (3A stub)
     proxy.py              # REUSED core of ontheroad/preview/proxy.py (hop-by-hop stripping, streaming) without token auth
     routes.py             # (S0 stub)
   web/                    # 1F

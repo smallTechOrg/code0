@@ -675,7 +675,7 @@ Wrappers (`shellscan.WRAPPERS`; matched by basename, so `/usr/bin/env` counts): 
 `-C/--chdir DIR`, `-S/--split-string STR` — whose string is re-split as the command — `-i`, `-`, `-0`,
 `NAME=val`, `--`), `timeout` (`-s/--signal`, `-k/--kill-after`, flags, then the duration operand), `nice`
 (`-n/--adjustment`), `time` (`-o/--output`, `-f/--format`), `sudo` (`-u/-g/-C/-D/-h/-p/-r/-t/-T/-U` and
-their long forms), `nohup`, `command` (`command -v`/`-V` is a lookup, not a run — never a gate), `exec`
+their long forms), `nohup`, `command` (`-v`/`-V` anywhere in a short-option cluster, e.g. `command -pv`, is a lookup, not a run — never a gate; likewise `sudo -l/-v/-K/-V` and `--list/--validate/--remove-timestamp/--version`, which do not run the command, while `sudo -k cmd` still runs it), `exec`
 (`-a NAME`), `stdbuf` (`-i/-o/-e`), `xargs` (`-n/-L/-P/-s/-I/-E/-d/-a/-R` and long forms). Option
 clusters (`-uNAME`, `--unset=NAME`) are handled. Why: a real build ran `env -u VIRTUAL_ENV uv run
 pytest`, which was not recognised as a gate, so no `gate_pass` highlight was emitted (close-out fix;
