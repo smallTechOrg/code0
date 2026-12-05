@@ -204,12 +204,12 @@ def test_extractor_seed_suppresses_already_emitted_stages():
         return e.feed({"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": tid, "content": f"[main abc1234] {msg}"}]}})
 
-    assert [h.title for h in commit("t1", "scaffold: again")] == ["Committed: scaffold: again"]
-    assert [h.title for h in commit("t2", "phase-1: more")] == ["Committed: phase-1: more"]
+    assert [h.title for h in commit("t1", "scaffold: again")] == ["Saved progress: again"]
+    assert [h.title for h in commit("t2", "phase-1: more")] == ["Saved progress: phase-1: more"]
     assert [h.title for h in commit("t3", "phase-2: next")][-1] == "Phase 2 committed"
     out = e.feed({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t4",
                   "name": "Task", "input": {"subagent_type": "code-generator", "description": "x"}}]}})
-    assert out[0].title == "Slice 4: x"
+    assert out[0].title == "Building part 4: x"
     out = e.feed({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t5",
                   "name": "Write", "input": {"file_path": "/w/code0.json"}}]}})
     assert out == []

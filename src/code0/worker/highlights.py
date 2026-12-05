@@ -5,18 +5,18 @@ Rules apply to every ``assistant``/``user`` message, including sub-agent message
 non-null ``parent_tool_use_id``). ``tool_progress`` events also carry ``parent_tool_use_id`` (= the
 blocking tool's own id, spike result §9) — they are not messages and produce nothing.
 
-Rule → highlight (titles are plain language, ≤ 120 chars):
+Rule → highlight (titles are plain language for non-engineers, ≤ 120 chars; kinds/detail are unchanged):
 
 1  ``system/init`` (first)       stage build_started "Build started"
 1b ``system/init`` (later)       resumed "Resumed…" (title from ``resume_reason``)
 2  Task/Agent ~spec-writer       stage spec "Writing the spec"
 3  … ~project-builder            stage phase "Building phase N"
 4  … ~code-generator + scaffold  stage scaffold "Building the skeleton"
-5  … ~code-generator             subagent "Slice k: <description>"
-6  … ~qa-auditor                 stage gate "Checking quality" (once per phase) + subagent "Review: …"
+5  … ~code-generator             subagent "Building part k: <description>"
+6  … ~qa-auditor                 stage gate "Checking quality" (once per phase) + subagent "Checking the work: …"
 7  any other Task/Agent          subagent "<type>: <description>"
-8/9 check-runner Bash → result  gate_pass / gate_fail ("Tests: 23 passed", "Migrations applied", …)
-10/11 git commit → tool_result   commit "Committed: <message>"
+8/9 check-runner Bash → result  gate_pass / gate_fail ("Tests passed (23)", "Migrations applied", …)
+10/11 git commit → tool_result   commit "Saved progress: <subject without a feat:/fix(x): prefix>"
 12 TodoWrite                     progress "k of n steps done" (only when k changes)
 13 Write/Edit spec/roadmap.md    stage spec "Spec written" (first time)
 19 Write/Edit/Bash redirect → spec/…  stage spec "Writing the spec" (fallback; once, before any commit)
@@ -24,7 +24,7 @@ Rule → highlight (titles are plain language, ≤ 120 chars):
 21 commit "phase-N: …"           stage phase "Phase N committed" (once per N); "spec…" → "Spec written"
 22 commit "iterate-N: …"         stage phase "Change committed" (detail revision N; once per build;
                                  Phase 4 revisions, spec/agent.md §4.8); rule 6 re-arms
-14 Write code0.json              note "Run manifest written" (first time)
+14 Write code0.json              note "Run manifest written" (first time; quiet — the UI hides it)
 15 mcp__code0__ask_user          nothing (the server writes ``needs_you``)
 17 result success                stage verify "Agent finished (N turns, 1h 12m) — checking the demo"
 
@@ -56,6 +56,9 @@ ITERATE_COMMIT_RE = re.compile(r"(?i)^iterate[-\s_]*(\d+)\b")
 CHANGE_MILESTONE = "change_committed"
 PHASE_RE = re.compile(r"[Pp]hase\s*(\d+)")
 SCAFFOLD_RE = re.compile(r"(?i)scaffold")
+CONVENTIONAL_PREFIX_RE = re.compile(r"^\w+(\([^)]*\))?!?:\s*")
+COMMIT_TITLE = "Saved progress"
+NO_SUBJECT = "changes saved"
 COUNT_RE = re.compile(r"\b(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)\b")
 TASK_TOOLS = frozenset({"Task", "Agent"})
 ASK_TOOL = "mcp__code0__ask_user"
@@ -124,23 +127,41 @@ def _short(text: str, limit: int) -> str:
 
 
 def gate_title(command: str, text: str, passed: bool) -> tuple[str, dict[str, Any]]:
-    """Title from the test summary line (rule 9)."""
+    """Plain-language title from the test summary line (rule 9); the command goes to the detail."""
     counts: dict[str, int] = {}
     for n, word in COUNT_RE.findall(text or ""):
         key = "errors" if word.startswith("error") else word
         counts[key] = int(n)  # the last summary line wins
-    detail = {k: counts[k] for k in ("passed", "failed", "errors") if k in counts}
+    detail: dict[str, Any] = {k: counts[k] for k in ("passed", "failed", "errors") if k in counts}
+    if command:
+        detail["command"] = _short(command, 200)
     is_tests = re.search(r"(?i)\b(pytest|playwright)\b", command) is not None
     if is_tests and counts:
         if passed:
-            return f"Tests: {counts.get('passed', 0)} passed", detail
-        parts = [f"{counts[k]} {'error' if k == 'errors' and counts[k] == 1 else k}"
-                 for k in ("failed", "errors", "passed") if k in counts]
-        return "Tests failed: " + ", ".join(parts), detail
+            return f"Tests passed ({counts.get('passed', 0)})", detail
+        bad = counts.get("failed", 0) + counts.get("errors", 0)
+        if "passed" in counts:
+            what = f"{bad} of {bad + counts['passed']}"
+        else:
+            what = ", ".join(f"{counts[k]} {'error' if k == 'errors' and counts[k] == 1 else k}"
+                             for k in ("failed", "errors") if k in counts)
+        return f"Tests failed ({what}) — code0 is fixing them", detail
     if re.search(r"(?i)\balembic upgrade\b", command) and passed:
         return "Migrations applied", detail
-    word = "passed" if passed else "failed"
-    return f"Check {word}: {_short(command, 60)}", detail
+    if passed:
+        return "A quality check passed", detail
+    return "A quality check failed — code0 is fixing it", detail
+
+
+def commit_title(subject: str | None) -> str:
+    """Rule 11 title: ``feat: rooms list`` → "Saved progress: rooms list". A conventional-commit prefix
+    (``feat:``, ``fix(api)!:``) is dropped; ``phase-1: …`` keeps its prefix (``\\w`` has no hyphen); a
+    subject that is only a prefix is kept whole; no subject → "Saved progress"."""
+    subject = " ".join(str(subject or "").split())
+    if not subject or subject == NO_SUBJECT:
+        return COMMIT_TITLE
+    stripped = CONVENTIONAL_PREFIX_RE.sub("", subject, count=1).strip()
+    return clip_title(f"{COMMIT_TITLE}: {stripped or subject}")
 
 
 def head_commit(workspace: str | Path | None) -> tuple[str | None, str | None]:
@@ -176,7 +197,7 @@ def commit_message(command: str, output: str,
                    workspace: str | Path | None = None) -> tuple[str, str | None]:
     """(message ≤ 100, short sha). Order: the ``[main abc1234] msg`` output line; the command's
     ``-m``/``-qm``/``--message`` (any quoting, continuations, ``$(cat <<EOF)``) or ``-F -`` heredoc;
-    ``git log -1`` in the workspace; "changes saved" only when all of those fail."""
+    ``git log -1`` in the workspace; "changes saved" (``NO_SUBJECT``) only when all of those fail."""
     m = COMMIT_OUT_RE.search(output or "")
     sha_m = COMMIT_SHA_RE.search(output or "")
     sha = sha_m.group(1)[:7] if sha_m else None
@@ -190,7 +211,7 @@ def commit_message(command: str, output: str,
     head_sha, head_subject = head_commit(workspace)
     if head_subject:
         return _short(head_subject, 100), sha or head_sha
-    return "changes saved", sha
+    return NO_SUBJECT, sha
 
 
 class Extractor:
@@ -318,14 +339,15 @@ class Extractor:
                 return [self._stage("scaffold", "Building the skeleton")]
             self.state.slices += 1
             k = self.state.slices
-            return [Highlight("subagent", clip_title(f"Slice {k}: {label}"),
+            return [Highlight("subagent", clip_title(f"Building part {k}: {label}"),
                               {"agent": "code-generator", "slice": k})]
         if agent_matches(stype, "qa-auditor"):
             out = []
             if self.state.gate_phase != self.state.phase:
                 self.state.gate_phase = self.state.phase
                 out.append(self._stage("gate", "Checking quality", phase=self.state.phase or None))
-            out.append(Highlight("subagent", clip_title(f"Review: {label}"), {"agent": "qa-auditor"}))
+            out.append(Highlight("subagent", clip_title(f"Checking the work: {label}"),
+                                 {"agent": "qa-auditor"}))
             return out
         agent = _short(stype.split(":")[-1], 40) or "helper"
         return [Highlight("subagent", clip_title(f"{agent}: {label}"), {"agent": agent})]
@@ -433,7 +455,8 @@ class Extractor:
                 if not is_error and "nothing to commit" not in text:
                     msg, sha = commit_message(command, text, self.workspace)
                     detail = {"sha": sha} if sha else {}
-                    out.append(Highlight("commit", clip_title(f"Committed: {msg}"), detail))
+                    detail["subject"] = msg
+                    out.append(Highlight("commit", commit_title(msg), detail))
                     out.extend(self._commit_stages(msg))
         return out
 

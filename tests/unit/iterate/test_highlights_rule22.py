@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from code0.worker.highlights import Extractor
+from code0.worker.highlights import Extractor, commit_title
 
 STREAMS = Path(__file__).resolve().parents[2] / "fixtures" / "streams"
 
@@ -46,7 +46,7 @@ def test_iterate_commit_is_change_committed(subject, rev):
     ex = Extractor(resuming=True)
     hs = feed(ex, commit(subject, "c1"))
     assert [h.kind for h in hs] == ["commit", "stage"]
-    assert hs[0].title == f"Committed: {subject}"
+    assert hs[0].title == commit_title(subject)
     assert stages(hs) == [("Change committed",
                            {"stage": "phase", "revision": rev, "milestone": "change_committed"})]
 
@@ -110,6 +110,6 @@ def test_iterate_happy_stream_fixture():
     assert titles == ["Build started", "Writing the spec", "Change committed", "Checking quality",
                       "Agent finished (14 turns, 3m) — checking the demo"]
     assert [h.kind for h in out].count("commit") == 3
-    assert any(h.kind == "gate_pass" and h.title == "Tests: 6 passed" for h in out)
+    assert any(h.kind == "gate_pass" and h.title == "Tests passed (6)" for h in out)
     change = next(h for h in out if h.title == "Change committed")
     assert change.detail["revision"] == 2
