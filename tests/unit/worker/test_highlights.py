@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from code0.worker.highlights import Extractor, commit_message, format_duration, gate_title
+from code0.worker.highlights import (Extractor, commit_message, commit_title, format_duration, gate_title,
+                                     redact_command)
 
 STREAMS = Path(__file__).resolve().parents[2] / "fixtures" / "streams"
 
@@ -204,6 +205,39 @@ def test_result_rules(event, titles):
 def test_format_duration():
     assert (format_duration(4_320_000), format_duration(125_000), format_duration(9_000),
             format_duration(None)) == ("1h 12m", "2m", "9s", "0s")
+
+
+# ---- round 2 (2): the gate command shown to every viewer never carries a secret --------------------
+@pytest.mark.parametrize("command, shown", [
+    ("FOO_URL=postgres://u:pw@db.local:5432/app uv run pytest -q", "uv run pytest -q"),
+    ("DATABASE_URL='postgresql://sai:hunter2@/x?host=/tmp' PGPASSWORD=s3cret uv run pytest",
+     "uv run pytest"),
+    ('API_KEY="sk live 123" uv run pytest tests/unit', "uv run pytest tests/unit"),
+    ("env -u VIRTUAL_ENV TOKEN=abc uv run pytest", "env -u VIRTUAL_ENV uv run pytest"),
+    ("uv run alembic -x url=postgresql://admin:pw@h/db upgrade head", "uv run alembic -x upgrade head"),
+    ("uv run pytest --db https://user:tok@example.com/x", "uv run pytest --db https://example.com/x"),
+    ("uv run pytest -q tests/x.py::test_a[k=v]", "uv run pytest -q tests/x.py::test_a[k=v]"),
+    ("uv run pytest", "uv run pytest"),
+])
+def test_redact_command_strips_assignments_and_url_userinfo(command, shown):
+    assert redact_command(command) == shown
+    for secret in ("pw@", "hunter2", "s3cret", "sk live", "abc", "tok@"):
+        assert secret not in redact_command(command)
+
+
+def test_gate_detail_command_is_redacted():
+    ex = Extractor()
+    ex.feed(tool_use("Bash", {"command": "FOO_URL=postgres://u:pw@db/app uv run pytest -q"}, "g"))
+    (h,) = ex.feed(tool_result("g", "3 passed in 0.1s"))
+    assert h.title == "Tests passed (3)"
+    assert h.detail["command"] == "uv run pytest -q"
+    assert "pw" not in repr(h.detail)
+
+
+def test_gate_detail_command_redacted_before_clipping():
+    long = "X=" + "s" * 300 + " uv run pytest " + "a" * 250
+    _, detail = gate_title(long, "1 passed", True)
+    assert "sss" not in detail["command"] and len(detail["command"]) <= 200
 
 
 def test_gate_title_without_counts():

@@ -126,6 +126,20 @@ def _short(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+# a ``KEY=VALUE`` word (shell assignment or argument; the value may be quoted) and URL userinfo
+ASSIGNMENT_RE = re.compile(r"""(?:(?<=\s)|^)[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S)*""")
+URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]*@")
+
+
+def redact_command(command: str) -> str:
+    """The check command as shown to every viewer (detail ``command``, the row's tooltip): every
+    ``KEY=VALUE`` word is dropped and URL userinfo (``scheme://user:pw@``) is removed, so
+    ``FOO_URL=postgres://u:pw@h pytest`` never leaks a password (UI polish round 2)."""
+    text = URL_USERINFO_RE.sub(r"\1", command or "")
+    text = ASSIGNMENT_RE.sub("", text)
+    return " ".join(text.split())
+
+
 def gate_title(command: str, text: str, passed: bool) -> tuple[str, dict[str, Any]]:
     """Plain-language title from the test summary line (rule 9); the command goes to the detail."""
     counts: dict[str, int] = {}
@@ -133,8 +147,9 @@ def gate_title(command: str, text: str, passed: bool) -> tuple[str, dict[str, An
         key = "errors" if word.startswith("error") else word
         counts[key] = int(n)  # the last summary line wins
     detail: dict[str, Any] = {k: counts[k] for k in ("passed", "failed", "errors") if k in counts}
-    if command:
-        detail["command"] = _short(command, 200)
+    shown = redact_command(command)
+    if shown:
+        detail["command"] = _short(shown, 200)
     is_tests = re.search(r"(?i)\b(pytest|playwright)\b", command) is not None
     if is_tests and counts:
         if passed:
