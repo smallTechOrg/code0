@@ -4,7 +4,7 @@
 - The login state (``state``, ``nonce``, PKCE ``code_verifier``, ``next``) lives in the signed, HttpOnly,
   10-minute ``code0_login`` cookie (itsdangerous, keyed by ``CODE0_SESSION_SECRET``).
 - ID token checks: RS256 signature, ``iss``, ``aud == client_id``, ``exp``/``iat`` (60 s skew),
-  ``typ == "zer0-identity"``, ``nonce``, ``tenant == CODE0_ZER0_TENANT``, a known ``code0`` role.
+  no ``typ`` (Zer0 ID tokens carry none; a ``typ`` — e.g. the section-A ``"zer0-identity"`` header token — is refused so one kind can never be used as the other), ``nonce``, ``tenant == CODE0_ZER0_TENANT``, a known ``code0`` role.
 - Every refusal is an ``OidcError`` carrying a plain-English reason for the user. Tokens are never logged.
 """
 
@@ -258,7 +258,7 @@ class OidcClient:
             claims = jwt.decode(
                 token, key, algorithms=["RS256"], audience=self.settings.zer0_client_id,
                 issuer=self.issuer, leeway=CLOCK_SKEW,
-                options={"require": ["iss", "aud", "sub", "exp", "iat"]},
+                options={"require": ["iss", "aud", "sub", "exp", "iat"], "strict_aud": True},
             )
         except jwt.ExpiredSignatureError:
             raise OidcError(EXPIRED, "expired") from None
@@ -274,7 +274,9 @@ class OidcClient:
         except jwt.PyJWTError as exc:
             raise OidcError("This sign-in could not be verified. Try again.",
                             f"invalid_token:{type(exc).__name__}") from None
-        if claims.get("typ") != "zer0-identity":
+        # zer0 IdentityTokens.java: an ID token is minted with typ=null ("an ID token is not an identity
+        # token", contract section B); only the X-Zer0-Identity header token carries typ="zer0-identity".
+        if claims.get("typ") is not None:
             raise OidcError("This sign-in could not be verified. Try again.", "wrong_typ")
         sent = claims.get("nonce")
         if not isinstance(sent, str) or not hmac.compare_digest(sent.encode(), nonce.encode()):

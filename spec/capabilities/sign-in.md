@@ -27,7 +27,7 @@ Signs a person in through Zer0 (OIDC authorization code + PKCE, client `code0`) 
 | Zer0 token endpoint | POST code exchange, `client_secret_basic` | sign-in refused ("Sign-in expired, try again"); logged |
 
 ## Business Rules
-- Implements `zer0/spec/identity.md` section B exactly: `scope=openid email profile`, `state`, `nonce`, PKCE S256, `tenant=<CODE0_ZER0_TENANT>`; verify RS256 signature, `iss`, `aud == "code0"`, `exp`/`iat` with 60 s skew, `typ == "zer0-identity"`, `nonce`, `tenant == CODE0_ZER0_TENANT`.
+- Implements `zer0/spec/identity.md` section B exactly: `scope=openid email profile`, `state`, `nonce`, PKCE S256, `tenant=<CODE0_ZER0_TENANT>`; verify RS256 signature, `iss`, `aud == "code0"` (strict: a list `aud` is refused), `exp`/`iat` with 60 s skew, **no `typ` claim** (Zer0 mints ID tokens with `typ` unset; only the section-A `X-Zer0-Identity` header token has `typ = "zer0-identity"`, so any `typ` on an ID token is refused — one kind can never stand in for the other), `nonce`, `tenant == CODE0_ZER0_TENANT`.
 - `roles` is a one-element list; compare with order `viewer < editor < admin`. A token with no `code0` role is refused.
 - Users are keyed on (`tenant`, `sub`) only; email is display data, never a join key.
 - Read endpoints need `viewer`+; starting builds, answering questions and cancelling need `editor`+; tenant settings (later) need `admin`.

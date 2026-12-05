@@ -93,13 +93,16 @@ class FakeIssuer:
         return {"keys": [jwk]}
 
     def mint(self, nonce: str | None = None, **overrides: Any) -> str:
-        """An ID token with Zer0's claims (identity.md B.5); overrides win, ``None`` drops a claim."""
+        """An ID token with Zer0's claims (identity.md B.5); overrides win, ``None`` drops a claim.
+
+        Like real Zer0 (IdentityTokens.java), an ID token has NO ``typ`` claim.
+        """
         now = int(time.time())
         claims: dict[str, Any] = {
             "iss": self.url, "aud": self.client_id, "sub": self.subject,
             "email": "ana@smalltech.in", "email_verified": True, "name": "Ana Rao",
             "picture": "https://example.test/ana.png", "tenant": TENANT, "roles": ["editor"],
-            "typ": "zer0-identity", "iat": now, "exp": now + 300, "jti": secrets.token_hex(8),
+            "iat": now, "exp": now + 300, "jti": secrets.token_hex(8),
         }
         if nonce is not None:
             claims["nonce"] = nonce

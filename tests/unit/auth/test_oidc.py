@@ -125,6 +125,8 @@ async def test_valid_token_verifies(fake_issuer, client):
     ({"roles": None}, "no_role", "Ask a Zer0 admin"),
     ({"roles": ["superuser"]}, "no_role", "Ask a Zer0 admin"),
     ({"typ": "something-else"}, "wrong_typ", "could not be verified"),
+    ({"typ": "zer0-identity"}, "wrong_typ", "could not be verified"),
+    ({"aud": ["code0", "other"]}, "wrong_aud", "not issued for code0"),
     ({"nonce": "other"}, "nonce_mismatch", "expired"),
     ({"nonce": None}, "nonce_mismatch", "expired"),
     ({"exp": None}, None, "could not be verified"),
