@@ -566,11 +566,11 @@ if want verify; then
       *"$SERVICE_URL"*) note "service URL ok: ${SERVICE_URL}" ;;
       *) note "WARNING: ${SERVICE_URL} not among the service's URLs (${urls}); set SERVICE_URL and re-run --only job,service" ;;
     esac
-    if curl -fsS --max-time 60 "${SERVICE_URL}/healthz"; then echo; else note "healthz did not answer yet"; fi
+    if curl -fsS --max-time 60 "${SERVICE_URL}/health"; then echo; else note "/health did not answer yet"; fi
   else
     printf 'gcloud run services describe %s --project %s --region %s --format=value(status.url)\n' \
       "$SERVICE" "$PROJECT" "$REGION"
-    printf 'curl -fsS %s/healthz\n' "$SERVICE_URL"
+    printf 'curl -fsS %s/health\n' "$SERVICE_URL"
   fi
   if [ "$B3" -eq 1 ]; then
     # B3: the job SA must appear in none of these policies. A policy that cannot be read is a failed

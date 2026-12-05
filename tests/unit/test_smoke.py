@@ -9,6 +9,26 @@ async def test_healthz_ok(client):
     assert r.json() == {"ok": True, "db": "ok", "claude_bin": True}
 
 
+async def test_health_alias_matches_healthz(client, monkeypatch):
+    # Cloud Run's front end swallows /healthz (404 before the app), so deploy verify probes /health.
+    import code0.main as main
+
+    r = await client.get("/health")
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "db": "ok", "claude_bin": True}
+    monkeypatch.setattr(main, "ping", lambda: False)
+    r = await client.get("/health")
+    assert r.status_code == 503 and r.json()["db"] == "error"
+
+
+def test_deploy_verify_probes_health_not_healthz():
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[2] / "deploy" / "deploy.sh").read_text()
+    assert '"${SERVICE_URL}/health"' in script
+    assert "/healthz" not in script
+
+
 async def test_healthz_reports_missing_cli(client, monkeypatch):
     from code0.config import reset_settings
 

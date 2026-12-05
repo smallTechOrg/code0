@@ -21,7 +21,7 @@ outside these prefixes and caps its own body at 256 KiB.
 
 | Method | Path | Auth | Response |
 |---|---|---|---|
-| GET | `/healthz` | public | `{"ok": true, "db": "ok"\|"error", "claude_bin": bool}` (503 if db error) |
+| GET | `/health` (alias `/healthz`; Cloud Run reserves `/healthz`, so probe `/health` when deployed) | public | `{"ok": true, "db": "ok"\|"error", "claude_bin": bool}` (503 if db error) |
 
 ## Auth (slice 1A)
 

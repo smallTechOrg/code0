@@ -98,7 +98,7 @@ safe (each create is guarded by a describe; deploys and IAM bindings are idempot
      SA gets `roles/run.jobsExecutorWithOverrides` (run with overrides, cancel) **and** `roles/run.viewer`
      (`run.executions.get`, needed by the liveness check) **on the job only**. The job gets only
      `CLAUDE_CODE_OAUTH_TOKEN` and `CODE0_DATABASE_URL` (no session secret: the worker never signs cookies).
-   - `verify`: checks the service's URL list contains the expected URL and calls `/healthz`
+   - `verify`: checks the service's URL list contains the expected URL and calls `/health` (Cloud Run reserves `/healthz`)
      (`{"ok": true, "db": "ok", "claude_bin": true}`).
 
 5. **HUMAN-ONLY STEP (b) — register code0 in Zer0** (`zer0/spec/identity.md` → "Sign-in for agents",

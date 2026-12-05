@@ -161,6 +161,9 @@ def create_app() -> FastAPI:
         log.warning("session_secret_ephemeral",
                     extra={"hint": "set CODE0_SESSION_SECRET (>= 32 chars) to keep logins across restarts"})
 
+    # Cloud Run's front end reserves /healthz (it answers 404 itself and never forwards it), so the
+    # deployed service is probed on /health; /healthz stays for local runs and existing scripts.
+    @app.get("/health")
     @app.get("/healthz")
     async def healthz():
         db_ok = await run_in_threadpool(ping)

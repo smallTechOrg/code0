@@ -75,7 +75,7 @@ def envelope(code: str, message: str, detail: dict[str, Any] | None = None) -> d
 
 def _wants_html(request: Request) -> bool:
     path = request.url.path
-    if path.startswith(("/api/", "/internal/", "/healthz", "/apps/")):
+    if path.startswith(("/api/", "/internal/", "/healthz", "/health", "/apps/")):
         return False
     return "text/html" in request.headers.get("accept", "")
 
