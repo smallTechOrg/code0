@@ -123,7 +123,8 @@ second client-side from timestamps) and Cancel (`cancel-build`, editors, non-ter
 dialog). Under the timer, "active 42m · paused 1h 05m" (`timer-split`) appears **only when the build
 has been paused** (`paused_s > 0` or paused now). On a phone the grid is one column: title → one line
 "[Building] 18m 20s" → meta → Cancel. Meta line: "Started by <name> · first working demo | full plan
-· created 12m ago" (the full date as its tooltip).
+· created 12m ago" (the full date as its tooltip); on revisions 2 and later the scope part is "a change"
+("Started by <name> · a change · created 12m ago" — round 2 audit).
 (Phase 3) Switch **"Slack notifications"** (`notify-toggle`) — the creator and admins can flip it, in any
 status; others see "Notifications go to <creator name>". Small text "Decides after 30 min if nobody
 answers" (`answer-timeout-info`, the build's effective timeout). Both live in a small collapsed
@@ -140,13 +141,16 @@ Building step's small note is the short step count ("3 of 5 steps done", else "B
 wraps inside the step — never cut with an ellipsis (round 2; the step's own words are in the Now
 line). On a
 phone (≤ 700 px) the rail is a compact line "Step 5 of 7 · Building · 8m 20s" (`rail-summary`) over
-a 7-segment bar (the step labels stay in the DOM, visually hidden).
+a 7-segment bar (the step labels stay in the DOM, visually hidden). A succeeded build says "Done · all
+7 steps" only when every step is done; when some were skipped (a revision, "Skip the questions") it
+says "Done · 5 of 7 steps (2 not needed)" — the count of `done` steps (round 2 audit).
 
 **Now line** (`now-line`), under the rail while the build is live — what is happening and whether
 anything is needed. The visible sentence (`now-text`) and the ticking "Updated 12s ago." (`now-updated`)
 are not live regions; a visually hidden `role=status` announcer (`now-announcer`, round 2) receives the
 sentence only when its tone or the build status changes (e.g. running → waiting, or running → "No news
-for 4 min"), so neither a new progress step nor the minute count of "No news for N min" is announced:
+for 4 min"), so neither a new progress step nor the minute count of "No news for N min" is announced.
+When a finished build becomes live again (a retry), the first live sentence is announced:
 - running: "Working on: Checking the booking rules (3 of 5 steps done). Nothing needed from you — you
   can close this page; we'll message you in Slack if we need you. Updated 12s ago." (the latest
   progress step's own words + its count, else the latest "Building part …" or stage title, else
@@ -237,7 +241,7 @@ answered or "assumed".
 **Phase 4 — a living project** (Result area of any terminal build that has code):
 Headings (UI polish round 1): the code area is **"Get the code"** and the chat **"Ask for a change"**.
 - **Iterate chat** (`iterate`): the lineage as a chat history (`iterate-history`): the original idea,
-  then each revision's change request as a message (header "Revision 2 · 3 Dec, 2:30 PM · Ivy asked for:", the request under it) with its status and a link to its page; under it a
+  then each revision's change request as a message (header "Revision 2 · 3 Dec, 2:30 PM · Ivy asked for:", the request under it) with its status and a link to its page — the entry for the page itself has no link; its header says "Revision 2 (this page) · …" and its `li` carries `aria-current="true"` (round 2 audit); under it a
   text box (`iterate-input`, 3–4000 chars, "Describe a change, e.g. add a CSV export") and **Send
   change** (`iterate-submit`, editors, only on the latest revision — older revisions show "Changes
   continue on revision N" with a link). Sending navigates to the new revision's page.
