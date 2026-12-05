@@ -24,8 +24,40 @@ REDIRECT_RE = re.compile(r"""(?<![<>&\d])>>?\|?\s*("[^"]*"|'[^']*'|[^\s;&|<>()]+
 MSG_OPT_RE = re.compile(r"""(?<![^\s])(?:--message(?:=|\s+)|-[a-zA-Z]*m(?:\s+|(?=["'$])|=))""")
 FILE_STDIN_RE = re.compile(r"""(?<![^\s])(?:--file(?:=|\s+)|-[a-zA-Z]*F\s*)-(?=\s|$)""")
 
-LEADING_WORDS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "!", "time", "exec",
-                           "command", "nohup", "env", "sudo", "{", "builtin"})
+LEADING_WORDS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "!", "{", "builtin"})
+
+
+@dataclass(frozen=True)
+class Wrapper:
+    """A command that runs another command after its own options: ``env -u X cmd``, ``nice -n 5 cmd``.
+
+    ``short``/``long`` are the options that take a value (``-u NAME``, ``-uNAME``, ``--unset NAME``,
+    ``--unset=NAME``); every other ``-x``/``--xyz`` word is a flag. ``operands`` = positional words
+    before the command (``timeout``'s duration). ``lookup`` = flags that make it *not* run the command
+    (``command -v pytest``)."""
+    short: str = ""
+    long: frozenset[str] = frozenset()
+    operands: int = 0
+    lookup: frozenset[str] = frozenset()
+
+
+WRAPPERS: dict[str, Wrapper] = {
+    "env": Wrapper("uCS", frozenset({"--unset", "--chdir", "--split-string", "--block-signal",
+                                     "--default-signal", "--ignore-signal"})),
+    "timeout": Wrapper("sk", frozenset({"--signal", "--kill-after"}), operands=1),
+    "nice": Wrapper("n", frozenset({"--adjustment"})),
+    "time": Wrapper("of", frozenset({"--output", "--format"})),
+    "sudo": Wrapper("ugCDhprtTU", frozenset({"--user", "--group", "--close-from", "--chdir", "--host",
+                                              "--prompt", "--role", "--type", "--command-timeout",
+                                              "--other-user"})),
+    "nohup": Wrapper(),
+    "command": Wrapper(lookup=frozenset({"-v", "-V"})),
+    "exec": Wrapper("a"),
+    "stdbuf": Wrapper("ioe", frozenset({"--input", "--output", "--error"})),
+    "xargs": Wrapper("nLPsIEdaR", frozenset({"--max-args", "--max-lines", "--max-procs", "--max-chars",
+                                             "--replace", "--eof", "--delimiter", "--arg-file",
+                                             "--process-slot-var"})),
+}
 RUN_PREFIXES = {("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("pdm", "run"),
                 ("hatch", "run"), ("rye", "run"), ("pnpm", "exec"), ("npm", "exec")}
 ONE_WORD_PREFIXES = frozenset({"uvx", "npx", "bunx", "pnpx"})
@@ -118,8 +150,47 @@ def segments(text: str) -> list[Segment]:
     return [Segment(s, t, _words(t)) for s, t in _split(text)]
 
 
+def _strip_wrapper(w: list[str]) -> list[str] | None:
+    """``w`` minus its leading wrapper (``env``, ``timeout``, ``sudo``, …), that wrapper's options and
+    their values, and its operands; ``None`` when the options make it a lookup (``command -v``)."""
+    spec = WRAPPERS[posixpath.basename(w[0])]
+    name = posixpath.basename(w[0])
+    w = w[1:]
+    while w:
+        word = w[0]
+        if word == "--":
+            w.pop(0)
+            break
+        if word in spec.lookup:
+            return None
+        if name == "env" and word == "-":           # ``env -`` == ``env -i``
+            w.pop(0)
+            continue
+        if not word.startswith("-") or word == "-":
+            break
+        w.pop(0)
+        if word.startswith("--"):
+            opt, eq, value = word.partition("=")
+            if opt in spec.long and not eq and w:
+                value = w.pop(0)
+            if name == "env" and opt == "--split-string":
+                w = _words(value) + w
+            continue
+        for k, ch in enumerate(word[1:], start=1):  # a cluster: ``-Eu ci``, ``-uNAME``, ``-oL``
+            if ch in spec.short:
+                value = word[k + 1:] or (w.pop(0) if w else "")
+                if name == "env" and ch == "S":
+                    w = _words(value) + w
+                break
+    for _ in range(spec.operands):
+        if w and not ASSIGN_RE.match(w[0]):
+            w.pop(0)
+    return w
+
+
 def command_words(words: list[str]) -> list[str]:
-    """Drop shell keywords, env assignments, ``timeout N`` and runner prefixes (``uv run``, ``npx``,
+    """Drop shell keywords, env assignments, wrappers with their options (``env -u X``,
+    ``timeout -s KILL 60``, ``nice -n 5``, ``sudo -u ci``, ``xargs -n 1``, …) and runner prefixes (``uv run``, ``npx``,
     ``python -m``); the first remaining word is reduced to its basename (``.venv/bin/pytest``)."""
     w = list(words)
     changed = True
@@ -128,12 +199,11 @@ def command_words(words: list[str]) -> list[str]:
         while w and (w[0] in LEADING_WORDS or ASSIGN_RE.match(w[0])):
             w.pop(0)
             changed = True
-        if w and w[0] == "timeout":
-            w.pop(0)
-            while w and w[0].startswith("-"):
-                w.pop(0)
-            if w:
-                w.pop(0)  # the duration
+        if w and posixpath.basename(w[0]) in WRAPPERS:
+            rest = _strip_wrapper(w)
+            if rest is None:
+                break  # ``command -v pytest`` — a lookup, not a run; the wrapper stays the head
+            w = rest
             changed = True
         if len(w) >= 2 and (posixpath.basename(w[0]), w[1]) in RUN_PREFIXES:
             del w[:2]

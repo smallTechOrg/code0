@@ -30,7 +30,8 @@ field below marked "(0003)" or "(0004)" is added by that migration; each migrati
 | notify_default | bool, default false | (0003) the person's last choice of "Notify me in Slack"; pre-ticks the idea form |
 Unique (`tenant`, `sub`). Never matched by email. (Phase 4) A person first seen through the Zer0 MCP
 surface gets a row from the verified identity claims (`linked: true` only — spec/architecture.md →
-"Zer0 MCP surface"); `last_login_at` stays null until a web sign-in.
+"Zer0 MCP surface"); `last_login_at` is NOT NULL, so that row gets `created_at = last_login_at = now`
+(a later web sign-in refreshes it).
 
 ### web_sessions
 | Field | Type | Notes |
@@ -214,7 +215,7 @@ serves (main or a sha); a partial demo extracts to `demos/<id>@<sha>/`.
 
 | Key | Content | Written |
 |---|---|---|
-| `builds/<id>/stream/<n>.jsonl` | raw stream-json lines, verbatim (local: a single `0.jsonl` appended; cloud: numbered chunks) | worker, every line |
+| `builds/<id>/stream/<n>.jsonl` | raw stream-json lines, verbatim, as numbered chunks (local and cloud; each writer appends to its own chunk, `read_log` concatenates them in numeric order) | worker, every line |
 | `builds/<id>/repo.bundle` | `git bundle create --all` of the workspace | worker, after each commit + at the end |
 | `builds/<id>/state.json` | checkpoint: `{claude_session_id, last_seq, stage, phase, resume_attempts, repairs, transient_retries, head, session_snapshot, cwd, updated_at}` | with each bundle / session snapshot |
 | `builds/<id>/claude-session.tar.gz` | the Claude session transcript only: `<session_id>.jsonl` + `<session_id>/…` (sub-agent transcripts, tool results) from `~/.claude/projects/<encoded cwd>/` — never credentials, settings, memory or other sessions | worker, with a checkpoint whenever the transcript changed (slice 2C); Phase 3: also on a failure before the first commit (so a retry can `--resume`) |

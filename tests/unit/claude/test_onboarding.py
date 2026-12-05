@@ -99,6 +99,32 @@ def test_unwritable_location_is_logged_not_raised(tmp_path, caplog):
     assert any(r.getMessage() == "claude_onboarding_write_failed" for r in caplog.records)
 
 
+@pytest.mark.parametrize("fail_after", [0, 1])  # first write fails / a short write, then failure
+def test_a_failed_write_removes_the_partial_file_and_is_not_raised(tmp_path, monkeypatch, caplog,
+                                                                     fail_after):
+    """A write failure after the O_EXCL create (disk full, quota) is logged, never raised, and the
+    empty/partial file is removed — otherwise it counts as an existing config forever."""
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    path = cfg / ".claude.json"
+    real_write = os.write
+    calls = []
+
+    def failing_write(fd, data):
+        calls.append(len(data))
+        if len(calls) > fail_after:
+            raise OSError(28, "No space left on device")
+        return real_write(fd, bytes(data[:1]))
+
+    monkeypatch.setattr(onboarding.os, "write", failing_write)
+    assert onboarding.ensure_onboarded(_env(CLAUDE_CONFIG_DIR=str(cfg))) is False
+    assert not os.path.lexists(path)
+    assert any(r.getMessage() == "claude_onboarding_write_failed" for r in caplog.records)
+    monkeypatch.setattr(onboarding.os, "write", real_write)
+    assert onboarding.ensure_onboarded(_env(CLAUDE_CONFIG_DIR=str(cfg))) is True  # retried next call
+    assert json.loads(path.read_text())["hasCompletedOnboarding"] is True
+
+
 # ---- never overwrite --------------------------------------------------------------------------------
 
 

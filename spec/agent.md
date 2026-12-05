@@ -187,7 +187,14 @@ containing `.code0/` and `.env`. The Claude session's cwd is this directory. No 
   (so the subscription is always used) **and minus every `CODE0_*` variable** — code0's own config,
   including its secrets `CODE0_SESSION_SECRET`, `CODE0_ZER0_CLIENT_SECRET` and the database URLs
   (`CODE0_DATABASE_URL`, `CODE0_TEST_DATABASE_URL`), which the `bypassPermissions` session and
-  everything it runs must never see; neither can be re-added by a caller. Plus the provider env
+  everything it runs must never see; neither can be re-added by a caller. (Close-out) It is also
+  **minus code0's own Python environment**: `VIRTUAL_ENV`, `PYTHONHOME`, `PYTHONPATH`,
+  `UV_PROJECT_ENVIRONMENT`, `UV_ACTIVE`, `CONDA_PREFIX` are dropped, and code0's venv `bin` (from
+  `VIRTUAL_ENV` / `UV_PROJECT_ENVIRONMENT` when absolute, and this process's `sys.prefix` venv) is removed
+  from `PATH`, other entries kept in order; if nothing is left, `PATH=/usr/local/bin:/usr/bin:/bin`. This
+  scrub is re-applied after `extra`, like the others. Why: the build agent must not inherit code0's
+  interpreter — in the image `UV_PROJECT_ENVIRONMENT=/app/.venv` would otherwise make the MVP's `uv`
+  sync and run inside code0's own venv. Plus the provider env
   (`CLAUDE_CODE_OAUTH_TOKEN` is kept: it is the CLI's own auth), plus
   `MCP_TOOL_TIMEOUT=(CODE0_ANSWER_TIMEOUT_MIN + 10) * 60000` (Phase 3: `(max(480,
   CODE0_ANSWER_TIMEOUT_MIN) + 10) * 60000`, so it outlasts the longest per-build timeout; the bridge
@@ -658,10 +665,21 @@ spec/skeleton/phase stages when the session builds inline (no sub-agents) — re
 **Shell scanning** (`worker/shellscan.py`, pure): heredoc bodies are removed from a Bash command (and
 kept aside for `git commit -F -` / `$(cat <<EOF)`), backslash-newline continuations are joined, and
 the rest is split quote-aware into simple commands at `; & | ( ) newline`. Each simple command is
-normalised by dropping shell keywords (`do`, `then`, …), `VAR=value` assignments, `timeout N`, and
-runner prefixes (`uv run [opts]`, `poetry run`, `npx`/`uvx`, `python -m`, a `.venv/bin/` path); the
-first remaining word decides gate (rule 8) and commit (rule 10). `cd …` segments only move the
-directory used to resolve redirect targets (rule 19).
+normalised by dropping shell keywords (`do`, `then`, `builtin`, …), `VAR=value` assignments, command
+wrappers **with their options and option values** (below), and runner prefixes (`uv run [opts]`,
+`poetry run`, `npx`/`uvx`, `python -m`, a `.venv/bin/` path); this repeats until nothing more is
+dropped, and the first remaining word (its basename) decides gate (rule 8) and commit (rule 10). `cd …`
+segments only move the directory used to resolve redirect targets (rule 19).
+
+Wrappers (`shellscan.WRAPPERS`; matched by basename, so `/usr/bin/env` counts): `env` (`-u/--unset NAME`,
+`-C/--chdir DIR`, `-S/--split-string STR` — whose string is re-split as the command — `-i`, `-`, `-0`,
+`NAME=val`, `--`), `timeout` (`-s/--signal`, `-k/--kill-after`, flags, then the duration operand), `nice`
+(`-n/--adjustment`), `time` (`-o/--output`, `-f/--format`), `sudo` (`-u/-g/-C/-D/-h/-p/-r/-t/-T/-U` and
+their long forms), `nohup`, `command` (`command -v`/`-V` is a lookup, not a run — never a gate), `exec`
+(`-a NAME`), `stdbuf` (`-i/-o/-e`), `xargs` (`-n/-L/-P/-s/-I/-E/-d/-a/-R` and long forms). Option
+clusters (`-uNAME`, `--unset=NAME`) are handled. Why: a real build ran `env -u VIRTUAL_ENV uv run
+pytest`, which was not recognised as a gate, so no `gate_pass` highlight was emitted (close-out fix;
+`tests/unit/worker/test_highlights_shapes.py`).
 
 | # | Stream shape | Highlight |
 |---|---|---|

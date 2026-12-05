@@ -276,6 +276,7 @@ src/code0/
     cli.py
     limits.py
     credentials.py
+    onboarding.py         # close-out: ensure_onboarded(env) — the CLI's {"hasCompletedOnboarding":true} marker (see Deploy)
   auth/
     __init__.py
     sessions.py           # S0
@@ -347,13 +348,20 @@ tests/
     fake_secretmanager.py # 4C: Secret Manager REST (create version, access latest, disable, list)
     fake_github.py        # 4E: POST /orgs/{org}/repos, GET /repos/{o}/{r}; file:// bare repos as clone_url
     fake_zer0_signer.py   # 4F: RSA key, discovery + JWKS server, mint_identity(...) per zer0 identity §A
-  unit/<area>/            # core (S0), auth, intake, builds, worker, demos, storage, deploy, notify, tenants, iterate, export, zer0
-  integration/<area>/
+    worker_harness.py     # 4B: WorkerHarness — runs the real worker as a DB-less subprocess against a live service (claim, scrubbed env, CODE0_STORAGE=service)
+    worker_shim.py        # 4B: the subprocess entry (`worker_shim.py run <id>`): makes the DB engine unimportable, then runs code0.worker with test seams (verify/wait RPC, faults)
+  unit/<area>/            # core (S0), auth, intake, builds, worker, demos, storage, deploy, notify, tenants, iterate, export, zer0, claude (close-out: test_onboarding.py)
+  integration/<area>/     # auth, intake, builds, worker, demos, notify, tenants (+ claude_env_probe.py), iterate, export, zer0
   e2e/
+    conftest.py           # puts tests/e2e on sys.path (so tests import e2e_support)
+    e2e_support.py        # 1F (3E, 4G extend it): dedicated DB, live `python -m code0` subprocess, api_factory, seeded builds/briefs, log + bundle helpers
+    test_e2e_helpers.py   # 3E/4G: unit checks of e2e_support helpers (runs on every `pytest -q`)
+    worker_env_probe.py   # 4G: CODE0_WORKER_CMD wrapper that records which env names a worker got (B3 proof), then execs the real worker
     test_ui_fake.py       # 1F (3E, 4G extend it)
     test_real_build.py    # 1F (real CLI; CODE0_REAL_E2E=1); 2D: CODE0_E2E_BASE_URL → the deployed service
     test_hint_retry.py    # 3E (real CLI; CODE0_REAL_E2E=1)
     test_iterate.py       # 4G (real CLI; CODE0_REAL_E2E=1)
+    test_real_build_iterate.py  # close-out (real CLI; CODE0_REAL_E2E=1): a real build, then one real change request on it
 data/                     # gitignored: bucket/, workspaces/, demos/, logs/, tmp/
 ```
 
@@ -412,7 +420,8 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_BUILD_CLAIM` | — (runtime, set by the runner) | (Phase 4) the one-time claim code; not a config setting, popped from the env at worker start |
 | `CODE0_SIGNED_URL_TTL_S` | `900` | (Phase 4) storage grant lifetime |
 | `CODE0_SERVICE_ACCOUNT_EMAIL` | unset (from the metadata server on Cloud Run) | (Phase 4) the SA whose IAM `signBlob` signs GCS V4 URLs; `deploy.sh` sets it on the service to `code0-run@…` |
-| `CODE0_CREDENTIALS_STORE` | `env` | (Phase 4) `env` (owner login only, Phases 1–3 behaviour) \| `db` \| `secretmanager` (needs `CODE0_GCP_PROJECT`; without it every store call fails `unavailable`) || `CODE0_CREDENTIALS_KEY` | unset → local: `{CODE0_DATA_DIR}/credentials.key` (generated, 0600, warning) | (Phase 4) Fernet key for the `db` store; required in production with `db` |
+| `CODE0_CREDENTIALS_STORE` | `env` | (Phase 4) `env` (owner login only, Phases 1–3 behaviour) \| `db` \| `secretmanager` (needs `CODE0_GCP_PROJECT`; without it every store call fails `unavailable`) |
+| `CODE0_CREDENTIALS_KEY` | unset → local: `{CODE0_DATA_DIR}/credentials.key` (generated, 0600, warning) | (Phase 4) Fernet key for the `db` store; required in production with `db` |
 | `CODE0_GITHUB_TOKEN` | unset (export disabled) | (Phase 4) secret; service only |
 | `CODE0_GITHUB_ORG` / `CODE0_GITHUB_API_URL` / `CODE0_GITHUB_PRIVATE` | `smallTechOrg` / `https://api.github.com` / `true` | (Phase 4) |
 | `CODE0_MCP_TOKEN` | unset (`/mcp` → 404) | (Phase 4) secret; the bearer Zer0 sends to code0's MCP endpoint |
@@ -824,7 +833,9 @@ metadata server — can reach only **its own build**.
   resolved from the CLI child's env the way CLI 2.1.x does: `$CLAUDE_CONFIG_DIR/.claude.json` if
   `CLAUDE_CONFIG_DIR` is set, else `$HOME/.claude.json`; a legacy `.config.json` in the CLI's config home
   counts as an existing config. `O_CREAT|O_EXCL`, `0600`, best effort (a write failure is logged, the CLI
-  call then fails and is classified as usual). It runs in `cli.run_json` / `cli.run_stream` before every
+  call then fails and is classified as usual). A write that fails after the file was created removes
+  that empty/partial file (it is ours, `O_EXCL`) and returns `False` without raising, so a half-written
+  config never counts as "existing" on later calls. It runs in `cli.run_json` / `cli.run_stream` before every
   CLI spawn, and explicitly in intake, the tenant "Test login" check (`credential_check`), the worker after
   any checkpoint / session-snapshot restore (which may replace `~/.claude` / HOME content) and before each
   of its sessions. No DB imports (the worker stays DB-free).

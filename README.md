@@ -225,6 +225,7 @@ gate):
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build.py -q -s  # a todo MVP (port 8012)
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_hint_retry.py -q -s  # hint & retry (port 8013)
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_iterate.py -q -s     # iterate (port 8014)
+CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build_iterate.py -q -s  # real build, then iterate (port 8016)
 ```
 
 `test_hint_retry.py` skips intake: it seeds a build whose brief demands an "unlock word" nobody has told
@@ -239,6 +240,14 @@ revision 2 to succeed. It checks the new demo's `/api/ping` and home page, that 
 `/api/ping`, the revision's zip (original app module + `spec/roadmap.md`), that the parent's commit is
 in the revision's history, and that the worker ran without DB env and with `CODE0_STORAGE=service`. Its
 database `code0_4g_real_test` is recreated by the test.
+
+`test_real_build_iterate.py` spends two builds (about 10 min when quota is free; up to 3 h per build,
+usage-limit pauses extend it). The parent is built by code0 itself from a seeded brief (a FastAPI page
+with a counter, no intake), then one change request ("Add GET /api/word returning JSON {"word": "<random
+word>"} and show the word on the home page") runs as revision 2. It checks the lineage, the new demo's
+`/api/word` and home page, that the parent's demo has no `/api/word`, that the parent's HEAD is in the
+revision's history, a `claude_call kind=iterate` log line, and B3 for both workers. Its database
+`code0_real_build_iter_test` is recreated by the test.
 
 Tests never read `.env`; they need the `code0_test` database (its name must end in `_test` — the
 suite drops and recreates its `public` schema).

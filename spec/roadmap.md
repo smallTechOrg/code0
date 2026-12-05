@@ -155,7 +155,7 @@ Capabilities delivered: `sign-in`, `intake`, `autonomous-build`, `demo-serving` 
 | Slice | Owns | Depends on |
 |---|---|---|
 | **1A Auth** | `src/code0/auth/oidc.py`, `auth/dev_login.py`, `auth/routes.py`, `tests/unit/auth/**`, `tests/integration/auth/**`, `tests/fixtures/fake_issuer.py` | S0 only |
-| **1B Build worker** | `src/code0/worker/**` (`__main__.py`, `session.py`, `highlights.py`, `checkpoint.py`, `failures.py`, `workspace.py`), `src/code0/askbridge/**` (extends S0 spike mode with the real HTTP mode), `src/code0/prompts/build.md`, `prompts/resume_after_limit.md`, `prompts/repair_demo.md`, `tests/unit/worker/**`, `tests/integration/worker/**`, `tests/fixtures/streams/build_*.jsonl` | S0; calls `demos.launcher.verify_snapshot` (interface fixed in architecture; tests monkeypatch it) and the bridge's `/internal/...` endpoints (contract in `spec/api.md`; 1B tests run the bridge against an in-test stub server `tests/integration/worker/internal_api_stub.py`). Real wiring with 1D/1E is proven by the Phase 1 gate e2e |
+| **1B Build worker** | `src/code0/worker/**` (`__main__.py`, `session.py`, `highlights.py`, `checkpoint.py`, `failures.py`, `workspace.py`), `src/code0/askbridge/**` (extends S0 spike mode with the real HTTP mode), `src/code0/prompts/build.md`, `prompts/resume_after_limit.md`, `prompts/repair_demo.md`, `tests/unit/worker/**`, `tests/integration/worker/**`, `tests/fixtures/streams/build_*.jsonl` | S0; calls `demos.launcher.verify_snapshot` (interface fixed in architecture; tests monkeypatch it) and the bridge's `/internal/...` endpoints (contract in `spec/api.md`; in Phase 1, 1B tests ran the bridge against an in-test stub of the internal API; since 4B there is no stub — every worker integration test runs the real worker as a DB-less subprocess against a live service via `tests/fixtures/worker_harness.py` + `tests/fixtures/worker_shim.py`). Real wiring with 1D/1E is proven by the Phase 1 gate e2e |
 | **1C Intake** | `src/code0/intake/**` (`service.py`, `schema.py` (from S0), `routes.py`, `loop.py`), `src/code0/prompts/intake.md` (from S0), `prompts/intake_repair.md`, `tests/unit/intake/**`, `tests/integration/intake/**`, `tests/fixtures/intake/*.json` (except the spike file) | S0 only (tests answer cards through `code0.questions.answer()`, not 1D's HTTP endpoint) |
 | **1D Builds API + queue** | `src/code0/builds/**` (`routes.py`, `internal_routes.py`, `queue.py`, `runner.py`, `timers.py`), `tests/unit/builds/**`, `tests/integration/builds/**`, `tests/fixtures/stub_worker.py` | S0 only (tests use `stub_worker.py`, not 1B) |
 | **1E Demo serving** | `src/code0/demos/**` (`manifest.py`, `launcher.py` (replaces S0 stub), `manager.py`, `proxy.py`, `routes.py`), `tests/unit/demos/**`, `tests/integration/demos/**`, `tests/fixtures/mvp_fastapi/**`, `tests/fixtures/mvp_flask/**` | S0 only |
@@ -393,3 +393,43 @@ link. Press "Download repo" (zip) and, with `CODE0_GITHUB_TOKEN` set to a token 
 `claude setup-token` value → "Test login". With Zer0 registration done: in Slack ask Zer0 "start a code0
 build: a page that tracks our team's lunch orders" → confirm → Zer0 replies with the build link; "list
 my code0 builds" shows it.
+
+---
+
+### Close-out (after Phase 4)
+
+**Goal:** fixes found by running real builds end to end, plus one real e2e that builds and then iterates
+with no seeded parent. No new capability; no migration.
+
+- **CLI onboarding marker (token-only auth):** with only `CLAUDE_CODE_OAUTH_TOKEN` and a fresh HOME the
+  CLI said "Not logged in". `deploy/Dockerfile` writes `~/.claude.json` with `hasCompletedOnboarding`,
+  and `src/code0/claude/onboarding.py` `ensure_onboarded(env)` creates it when missing before every CLI
+  call and after a checkpoint restore — never overwriting an existing file; a failed write removes the
+  partial file and returns `False` without raising (spec/architecture.md → Deploy → "CLI onboarding
+  marker"). Tests: `tests/unit/claude/test_onboarding.py`.
+- **Gate detection through command wrappers:** `src/code0/worker/shellscan.py` skips `env`, `timeout`,
+  `nice`, `time`, `sudo`, `nohup`, `command`, `exec`, `stdbuf`, `xargs` (also by full path) with their
+  options and values before identifying the command, so `env -u VIRTUAL_ENV uv run pytest` is a gate
+  again; `command -v` is a lookup, not a gate (spec/agent.md §6 → "Shell scanning"). Tests:
+  `tests/unit/worker/test_highlights_shapes.py`.
+- **Build agent env hygiene:** `src/code0/claude/cli.py` `child_env` drops code0's own Python env
+  (`VIRTUAL_ENV`, `PYTHONHOME`, `PYTHONPATH`, `UV_PROJECT_ENVIRONMENT`, `UV_ACTIVE`, `CONDA_PREFIX`) and
+  its venv `bin` from `PATH` (spec/agent.md §4.2). Tests: `tests/unit/core/test_cli.py`.
+- **Real build-then-iterate e2e:** `tests/e2e/test_real_build_iterate.py` — local server on port 8016,
+  own database `code0_real_build_iter_test` (recreated by the test), real CLI + harness, B3 in effect
+  (workers started through `tests/e2e/worker_env_probe.py`). A real build from a seeded brief
+  (`e2e_support.counter_brief`, no intake) runs to `succeeded`; then `POST /api/builds/<parent>/iterate`
+  asking for `GET /api/word` → `{"word": "<random word>"}` shown on the home page runs to `succeeded` as
+  revision 2. Asserts: lineage (`revision = 2`, `parent_build_id` = `root_build_id` = parent, `lineage` =
+  [parent, rev2]); `/apps/<rev2>/api/word` returns the word and `/apps/<rev2>/` shows it;
+  `/apps/<parent>/api/word` → 404; the parent's HEAD is an ancestor in the revision's bundle; a
+  `claude_call kind=iterate` log line; B3 held for both workers. Costs two builds of quota; a real run
+  took about 10 min (budget 3 h per build; usage-limit pauses extend it).
+
+**Gate (all must pass, in order):**
+1. `createdb code0_closeout_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_closeout_1_test?host=/tmp' uv run pytest -q` → green (includes the onboarding, `child_env` and wrapper gate-detection tests).
+2. **Real e2e (one run):** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build_iterate.py -q -s` → passes. (Not asserted by the test, checked by hand: the parent's build page shows ≥ 1 "Gate passed" highlight.)
+3. Working tree clean, committed and pushed; README lists the fourth real e2e command.
+
+**How the user tests it:** run the real e2e above, or start a build in the UI and see `Gate passed`
+highlights appear even when the agent runs its tests as `env -u VIRTUAL_ENV uv run pytest`.

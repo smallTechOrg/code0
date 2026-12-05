@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -123,6 +124,75 @@ def test_child_env_scrubs_code0_config_and_secrets_but_keeps_cli_auth():
     assert not any("db-password" in v or "zer0-client-secret" in v for v in env.values())
     assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-inherited"  # the CLI's own auth stays
     assert (env["PATH"], env["HOME"], env["LANG"]) == ("/bin", "/home/owner", "en_US.UTF-8")
+
+
+PY_ENV = {"VIRTUAL_ENV": "/srv/code0/.venv", "PYTHONHOME": "/srv/py", "PYTHONPATH": "/srv/code0/src",
+          "UV_PROJECT_ENVIRONMENT": "/app/.venv", "UV_ACTIVE": "1", "CONDA_PREFIX": "/opt/conda"}
+
+
+def test_child_env_drops_code0s_python_environment_even_via_extra():
+    """The build session's ``uv run`` must target the MVP's own ``.venv``: code0's VIRTUAL_ENV made uv
+    warn (and the agent work around it with ``env -u VIRTUAL_ENV``); UV_PROJECT_ENVIRONMENT would
+    sync the MVP into code0's venv."""
+    base = {"PATH": "/usr/bin:/bin", "HOME": "/home/owner", "UV_CACHE_DIR": "/cache/uv", **PY_ENV}
+    env = cli.child_env("smalltech", settings(), base=base, extra={"VIRTUAL_ENV": "/via/extra"})
+    assert not set(cli.PYTHON_ENV_VARS) & set(env)
+    assert env["UV_CACHE_DIR"] == "/cache/uv" and env["HOME"] == "/home/owner"
+
+
+@pytest.mark.parametrize("path, expected", [
+    ("/srv/code0/.venv/bin:/opt/homebrew/bin:/usr/bin:/bin", "/opt/homebrew/bin:/usr/bin:/bin"),
+    ("/srv/code0/.venv/bin/:/usr/bin:/app/.venv/bin:/bin", "/usr/bin:/bin"),
+    ("/usr/bin:/srv/code0/.venv/bin", "/usr/bin"),
+    ("/home/x/.local/bin:/usr/bin:/bin", "/home/x/.local/bin:/usr/bin:/bin"),
+    ("/srv/code0/.venv/bin", cli.DEFAULT_PATH),  # never an empty PATH
+])
+def test_child_env_takes_code0s_venv_off_path(path, expected):
+    env = cli.child_env("smalltech", settings(), base={"PATH": path, **PY_ENV})
+    assert env["PATH"] == expected
+
+
+def test_child_env_takes_this_processs_venv_off_path_without_virtual_env(monkeypatch, tmp_path):
+    """The image puts /app/.venv/bin first on PATH without exporting VIRTUAL_ENV — the running
+    interpreter's own venv (``sys.prefix``) is dropped all the same; a relative entry is kept."""
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    monkeypatch.setattr(cli.sys, "prefix", str(venv))
+    monkeypatch.setattr(cli.sys, "base_prefix", "/usr/local")
+    env = cli.child_env("smalltech", settings(),
+                        base={"PATH": f"{venv}/bin:.venv/bin:/usr/local/bin:/usr/bin"})
+    assert env["PATH"] == ".venv/bin:/usr/local/bin:/usr/bin"
+
+
+def test_child_env_keeps_path_when_not_in_a_venv(monkeypatch):
+    monkeypatch.setattr(cli.sys, "base_prefix", cli.sys.prefix)
+    env = cli.child_env("smalltech", settings(), base={"PATH": "/opt/py/bin:/usr/bin"})
+    assert env["PATH"] == "/opt/py/bin:/usr/bin"
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv not on PATH")
+def test_uv_run_in_a_workspace_uses_the_workspace_venv_without_warning(tmp_path):
+    """What the build session's ``uv run pytest`` sees: with code0's own venv active in the parent
+    (VIRTUAL_ENV + its bin first on PATH), ``uv run`` in the MVP workspace still resolves uv, creates
+    and uses the workspace ``.venv``, and prints no VIRTUAL_ENV mismatch warning."""
+    own_venv = str(Path(sys.prefix))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "mvp"\nversion = "0.1.0"\nrequires-python = ">=3.9"\ndependencies = []\n')
+    base = dict(os.environ)
+    base.update({"VIRTUAL_ENV": own_venv, "UV_ACTIVE": "1",
+                 "PATH": os.pathsep.join([f"{own_venv}/bin", base.get("PATH", "")])})
+    env = cli.child_env("smalltech", settings(), base=base)
+    assert f"{own_venv}/bin" not in env["PATH"].split(os.pathsep)
+    uv = shutil.which("uv", path=env["PATH"])
+    assert uv, "uv must stay reachable on the child PATH"
+    r = subprocess.run([uv, "run", "--offline", "python", "-c", "import sys; print(sys.prefix)"],
+                       cwd=ws, env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert Path(r.stdout.strip()).resolve() == (ws / ".venv").resolve()
+    assert "does not match the project environment" not in r.stderr
+    assert "VIRTUAL_ENV" not in r.stderr
 
 
 def test_bridge_gets_its_settings_only_from_the_mcp_config():

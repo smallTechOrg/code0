@@ -234,3 +234,111 @@ def test_primary_subagent_rules_suppress_fallbacks():
     g2 = ex.feed(tool_use("Agent", {"subagent_type": "qa-auditor", "description": "gate p2"}, "q3"))
     assert [h.title for h in g1][0] == "Checking quality" and len(g1b) == 1
     assert g2[0].title == "Checking quality" and g2[0].detail["phase"] == 2
+
+
+# ---- leading wrappers and their options (env -u, timeout -s, nice -n, sudo -u, …) ------------------
+@pytest.mark.parametrize("command", [
+    # the real-CLI close-out run: env's options must not become "the command"
+    "env -u VIRTUAL_ENV uv run pytest -q",
+    "env -u VIRTUAL_ENV uv run pytest -q 2>&1 | tail -2",
+    "env VIRTUAL_ENV= uv run pytest -q",
+    "uv run pytest -q",
+    "env --unset VIRTUAL_ENV uv run pytest -q",
+    "env --unset=VIRTUAL_ENV uv run pytest -q",
+    "env -uVIRTUAL_ENV -u PYTHONPATH uv run pytest",
+    "env -i PATH=/usr/bin:/bin HOME=/tmp uv run pytest",
+    "env --ignore-environment uv run pytest",
+    "env - PATH=/bin uv run pytest",
+    "env -0 uv run pytest",
+    "env -C app uv run pytest -q",
+    "env --chdir app uv run pytest -q",
+    "env --chdir=app uv run pytest -q",
+    "env -S 'uv run pytest -q'",
+    "env --split-string='uv run pytest -q'",
+    "env -u A -- uv run pytest",
+    "env -u A DATA_DIR=/tmp/x uv run pytest",
+    "/usr/bin/env -u VIRTUAL_ENV uv run pytest",
+    "cd app && env -u A uv run pytest",
+    "cd app && env -u VIRTUAL_ENV uv run pytest -q 2>&1 | tail -2",
+    "uv sync && env -u VIRTUAL_ENV uv run pytest -q && git status",
+    "timeout 60 uv run pytest",
+    "timeout -s KILL 60 uv run pytest",
+    "timeout --signal=TERM -k 5 60 uv run pytest",
+    "timeout --kill-after 5 --preserve-status 10m uv run pytest -q 2>&1 | tail -2",
+    "nice uv run pytest",
+    "nice -n 5 uv run pytest",
+    "nice -n5 uv run pytest",
+    "nice --adjustment=5 uv run pytest",
+    "nice -5 uv run pytest",
+    "time uv run pytest",
+    "time -p uv run pytest -q 2>&1 | tail -2",
+    "/usr/bin/time -v uv run pytest",
+    "/usr/bin/time -o t.txt -f %e uv run pytest",
+    "sudo uv run pytest",
+    "sudo -u ci uv run pytest",
+    "sudo -E -u ci -- uv run pytest",
+    "sudo -Eu ci uv run pytest",
+    "sudo --user=ci --preserve-env uv run pytest",
+    "sudo -u ci env -u VIRTUAL_ENV uv run pytest",
+    "nohup uv run pytest",
+    "nohup env -u VIRTUAL_ENV uv run pytest > log.txt 2>&1",
+    "command uv run pytest",
+    "command -p pytest -q",
+    "exec uv run pytest",
+    "exec -a gate uv run pytest",
+    "builtin command uv run pytest",
+    "stdbuf -oL uv run pytest",
+    "stdbuf -o L -e L uv run pytest",
+    "echo tests/ | xargs uv run pytest",
+    "find tests -name 'test_*.py' | xargs -n 1 uv run pytest",
+    "find tests -print0 | xargs -0 -P 4 uv run pytest",
+    "printf '%s' tests | xargs -I{} uv run pytest {}",
+    "nice -n 5 timeout 600 env -u VIRTUAL_ENV uv run pytest -q",
+])
+def test_wrapper_options_never_hide_the_check(command):
+    info = shellscan.analyze(command)
+    assert info.is_gate, command
+    ex = Extractor()
+    ex.feed(tool_use("Bash", {"command": command}, "g"))
+    assert "g" in ex.state.pending_gates
+    (h,) = ex.feed(tool_result("g", "3 passed in 0.1s"))
+    assert h.kind == "gate_pass"
+
+
+@pytest.mark.parametrize("command, head", [
+    ("env -u VIRTUAL_ENV uv run pytest -q", ["pytest", "-q"]),
+    ("env -C app -i -- pytest", ["pytest"]),
+    ("timeout -s KILL 60 pytest -x", ["pytest", "-x"]),
+    ("nice -n 5 pytest", ["pytest"]),
+    ("sudo -u ci -g staff pytest", ["pytest"]),
+    ("time -p pytest", ["pytest"]),
+    ("xargs -n 1 -d '\\n' pytest", ["pytest"]),
+    ("env -S 'pytest -q' tests", ["pytest", "-q", "tests"]),
+])
+def test_command_words_skips_wrapper_options(command, head):
+    assert shellscan.command_words(shellscan._words(command)) == head
+
+
+@pytest.mark.parametrize("command", [
+    "env -u VIRTUAL_ENV",                # env alone just prints the environment
+    "env -u VIRTUAL_ENV printenv",
+    "command -v pytest",                 # a lookup, not a run
+    "command -V pytest",
+    "timeout 60 sleep 1",
+    "nice -n 5 make build",
+    "sudo -u ci cat pytest.ini",
+    "xargs -n 1 echo pytest",
+    "env -u A git status && echo pytest",
+])
+def test_wrappers_around_non_checks_are_not_gates(command):
+    assert not shellscan.analyze(command).is_gate, command
+
+
+def test_env_wrapped_git_commit_is_still_a_commit():
+    info = shellscan.analyze('env -u VIRTUAL_ENV git commit -qm "phase-1: todos"')
+    assert info.is_commit and not info.is_gate
+    assert shellscan.commit_subject('env -u VIRTUAL_ENV git commit -qm "phase-1: todos"') == "phase-1: todos"
+
+
+def test_cd_after_env_wrapper_still_tracks_written_files():
+    assert shellscan.analyze("cd app && env -u A uv run pytest > out.txt").written == ("app/out.txt",)

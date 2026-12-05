@@ -72,7 +72,7 @@ Phase 4 additions (slice 4A):
 | GET | `/api/builds/{id}` | viewer | 1D | `BuildDetail`; 404 `not_found` (other tenant also 404) |
 | GET | `/api/builds/{id}/events?since=N` | viewer | 1D | `text/event-stream`. Replays events with `seq > max(N, Last-Event-ID)` then streams new ones (DB poll every 1 s). Each: `id: <seq>`, `event: highlight`, `data: {seq, kind, title, detail, created_at}`. `: ping` comment every 15 s. Closes 5 s after a terminal status event (or 5 s after replay when the build is already terminal). A finished build with nothing newer than N → `204 No Content` (stops EventSource reconnecting) |
 | POST | `/api/builds/{id}/questions/{card_id}/answer` | editor | 1D | body `{answers: [{question_id, selected: [label], other?: str}]}` or `{let_code0_decide: true}` → 200 `Card`. Labels must exist; ≥1 selection or `other` per question (422 otherwise); card not pending → 409 `conflict`. Works for intake and build cards (marks `answered`/`assumed`, writes highlight, build `waiting`→`running` for build cards) |
-| POST | `/api/builds/{id}/cancel` | editor | 1D | intake/queued → `cancelled` at once; running/waiting/paused → `cancel_requested=true`, 202 |
+| POST | `/api/builds/{id}/cancel` | editor | 1D | intake/queued → `cancelled` at once, 200 BuildDetail; running/waiting/paused → `cancel_requested=true`, 202 BuildDetail (repeat requests are idempotent); already terminal → 409 `conflict` |
 | GET | `/api/claude/status` | viewer | 1D | `{state, resets_at, message}` for the session's tenant |
 
 ## Phase 3 — away mode + recovery

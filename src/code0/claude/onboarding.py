@@ -77,8 +77,19 @@ def ensure_onboarded(env: Mapping[str, str] | None = None) -> bool:
         log.warning("claude_onboarding_write_failed", extra={"path": str(path)}, exc_info=True)
         return False
     try:
-        os.write(fd, ONBOARDED)
-    finally:
-        os.close(fd)
+        try:
+            view = memoryview(ONBOARDED)
+            while view:
+                view = view[os.write(fd, view):]
+        finally:
+            os.close(fd)
+    except OSError:
+        # The file is ours (O_EXCL): remove the empty/partial one, or it counts as "existing" forever.
+        log.warning("claude_onboarding_write_failed", extra={"path": str(path)}, exc_info=True)
+        try:
+            os.unlink(path)
+        except OSError:
+            log.warning("claude_onboarding_cleanup_failed", extra={"path": str(path)}, exc_info=True)
+        return False
     log.info("claude_onboarding_created", extra={"path": str(path)})
     return True

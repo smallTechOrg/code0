@@ -24,6 +24,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -43,6 +44,14 @@ STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY")
 # code0's own config — incl. CODE0_SESSION_SECRET, CODE0_ZER0_CLIENT_SECRET and the database URLs —
 # never reaches the bypassPermissions session; the ask bridge gets its CODE0_* values via mcp.json.
 SCRUBBED_ENV_PREFIX = "CODE0_"
+# code0's own Python/uv environment selectors. The build session works in the MVP's workspace with
+# its own ``.venv``; inheriting these makes ``uv run`` warn ("VIRTUAL_ENV … does not match the
+# project environment") or — UV_PROJECT_ENVIRONMENT, set in the image — sync the MVP into code0's
+# venv. Dropped together with code0's venv ``bin`` dir on PATH, so ``python``/``pytest`` resolve to
+# the MVP's tools via ``uv run``, never code0's.
+PYTHON_ENV_VARS = ("VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH", "UV_PROJECT_ENVIRONMENT", "UV_ACTIVE",
+                   "CONDA_PREFIX")
+DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
 INTAKE_TIMEOUT_S = 180.0
 KILL_GRACE_S = 5.0
 CANCEL_POLL_S = 2.0
@@ -88,9 +97,34 @@ def mcp_tool_timeout_ms(settings: Settings | None = None) -> int:
     return int((settings.max_answer_timeout_min + 10) * 60_000)
 
 
+def _own_python_bins(env: Mapping[str, str]) -> set[str]:
+    """``bin`` dirs of code0's own interpreter environment: the env's ``VIRTUAL_ENV`` /
+    ``UV_PROJECT_ENVIRONMENT`` (absolute only) and this process's venv (``sys.prefix``)."""
+    roots = [env.get("VIRTUAL_ENV") or "", env.get("UV_PROJECT_ENVIRONMENT") or ""]
+    if sys.prefix != sys.base_prefix:
+        roots.append(sys.prefix)
+    bins: set[str] = set()
+    for root in roots:
+        if root and os.path.isabs(root):
+            path = os.path.join(root, "bin")
+            bins.update({os.path.normpath(path), os.path.realpath(path)})
+    return bins
+
+
+def _without_own_python(env: dict[str, str]) -> dict[str, str]:
+    """Drop :data:`PYTHON_ENV_VARS` and code0's venv ``bin`` from PATH (order otherwise kept)."""
+    bins = _own_python_bins(env)
+    env = {k: v for k, v in env.items() if k not in PYTHON_ENV_VARS}
+    if "PATH" in env:
+        kept = [d for d in env["PATH"].split(os.pathsep)
+                if not d or (os.path.normpath(d) not in bins and os.path.realpath(d) not in bins)]
+        env["PATH"] = os.pathsep.join(kept) if any(kept) else DEFAULT_PATH
+    return env
+
+
 def _scrubbed(env: dict[str, str]) -> dict[str, str]:
-    return {k: v for k, v in env.items()
-            if k not in STRIPPED_ENV and not k.startswith(SCRUBBED_ENV_PREFIX)}
+    return _without_own_python({k: v for k, v in env.items()
+                                if k not in STRIPPED_ENV and not k.startswith(SCRUBBED_ENV_PREFIX)})
 
 
 def child_env(tenant: str, settings: Settings | None = None,
@@ -98,7 +132,8 @@ def child_env(tenant: str, settings: Settings | None = None,
               extra: Mapping[str, str] | None = None,
               provider: ClaudeCredentialProvider | None = None, *,
               credential_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """code0's env minus API-key vars and every ``CODE0_*`` var, + credential env (e.g.
+    """code0's env minus API-key vars, every ``CODE0_*`` var and code0's own Python env (``VIRTUAL_ENV``
+    & co. and its venv ``bin`` on PATH), + credential env (e.g.
     ``CLAUDE_CODE_OAUTH_TOKEN``, the CLI's own auth) + MCP timeout + quiet flags.
 
     ``credential_env`` (Phase 4, slice 4B): the build worker passes the ``claude_env`` it got from its
@@ -204,8 +239,6 @@ def mcp_config(build_id: str, token: str, settings: Settings | None = None,
                answer_timeout_min: float | None = None) -> dict[str, Any]:
     """The ``.code0/mcp.json`` document (spec/agent.md §5). ``answer_timeout_min`` is the build's
     effective needs-you timeout (Phase 3); None → ``CODE0_ANSWER_TIMEOUT_MIN``."""
-    import sys
-
     settings = settings or get_settings()
     timeout = effective_answer_timeout_min(answer_timeout_min, settings)
     env = {"CODE0_API_URL": settings.effective_internal_url, "CODE0_BUILD_ID": build_id,
