@@ -123,12 +123,17 @@
     applyFocus();
   }
 
+  function scopeLabel() {
+    if ((build.revision || 1) > 1) return "a change";      // a revision changes an existing build
+    return build.scope === "full" ? "the full plan" : "a first working demo";
+  }
+
   function renderMeta() {
     var meta = document.getElementById("build-meta");
     c.clear(meta);
     var who = (build.created_by && (build.created_by.name || build.created_by.email)) || "someone";
     meta.appendChild(document.createTextNode(
-      "Started by " + who + " · " + (build.scope === "full" ? "the full plan" : "a first working demo") + " · created "));
+      "Started by " + who + " · " + scopeLabel() + " · created "));
     meta.appendChild(el("time", { datetime: build.created_at, title: c.fmtFull(build.created_at),
                                   class: "ago", text: c.fmtAgo(build.created_at) }));
   }
@@ -308,7 +313,7 @@
     var rs = railState();
     var paused = build.status === "paused";
     var sliced = events.some(isPart);
-    var current = null;
+    var current = null, doneCount = 0;
     rs.info.forEach(function (x, i) {
       var cls = "pending", note = "";
       // building parts run inside "Building" even when the agent never names a phase
@@ -324,6 +329,7 @@
       var secs = x.secs + (cls === "current" ? sinceFetch() : 0);
       var time = x.has ? c.fmtDuration(secs) : (cls === "skipped" ? "—" : "");
       if (i === rs.cur) current = { i: i, cls: cls, label: x.step.label, time: time };
+      if (cls === "done") doneCount += 1;
       rail.appendChild(el("li", { class: "rail-step rail-" + cls, testid: "stage-" + x.step.key,
                                   dataset: { state: cls }, "aria-current": cls === "current" ? "step" : null }, [
         el("span", { class: "rail-label", text: x.step.label }),
@@ -335,7 +341,10 @@
     var summary = document.getElementById("rail-summary");
     var n = RAIL.length;
     if (!current) summary.textContent = "Getting ready";
-    else if (build.status === "succeeded") summary.textContent = "Done · all " + n + " steps";
+    else if (build.status === "succeeded") {
+      summary.textContent = doneCount >= n ? "Done · all " + n + " steps"
+        : "Done · " + doneCount + " of " + n + " steps (" + (n - doneCount) + " not needed)";
+    }
     else if (current.cls === "failed") summary.textContent = "Stopped at step " + (current.i + 1) + " of " + n + " · " + current.label;
     else summary.textContent = "Step " + (current.i + 1) + " of " + n + " · " +
       (current.cls === "paused" ? "Paused (usage limit)" : current.label) + (current.time ? " · " + current.time : "");
@@ -409,7 +418,13 @@
     var now = build ? nowText() : null;
     line.hidden = !now;
     var key = now ? build.status + "|" + now.tone : null;
-    if (key !== nowKey) {
+    if (key === null && build) {
+      // finished: whatever goes live next (a retry) is a change worth announcing
+      clearTimeout(nowTimer);
+      nowTimer = null;
+      nowKey = null;
+      nowSpokenKey = "terminal";
+    } else if (key !== nowKey) {
       nowKey = key;
       clearTimeout(nowTimer);
       nowTimer = setTimeout(settleNow, NOW_SETTLE_MS);
@@ -1071,15 +1086,15 @@
       var first = (entry.revision || 1) === 1;
       var when = entry.created_at ? " · " + c.fmtClock(entry.created_at) : "";
       ol.appendChild(el("li", { class: "iterate-entry" + (current ? " is-current" : ""), testid: "iterate-entry",
-                                dataset: { id: entry.id, revision: String(entry.revision || 1) } }, [
+                                "aria-current": current ? "true" : null, dataset: { id: entry.id, revision: String(entry.revision || 1) } }, [
         el("div", { class: "row between small tight" }, [
           el("span", {}, [
-            el("strong", { text: "Revision " + (entry.revision || 1) }),
+            el("strong", { text: "Revision " + (entry.revision || 1) + (current ? " (this page)" : "") }),
             first ? " · the original idea · " + who + when : when + " · " + who + " asked for:",
           ]),
           el("span", { class: "row tight" }, [
             el("span", { class: "badge badge-" + st.tone, testid: "iterate-entry-status", text: st.text }),
-            current ? el("span", { class: "muted small", text: "this page" })
+            current ? null
                     : el("a", { href: "/b/" + enc(entry.id), class: "btn btn-small", testid: "iterate-entry-link",
                                 text: "Open revision " + (entry.revision || 1) }),
           ]),

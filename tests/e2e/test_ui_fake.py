@@ -812,6 +812,8 @@ def test_every_page_fits_the_viewport(server, browser, polly, viewport):
         if phone:
             # H1: title → "[Building] 18m 20s" on one line → meta
             page.goto(f"{server.url}/b/{states['running']}")
+            expect(page.get_by_test_id("build-head")).to_be_visible()      # #build-root shown before measuring
+            expect(page.get_by_test_id("timer-total")).to_be_visible()
             title = page.get_by_test_id("build-title").bounding_box()
             badge = page.get_by_test_id("build-status").bounding_box()
             timer = page.get_by_test_id("timer-total").bounding_box()
@@ -1305,8 +1307,12 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
     # ---- the editor types a hint and retries: the same page continues to "Demo ready" ---------
     expect(failure.get_by_test_id("hint-attempt")).to_have_text("Retry 1 of 3")
     failure.get_by_test_id("hint-input").fill(HINT)
+    expect(page.get_by_test_id("now-announcer")).to_have_text("")     # loaded on a failed build: silent
     failure.get_by_test_id("hint-submit").click()
     expect(page.get_by_test_id("failure")).to_have_count(0)
+    # round 2 audit (5): leaving the terminal state is a change — the new live sentence is announced
+    expect(page.get_by_test_id("now-announcer")).to_have_text(
+        re.compile(r"^(Waiting for a free slot|Working on:|No news for|code0 )"), timeout=30_000)
     retry_row = timeline_item(page, "retry", f"Retry 1 — hint from {name}")
     expect(retry_row).to_be_visible(timeout=30_000)
     expect(retry_row).to_have_count(1)
@@ -1459,6 +1465,15 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     entry2 = history.locator('[data-testid="iterate-entry"][data-revision="2"]')
     expect(entry2.get_by_test_id("iterate-entry-text")).to_have_text(CHANGE)
     expect(entry2).to_contain_text(name)
+    # round 2 audit (2): the current entry says "(this page)" in its header and is aria-current
+    expect(entry2).to_have_attribute("aria-current", "true")
+    expect(entry2).to_contain_text(re.compile(r"^Revision 2 \(this page\) · \d{1,2}:\d\d [AP]M · " + name + " asked for:"))
+    expect(entry2.get_by_test_id("iterate-entry-link")).to_have_count(0)
+    entry1 = history.locator('[data-testid="iterate-entry"][data-revision="1"]')
+    expect(entry1).not_to_have_attribute("aria-current", "true")
+    expect(entry1).not_to_contain_text("this page")
+    # round 2 audit (6): a revision's meta line says "a change", not "a first working demo"
+    expect(page.get_by_test_id("build-meta")).to_contain_text(f"Started by {name} · a change · created")
     expect(history.locator('[data-testid="iterate-entry"][data-revision="1"]')).to_contain_text(IDEA)
     expect(page.locator('[data-testid="timeline-item"]', has_text="Change saved")).to_be_attached(
         timeout=240_000)
@@ -1480,6 +1495,10 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     shot(page, "build-revision2-1280")
     page.set_viewport_size({"width": 375, "height": 800})
     expect(page.get_by_test_id("revision-request")).to_be_visible()
+    # round 2 audit (1): skipped steps are not "done" — the phone line counts the done ones
+    done = page.locator('[data-testid="stage-rail"] > [data-state="done"]').count()
+    assert 0 < done < 7, done
+    expect(page.get_by_test_id("rail-summary")).to_have_text(f"Done · {done} of 7 steps ({7 - done} not needed)")
     assert_phone_layout(page, "revision 2")
     assert_topbar_one_row(page, "revision 2")
     shot(page, "build-revision2-375")
