@@ -385,13 +385,32 @@
     return "";
   }
 
-  // The sentence is a role=status region; the ticking "Updated 12s ago" sits outside it (never announced).
+  // Round 2: the visible sentence is not a live region; the sr-only announcer gets the sentence only when
+  // its tone or the build status changes (never per progress step, never per "No news for N min" minute).
+  // A change is spoken once it has held for NOW_SETTLE_MS, so the history replay on load (many events in
+  // a burst) settles silently into the baseline instead of being read out.
+  var NOW_SETTLE_MS = 1500;
+  var nowKey = null, nowSpokenKey = null, nowTimer = null;
+  function settleNow() {
+    nowTimer = null;
+    if (nowKey === null || nowKey === nowSpokenKey) return;
+    var first = nowSpokenKey === null;
+    nowSpokenKey = nowKey;
+    if (!first) c.announce(document.getElementById("now-announcer"), document.getElementById("now-text").textContent);
+  }
+
   function renderNow() {
     var line = document.getElementById("now-line");
     var text = document.getElementById("now-text");
     var updated = document.getElementById("now-updated");
     var now = build ? nowText() : null;
     line.hidden = !now;
+    var key = now ? build.status + "|" + now.tone : null;
+    if (key !== nowKey) {
+      nowKey = key;
+      clearTimeout(nowTimer);
+      nowTimer = setTimeout(settleNow, NOW_SETTLE_MS);
+    }
     if (!now) { text.textContent = ""; updated.textContent = ""; return; }
     if (text.textContent !== now.text) text.textContent = now.text;
     updated.textContent = now.updated || "";
@@ -776,6 +795,14 @@
     return f;
   }
 
+  // "scaffold: FastAPI skeleton" / "phase-1: rooms list" → the words after the prefix (a conventional
+  // prefix or a phase-N/iterate-N milestone prefix); a prefix-only subject is kept whole.
+  function plainSubject(subject) {
+    var s = String(subject || "").replace(/\s+/g, " ").trim();
+    var stripped = s.replace(/^[\w-]+(\([^)]*\))?!?:\s*/, "").trim();
+    return stripped || s;
+  }
+
   // "Open partial demo" (spec/ui.md → Phase 3) — null without a partial demo.
   function partialDemo() {
     var pd = build.partial_demo;
@@ -789,7 +816,8 @@
                   testid: "partial-demo-link", text: "Open partial demo" }),
       ]),
       el("p", { class: "muted small", testid: "partial-demo-commit",
-                text: "commit " + sha + (pd.subject ? " — " + pd.subject : "") + ". Later work is missing from it." }),
+                text: "Saved version " + sha + (pd.subject ? " — " + plainSubject(pd.subject) : "") +
+                      ". Later work is missing from it." }),
     ]);
   }
 
@@ -965,7 +993,7 @@
         url ? el("a", { href: url, target: "_blank", rel: "noopener", testid: "export-link", text: name })
             : el("span", { testid: "export-link", text: name }),
         ex.pushed_sha ? el("span", { class: "muted small", testid: "export-sha",
-                                     text: " · commit " + String(ex.pushed_sha).slice(0, 7) }) : null,
+                                     text: " · version " + String(ex.pushed_sha).slice(0, 7) }) : null,
       ]);
     }
     if (ex.status === "failed") {
