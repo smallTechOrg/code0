@@ -17,6 +17,13 @@
     return start ? (end - start) / 1000 : 0;
   }
 
+  // " · 4m 10s" — nothing for a build that finished without ever starting, or under a second (round 2).
+  function elapsedText(b) {
+    if (c.isTerminal(b.status) && !b.started_at) return "";
+    var secs = elapsedSeconds(b);
+    return secs >= 1 ? " · " + c.fmtDuration(secs) : "";
+  }
+
   function nameOf(b) { return b.title || b.idea_excerpt || "New idea"; }
 
   function isMine(b) {
@@ -49,15 +56,14 @@
     return el("li", { class: "build-row", testid: "build-row", dataset: { id: b.id, status: b.status } }, [
       el("div", { class: "build-row-main" }, [
         el("a", { href: "/b/" + encodeURIComponent(b.id), class: "build-link", testid: "build-link" }, [
-          b.needs_you ? el("span", { class: "dot-red", testid: "needs-you-dot", title: "Needs you",
+          b.needs_you ? el("span", { class: "dot-amber", testid: "needs-you-dot", title: "Needs you",
                                      role: "img", "aria-label": "Needs you" }) : null,
           el("span", { class: "build-name", text: nameOf(b) }),
         ]),
         el("div", { class: "muted small" }, [
           (b.created_by && (b.created_by.name || b.created_by.email)) || "someone",
           b.stage && !c.isTerminal(b.status) ? " · " + c.stageLabel(b.stage) : "",
-          " · ",
-          el("span", { class: "elapsed", dataset: { id: b.id }, text: c.fmtDuration(elapsedSeconds(b)) }),
+          el("span", { class: "elapsed", testid: "row-elapsed", dataset: { id: b.id }, text: elapsedText(b) }),
         ]),
       ]),
       el("div", { class: "build-row-side" }, [
@@ -168,7 +174,7 @@
     builds.forEach(function (b) {
       if (c.isTerminal(b.status)) return;
       var span = document.querySelector('.elapsed[data-id="' + CSS.escape(b.id) + '"]');
-      if (span) span.textContent = c.fmtDuration(elapsedSeconds(b));
+      if (span) span.textContent = elapsedText(b);
     });
   }
 

@@ -279,9 +279,12 @@
     return ev.kind === "subagent" && ev.detail && typeof ev.detail.slice === "number";
   }
 
+  // The Building step's short note: "3 of 5 steps done", else "Building part 2" (the part's description
+  // lives in the Now line and the timeline — round 2: the rail cell is too narrow for it).
   function latestProgress() {
     for (var i = events.length - 1; i >= 0; i--) {
-      if (events[i].kind === "progress" || isPart(events[i])) return events[i].title;
+      if (events[i].kind === "progress") return events[i].title;
+      if (isPart(events[i])) return "Building part " + events[i].detail.slice;
     }
     return "";
   }
@@ -1242,6 +1245,7 @@
     document.getElementById("timeline-empty").hidden = true;
     updateTimelineFooter();
     if (stick) list.scrollTop = list.scrollHeight;
+    updateTimelineFade();
     // H7: only events that matter are spoken, and only those arriving while the page is open
     if (ANNOUNCE_KINDS[ev.kind] && (c.parseTime(ev.created_at) || 0) >= PAGE_LOADED - 5000) {
       c.announce(document.getElementById("timeline-announcer"), row.querySelector(".t-title").textContent);
@@ -1364,7 +1368,16 @@
     });
   }
 
+  // Round 2: once the inner-scrolling list is away from its top, its top edge fades (no half-cut row).
+  function updateTimelineFade() {
+    var list = document.getElementById("timeline");
+    list.classList.toggle("scrolled", list.scrollTop > 2 && list.scrollHeight > list.clientHeight + 2);
+  }
+
   function setupTimelineMore() {
+    var list = document.getElementById("timeline");
+    list.addEventListener("scroll", updateTimelineFade, { passive: true });
+    window.addEventListener("resize", updateTimelineFade);
     var more = document.getElementById("timeline-more");
     more.addEventListener("click", function () {
       document.getElementById("timeline").classList.toggle("show-all");
