@@ -62,6 +62,21 @@ async def test_static_cache_control_versioned_vs_plain(client):
     assert r.headers["cache-control"] == "no-cache"
 
 
+async def test_static_immutable_only_for_the_current_version(client):
+    """Round 2 (1): during a rolling deploy a new page's ``?v=new`` can reach an old instance — that
+    instance must not cache its old file for a year under the new version, so only ``v`` equal to this
+    instance's own ``asset_version()`` is immutable; any other ``v`` revalidates."""
+    v = pages.asset_version()
+    other = "deadbeef00" if v != "deadbeef00" else "0123456789"
+    for query in (f"v={other}", f"x=1&v={other}", f"v={v}x", f"v={v.upper()}", f"v={v[:-1]}"):
+        r = await client.get(f"/static/app.css?{query}")
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-cache", query
+    r = await client.get(f"/static/app.css?x=1&v={v}")
+    assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
+    r = await client.get(f"/static/app.css?v={other}&v={v}")      # ambiguous → never immutable
+    assert r.headers["cache-control"] == "no-cache"
+
+
 async def test_favicon(client):
     r = await client.get("/favicon.ico")
     assert r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml")

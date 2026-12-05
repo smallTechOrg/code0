@@ -26,10 +26,12 @@ checkbox row never wraps its box onto its own line (`.radio`/`.check`: no wrap, 
 beside the box). Rows of buttons wrap; chips are full width.
 
 **Static assets** are linked as `/static/<file>?v=<version>`; the server injects the version when it
-renders a page (`web/routes.py`: a short hash of the static files' contents, recomputed when a file
-changes — a deploy or a local edit always changes it). Responses under `/static` carry
-`Cache-Control: public, max-age=31536000, immutable` when the request has `?v=`, else `no-cache`.
-Pages stay `no-store`.
+renders a page (`web/pages.py` `asset_version()`: a short hash of the static files' contents,
+recomputed when a file changes — a deploy or a local edit always changes it). Responses under `/static`
+carry `Cache-Control: public, max-age=31536000, immutable` only when the request's `?v=` equals the
+serving instance's own current version (UI polish round 2: during a rolling deploy a new page's
+`?v=<new>` can reach an old instance, which must not cache its old file for a year under the new
+version); any other or missing `v` gets `no-cache`. Pages stay `no-store`.
 
 **Accessibility.** All server text is set with `textContent`. Live regions exist only where named
 below: the build page's Now line (`role=status`), its sr-only highlights announcer, the home page's

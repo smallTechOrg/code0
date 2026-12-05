@@ -13,14 +13,14 @@ Phase 4 (slice 4G): ``/settings`` (tenant settings: the team's Claude login) is 
 viewer/editor gets a plain 403 HTML page "Only code0 admins can change settings".
 
 UI polish round 1: every page links its assets as ``/static/<file>?v=<asset version>`` (``pages.render``);
-``/static`` answers ``Cache-Control: public, max-age=31536000, immutable`` for a versioned request and
-``no-cache`` otherwise; ``/favicon.ico`` serves ``static/favicon.svg``.
+``/static`` answers ``Cache-Control: public, max-age=31536000, immutable`` for a request whose ``?v=`` is
+this instance's current asset version and ``no-cache`` otherwise (round 2: rolling deploys); ``/favicon.ico`` serves ``static/favicon.svg``.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -41,16 +41,26 @@ REVALIDATE = "no-cache"
 router = APIRouter()
 
 
+def is_current_version(query_string: bytes | str) -> bool:
+    """True only when the query has exactly one ``v`` and it equals this instance's ``asset_version()``.
+
+    UI polish round 2: during a rolling deploy a new page's ``?v=<new>`` can reach an old instance; caching
+    the old file for a year under the new version would pin a stale asset, so any other ``v`` revalidates."""
+    if isinstance(query_string, bytes):
+        query_string = query_string.decode("latin-1")
+    values = parse_qs(query_string or "", keep_blank_values=True).get("v", [])
+    return len(values) == 1 and values[0] == pages.asset_version()
+
+
 class VersionedStatic(StaticFiles):
-    """``/static``: a year-long immutable cache for ``?v=`` requests (the pages always link those),
-    revalidate-every-time otherwise (ETag/Last-Modified still make that cheap)."""
+    """``/static``: a year-long immutable cache when ``?v=`` is the current asset version (the pages always
+    link those), revalidate-every-time otherwise (ETag/Last-Modified still make that cheap)."""
 
     async def get_response(self, path: str, scope: Scope):
         response = await super().get_response(path, scope)
         if response.status_code in (200, 304):
-            query = scope.get("query_string", b"") or b""
-            versioned = any(part.startswith(b"v=") and len(part) > 2 for part in query.split(b"&"))
-            response.headers["Cache-Control"] = IMMUTABLE if versioned else REVALIDATE
+            current = is_current_version(scope.get("query_string", b"") or b"")
+            response.headers["Cache-Control"] = IMMUTABLE if current else REVALIDATE
         return response
 
 
@@ -141,5 +151,5 @@ async def build_page(build_id: str, request: Request):
 
 
 __all__ = ["router", "setup", "start", "stop", "render_login", "render_home", "render_settings_forbidden",
-           "FORBIDDEN_SETTINGS", "VersionedStatic",
+           "FORBIDDEN_SETTINGS", "VersionedStatic", "is_current_version",
            "answer_timeout_default_label"]
