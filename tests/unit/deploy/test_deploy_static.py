@@ -595,3 +595,27 @@ def test_apply_verify_leftover_member_fails(tmp_path):
         '["serviceAccount:code0-worker@ai-agent-boilerplate0.iam.gserviceaccount.com"]}]}'))
     assert res.returncode != 0
     assert "still appears" in res.stdout and "ok: no code0-worker" not in res.stdout
+
+
+def test_generated_db_password_meets_cloud_sql_policy():
+    """ai-agent-db enforces Cloud SQL's password policy (lower, upper, digit, non-alphanumeric).
+
+    A hex-only password was refused with INVALID_PASSWORD on the first real deploy, so the generator
+    must satisfy the policy AND stay within the [A-Za-z0-9._~-] set the URL/JSON composition relies on.
+    """
+    src = SCRIPT.read_text()
+    funcs = "\n".join(
+        line for line in src.splitlines()
+        if line.startswith("random_hex()") or line.startswith("random_db_password()")
+    )
+    assert "random_db_password()" in funcs
+    out = subprocess.run(
+        ["bash", "-c", funcs + "\nfor i in 1 2 3 4 5; do random_db_password 24; echo; done"],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    assert len(out) == 5 and len(set(out)) == 5
+    for pw in out:
+        assert re.fullmatch(r"[A-Za-z0-9._~-]{16,}", pw)
+        assert re.search("[a-z]", pw) and re.search("[A-Z]", pw)
+        assert re.search("[0-9]", pw) and re.search("[^A-Za-z0-9]", pw)
+    assert 'random_db_password 24 | add_secret_value "$SECRET_DB_PASSWORD"' in src

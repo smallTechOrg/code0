@@ -158,6 +158,13 @@ add_secret_value() {
 
 random_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 
+# random_db_password N: N random bytes as hex, wrapped so it satisfies Cloud SQL's password policy
+# (at least one lowercase, one uppercase, one digit and one non-alphanumeric character — ai-agent-db
+# enforces it; a hex-only password is refused with INVALID_PASSWORD). Every character stays in
+# [A-Za-z0-9._~-], so the value is safe verbatim in JSON and in the database URL. The fixed "Pw-" / ".9"
+# affixes add no secrecy; the entropy is the N random bytes.
+random_db_password() { printf 'Pw-%s.9' "$(random_hex "$1")"; }
+
 # run_removal CMD…: an IAM binding removal. Idempotent: ONLY gcloud's "policy binding … not found"
 # answer (the binding is already gone) is tolerated. Any other failure — permission denied, a network
 # error, a missing secret/bucket, a wrong project — aborts the deploy with gcloud's error, so a removal
@@ -369,7 +376,7 @@ if want secrets; then
       echo "  ${SECRET_DB_PASSWORD} --project ${PROJECT} --data-file=-   or delete the user, then re-run." >&2
       exit 1
     fi
-    random_hex 24 | add_secret_value "$SECRET_DB_PASSWORD" "generated: 24 random bytes, hex"
+    random_db_password 24 | add_secret_value "$SECRET_DB_PASSWORD" "generated: 24 random bytes, hex, wrapped to meet the Cloud SQL password policy"
   fi
   if ! secret_has_version "$SECRET_CLAUDE"; then
     note "HUMAN STEP (a): ${SECRET_CLAUDE} has no value yet. The owner runs 'claude setup-token' locally, then:"
