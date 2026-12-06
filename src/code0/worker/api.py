@@ -113,6 +113,7 @@ class WorkerBuild:
 class ClaimConfig:
     answer_timeout_min: float | None = None
     build_model: str | None = None
+    build_effort: str | None = None
     harness_mode: str | None = None
     build_max_hours: float | None = None
     internal_url: str | None = None
@@ -216,6 +217,7 @@ class WorkerApi:
                      claude_env={str(k): str(v) for k, v in (data.get("claude_env") or {}).items()},
                      config=ClaimConfig(answer_timeout_min=cfg.get("answer_timeout_min"),
                                         build_model=cfg.get("build_model"),
+                                        build_effort=cfg.get("build_effort"),
                                         harness_mode=cfg.get("harness_mode"),
                                         build_max_hours=cfg.get("build_max_hours"),
                                         internal_url=cfg.get("internal_url")))

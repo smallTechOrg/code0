@@ -26,8 +26,24 @@ def settings(**kw):
 def test_intake_argv_exact():
     s = settings(claude_bin="claude", intake_model="sonnet")
     assert cli.intake_argv(s) == [
-        "claude", "-p", "--output-format", "json", "--model", "sonnet", "--tools", "",
-        "--max-turns", "2", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+        "claude", "-p", "--output-format", "json", "--model", "sonnet", "--effort", "low",
+        "--tools", "", "--max-turns", "2", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+    no_effort = cli.intake_argv(settings(claude_bin="claude", intake_effort=""))
+    assert "--effort" not in no_effort
+
+
+def test_usage_policy_defaults_are_sonnet_low_everywhere(tmp_path, monkeypatch):
+    # Owner policy (2026-12-06): every Claude call on Sonnet 5.5 at low effort to stretch usage limits.
+    monkeypatch.setattr(cli, "discover_harness_dir", lambda: None)
+    s = settings()
+    assert (s.intake_model, s.intake_effort) == ("claude-sonnet-5-5", "low")
+    assert (s.build_model, s.build_effort) == ("claude-sonnet-5-5", "low")
+    for argv in (cli.intake_argv(s), cli.build_argv("m.json", s)):
+        assert argv[argv.index("--model") + 1] == "claude-sonnet-5-5"
+        assert argv[argv.index("--effort") + 1] == "low"
+    explicit = cli.build_argv("m.json", s, model="opus", effort="high")
+    assert explicit[explicit.index("--model") + 1] == "opus"
+    assert explicit[explicit.index("--effort") + 1] == "high"
 
 
 def test_intake_argv_disallowed_fallback():
@@ -50,10 +66,11 @@ def test_build_argv_with_model_harness_dir_and_resume(tmp_path):
     assert "--verbose" in argv and "--strict-mcp-config" in argv
 
 
-def test_build_argv_defaults_omit_model_and_resume(tmp_path, monkeypatch):
+def test_build_argv_empty_model_and_effort_omit_flags(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "discover_harness_dir", lambda: None)
-    argv = cli.build_argv("m.json", settings())
-    assert "--model" not in argv and "--resume" not in argv and "--plugin-dir" not in argv
+    argv = cli.build_argv("m.json", settings(build_model="", build_effort=""))
+    assert "--model" not in argv and "--effort" not in argv
+    assert "--resume" not in argv and "--plugin-dir" not in argv
 
 
 def test_skillfile_mode_has_no_plugin_dir_and_reads_skill(tmp_path):

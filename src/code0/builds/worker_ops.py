@@ -166,6 +166,7 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
         "config": {
             "answer_timeout_min": effective_answer_timeout_min(build.answer_timeout_min, settings),
             "build_model": settings.build_model,
+            "build_effort": settings.build_effort,
             "harness_mode": settings.harness_mode,
             "build_max_hours": settings.build_max_hours,
             "internal_url": settings.effective_internal_url,

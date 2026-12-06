@@ -399,8 +399,10 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_DEV_LOGIN` | `0` | `1` allowed only with `CODE0_ENV=local` |
 | `CODE0_CLAUDE_BIN` | `claude` | command string (shlex-split), e.g. a fake CLI in tests |
 | `CLAUDE_CODE_OAUTH_TOKEN` | unset locally | owner's `claude setup-token` value (cloud) |
-| `CODE0_INTAKE_MODEL` | `sonnet` | |
-| `CODE0_BUILD_MODEL` | empty (CLI default) | |
+| `CODE0_INTAKE_MODEL` | `claude-sonnet-5-5` | usage policy (2026-12-06): Sonnet 5.5 for every Claude call |
+| `CODE0_INTAKE_EFFORT` | `low` | `--effort` for intake; empty = CLI default |
+| `CODE0_BUILD_MODEL` | `claude-sonnet-5-5` | the harness sub-agents use `model: inherit`, so this covers them too; sent to the worker in the claim config |
+| `CODE0_BUILD_EFFORT` | `low` | `--effort` for build/resume/repair/iterate sessions; sent in the claim config |
 | `CODE0_HARNESS_MODE` / `CODE0_HARNESS_DIR` | `slash` / unset (auto-discovered from `~/.claude/plugins/installed_plugins.json`) | spec/agent.md §4.3, §9 (passed as `--plugin-dir`) |
 | `CODE0_INTAKE_MIN_ROUNDS` / `CODE0_INTAKE_MAX_ROUNDS` | `3` / `6` | |
 | `CODE0_ANSWER_TIMEOUT_MIN` | `30` | needs-you timeout (float minutes); default for builds without a per-build `answer_timeout_min` (Phase 3) |

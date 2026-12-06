@@ -16,7 +16,8 @@ def test_defaults_match_architecture_table(monkeypatch):
     assert s.public_url == "http://localhost:8001"
     assert s.effective_internal_url == "http://127.0.0.1:8001"
     assert s.database_url == "postgresql+psycopg://sai@/code0?host=/tmp"
-    assert s.claude_bin == "claude" and s.intake_model == "sonnet" and s.build_model == ""
+    assert s.claude_bin == "claude" and s.intake_model == "claude-sonnet-5-5" and s.build_model == "claude-sonnet-5-5"
+    assert s.intake_effort == "low" and s.build_effort == "low"
     assert (s.harness_mode, s.harness_dir) == ("slash", None)
     assert (s.intake_min_rounds, s.intake_max_rounds, s.answer_timeout_min) == (3, 6, 30.0)
     assert (s.demo_max_running, s.demo_idle_min, s.build_max_hours) == (3, 15.0, 6.0)

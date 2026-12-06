@@ -210,6 +210,8 @@ def worker_settings(settings: Settings, claim: Claim) -> Settings:
         update["answer_timeout_min"] = float(cfg.answer_timeout_min)
     if cfg.build_model is not None:
         update["build_model"] = cfg.build_model
+    if cfg.build_effort in ("", "low", "medium", "high", "xhigh", "max"):
+        update["build_effort"] = cfg.build_effort
     if cfg.harness_mode in ("slash", "skillfile"):
         update["harness_mode"] = cfg.harness_mode
     if cfg.build_max_hours is not None:

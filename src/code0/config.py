@@ -99,8 +99,12 @@ class Settings(BaseSettings):
     claude_code_oauth_token: SecretStr | None = Field(
         default=None, validation_alias="CLAUDE_CODE_OAUTH_TOKEN"
     )
-    intake_model: str = "sonnet"
-    build_model: str = ""
+    # Usage policy (owner, 2026-12-06): every Claude call runs on Sonnet 5.5 at low effort to stretch the
+    # subscription's limits. The harness sub-agents use `model: inherit`, so the session model covers them.
+    intake_model: str = "claude-sonnet-5-5"
+    intake_effort: Literal["", "low", "medium", "high", "xhigh", "max"] = "low"
+    build_model: str = "claude-sonnet-5-5"
+    build_effort: Literal["", "low", "medium", "high", "xhigh", "max"] = "low"
     harness_mode: Literal["slash", "skillfile"] = "slash"
     harness_dir: Path | None = None
 

@@ -363,7 +363,7 @@ async def test_recheck_is_rate_limited(tmp_path, monkeypatch):
     m = _manager(tmp_path, want, ref_recheck_s=3600)
     await m.lookup(BID)
     await _settle(m, BID)
-    m.states[BID].ref_checked = 0       # long ago: the next hit re-checks once
+    m.states[BID].ref_checked = float("-inf")   # long ago (not 0: monotonic is time since boot)
     await asyncio.gather(*[m.lookup(BID) for _ in range(10)])
     assert want.calls == 2
     for _ in range(10):

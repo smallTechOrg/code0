@@ -199,12 +199,13 @@ def test_pending_events_are_bounded_dropping_progress_and_notes_first():
 
 def test_worker_settings_apply_the_claim_config(settings):
     claim = make_claim()
-    claim.config = wapi.ClaimConfig(answer_timeout_min=60, build_model="opus", harness_mode="skillfile",
-                                    build_max_hours=2, internal_url="http://svc:1")
+    claim.config = wapi.ClaimConfig(answer_timeout_min=60, build_model="opus", build_effort="high",
+                                    harness_mode="skillfile", build_max_hours=2, internal_url="http://svc:1")
     s = wsession.worker_settings(settings, claim)
-    assert (s.answer_timeout_min, s.build_model, s.harness_mode, s.build_max_hours,
-            s.effective_internal_url) == (60, "opus", "skillfile", 2, "http://svc:1")
-    assert settings.build_model == "" and settings.internal_url != "http://svc:1"
+    assert (s.answer_timeout_min, s.build_model, s.build_effort, s.harness_mode, s.build_max_hours,
+            s.effective_internal_url) == (60, "opus", "high", "skillfile", 2, "http://svc:1")
+    assert settings.build_model == "claude-sonnet-5-5" and settings.build_effort == "low"
+    assert settings.internal_url != "http://svc:1"
 
 
 def test_highlight_kinds_sent_are_worker_kinds_only():

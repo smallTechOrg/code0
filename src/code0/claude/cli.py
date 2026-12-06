@@ -199,6 +199,8 @@ def intake_argv(settings: Settings | None = None, *, tools_flag: bool = True) ->
     settings = settings or get_settings()
     argv = claude_cmd(settings) + ["-p", "--output-format", "json",
                                    "--model", settings.intake_model]
+    if settings.intake_effort:
+        argv += ["--effort", settings.intake_effort]
     if tools_flag:
         argv += ["--tools", ""]
     else:
@@ -208,7 +210,8 @@ def intake_argv(settings: Settings | None = None, *, tools_flag: bool = True) ->
 
 
 def build_argv(mcp_config: str | Path, settings: Settings | None = None, *,
-               resume_id: str | None = None, model: str | None = None) -> list[str]:
+               resume_id: str | None = None, model: str | None = None,
+               effort: str | None = None) -> list[str]:
     """Build/resume/repair session (spec/agent.md §4.3). Prompt goes on stdin.
 
     In ``slash`` harness mode the resolved harness dir is loaded with ``--plugin-dir`` so the
@@ -225,6 +228,9 @@ def build_argv(mcp_config: str | Path, settings: Settings | None = None, *,
     model = settings.build_model if model is None else model
     if model:
         argv += ["--model", model]
+    effort = settings.build_effort if effort is None else effort
+    if effort:
+        argv += ["--effort", effort]
     if settings.harness_mode == "slash":
         hdir = resolve_harness_dir(settings)
         if hdir is not None:
