@@ -554,6 +554,22 @@ if want service; then
     --min-instances 0 --max-instances "$SERVICE_MAX_INSTANCES" --concurrency "$SERVICE_CONCURRENCY" \
     --timeout "$SERVICE_TIMEOUT" --execution-environment gen2 --cpu-boost --allow-unauthenticated \
     "${VPC_FLAGS[@]}" --set-env-vars "$ENV_FLAG" --set-secrets "$svc_secrets"
+  # Retire every older revision. A revision with no traffic can keep a live instance whose background
+  # loops (intake rounds, dispatch, outbox) still claim work with ITS env and secrets — seen live
+  # 2026-12-06: the previous revision's exhausted Claude token failed every other intake round.
+  # Only revisions that serve no traffic are deleted, so this never touches the serving one.
+  if [ "$APPLY" -eq 1 ]; then
+    serving="$(gcloud run services describe "$SERVICE" --project "$PROJECT" --region "$REGION" \
+               --format='value(status.latestReadyRevisionName)')"
+    gcloud run revisions list --service "$SERVICE" --project "$PROJECT" --region "$REGION" \
+        --format='value(metadata.name)' | while read -r rev; do
+      [ -n "$rev" ] && [ "$rev" != "$serving" ] || continue
+      run gcloud run revisions delete "$rev" --project "$PROJECT" --region "$REGION" --quiet
+    done
+  else
+    printf '# then delete every revision of %s except the serving one (old instances keep running loops)\n' \
+      "$SERVICE"
+  fi
 fi
 
 # ---- 12. verify (read-only) -----------------------------------------------------------------------

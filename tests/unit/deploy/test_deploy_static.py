@@ -619,3 +619,14 @@ def test_generated_db_password_meets_cloud_sql_policy():
         assert re.search("[a-z]", pw) and re.search("[A-Z]", pw)
         assert re.search("[0-9]", pw) and re.search("[^A-Za-z0-9]", pw)
     assert 'random_db_password 24 | add_secret_value "$SECRET_DB_PASSWORD"' in src
+
+
+def test_service_step_retires_old_revisions_but_never_the_serving_one():
+    """A no-traffic revision kept running its intake loop with an exhausted token (seen live)."""
+    src = SCRIPT.read_text()
+    assert "status.latestReadyRevisionName" in src
+    assert 'gcloud run revisions delete "$rev"' in src
+    assert '[ "$rev" != "$serving" ] || continue' in src
+    plan = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, cwd=ROOT).stdout
+    assert "delete every revision of code0 except the serving one" in plan
+    assert "revisions delete" not in plan   # dry-run never lists or deletes anything
