@@ -105,8 +105,9 @@ async def test_claim_is_single_use_and_returns_the_build_env_and_config(client, 
             wb["revision"], wb["parent_build_id"], wb["lineage_requests"]) == \
         (b.id, "smalltech", "T", "B", ["one list"], None, 1, None, [])
     assert body["config"]["answer_timeout_min"] == 5          # the build's own timeout wins
-    assert set(body["config"]) == {"answer_timeout_min", "build_model", "harness_mode",
+    assert set(body["config"]) == {"answer_timeout_min", "build_model", "build_effort", "harness_mode",
                                    "build_max_hours", "internal_url"}
+    assert (body["config"]["build_model"], body["config"]["build_effort"]) == ("claude-sonnet-5-5", "low")
     row = load(b.id)
     assert row.bridge_token_hash == queue.hash_token(token)
     assert row.claim_hash is None and row.claim_expires_at is None
