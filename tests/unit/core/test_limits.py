@@ -37,6 +37,22 @@ def test_shape3_human_text_with_zone():
     assert sig.shape == 3 and sig.resets_at == datetime(2026, 12, 3, 15, 0, tzinfo=UTC)
 
 
+def test_shape3_current_cli_wording_with_window_qualifier():
+    # Seen live on Cloud Run (2026-12-06): the CLI now says "hit your 5-hour limit"; the old pattern
+    # only matched "hit your limit", so intake logged a generic error instead of a timed pause.
+    ev = {"type": "result", "is_error": True,
+          "result": "You've hit your 5-hour limit · resets 6:10pm (Asia/Calcutta)"}
+    sig = limits.detect(ev, now=NOW)  # 10:00 UTC = 15:30 IST → 18:10 IST today = 12:40 UTC
+    assert (sig.kind, sig.shape) == ("limit", 3)
+    assert sig.resets_at == datetime(2026, 12, 3, 12, 40, tzinfo=UTC)
+    for text in ("You've hit your weekly limit · resets 9am (Asia/Kolkata)",
+                 "You've hit your Opus weekly limit · resets 9am (Asia/Kolkata)"):
+        assert limits.detect({"type": "result", "is_error": True, "result": text}, now=NOW).kind == "limit"
+    no_time = limits.detect({"type": "result", "is_error": True, "result": "You've hit your 5-hour limit"},
+                            now=NOW)
+    assert no_time.kind == "limit" and no_time.shape == 4
+
+
 def test_shape3_synthetic_assistant_message():
     ev = {"type": "assistant", "message": {"model": "<synthetic>", "content": [
         {"type": "text", "text": "Claude usage limit reached. Your limit will reset at 9am (Asia/Kolkata)"}]}}

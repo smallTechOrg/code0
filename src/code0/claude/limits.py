@@ -40,11 +40,13 @@ class LimitSignal:
 
 LEGACY_RE = re.compile(r"Claude AI usage limit reached\|(\d{9,11})")
 HUMAN_RE = re.compile(
-    r"(?i)(usage limit|hit your limit|limit reached|limit will reset).*?\bresets?\s*(?:at\s*)?"
+    # "hit your limit" and the current CLI wording "You've hit your 5-hour limit · resets 6:10pm (Asia/Calcutta)"
+    # (also "weekly"/"Opus" limits): allow up to three qualifier words between "your" and "limit".
+    r"(?i)(usage limit|hit your(?:\s+[\w-]+){0,3}\s+limit|limit reached|limit will reset).*?\bresets?\s*(?:at\s*)?"
     r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([A-Za-z_]+/[A-Za-z_]+)\))?",
     re.DOTALL,
 )
-NO_TIME_RE = re.compile(r"(?i)usage limit|hit your limit")
+NO_TIME_RE = re.compile(r"(?i)usage limit|hit your(?:\s+[\w-]+){0,3}\s+limit")
 TRANSIENT_RE = re.compile(r"(?i)(overloaded|rate_limit_error|529|503|API Error: 5\d\d)")
 
 FALLBACK_FIRST = timedelta(minutes=30)
