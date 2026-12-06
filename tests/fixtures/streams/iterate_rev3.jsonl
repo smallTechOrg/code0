@@ -1,0 +1,7 @@
+{"type": "system", "subtype": "init", "cwd": "<redacted>", "session_id": "{{session_id}}", "tools": ["Task", "Bash", "Edit", "Read", "TodoWrite", "Write", "mcp__code0__ask_user"], "mcp_servers": [{"name": "code0", "status": "connected"}], "model": "claude-opus-5-5", "permissionMode": "bypassPermissions"}
+{"type": "assistant", "message": {"id": "msg_iter_0009", "type": "message", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_it3_gate", "name": "Bash", "input": {"command": "uv run pytest -q", "description": "Gate"}}]}, "parent_tool_use_id": null, "session_id": "{{session_id}}"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "toolu_it3_gate", "type": "tool_result", "content": [{"type": "text", "text": "7 passed in 0.40s"}], "is_error": false}]}, "parent_tool_use_id": null, "session_id": "{{session_id}}"}
+{"_write": {"file_path": "app/footer.txt", "content": "hello footer\n"}}
+{"_commit": "iterate-3: add a footer"}
+{"type": "assistant", "message": {"id": "msg_iter_0010", "type": "message", "role": "assistant", "content": [{"type": "text", "text": "CODE0_DONE revision=3"}]}, "parent_tool_use_id": null, "session_id": "{{session_id}}"}
+{"type": "result", "subtype": "success", "is_error": false, "duration_ms": 180000, "num_turns": 6, "result": "Footer added.\nCODE0_DONE revision=3", "session_id": "{{session_id}}"}

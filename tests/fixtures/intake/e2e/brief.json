@@ -1,0 +1,10 @@
+{
+ "kind": "brief",
+ "title": "RoomBook",
+ "brief": "What: a booking page for the office meeting rooms in 30-minute slots.\nWho: anyone on the team, no approval.\nPhase 1: see today's grid, book a free slot, cancel your own booking.\nConstraints: clashes are first come, first served.",
+ "phase1_path": "Open the page, see today's room grid, click a free 30-minute slot, enter your name, and see the slot marked as booked.",
+ "assumptions": [
+  "Rooms are seeded with three sample rooms",
+  "No email notifications in Phase 1"
+ ]
+}

@@ -1,0 +1,47 @@
+# Capability: Sign-in & roles (Zer0 identity)
+
+## What It Does
+Signs a person in through Zer0 (OIDC authorization code + PKCE, client `code0`) and gives them a code0 session carrying their `code0` role (`viewer` / `editor` / `admin`) for the configured tenant.
+
+## Inputs
+| Input | Type | Source | Required |
+|---|---|---|---|
+| Click "Sign in with Google" | browser action | login page | yes (production) |
+| Authorization `code` + `state` | query params | Zer0 redirect to `/auth/zer0/callback` | yes (production) |
+| ID token | signed JWT (RS256) | Zer0 token endpoint | yes (production) |
+| Dev login email, name, role | form | `/auth/dev` (only when dev login is enabled and environment is local) | yes (dev only) |
+
+## Outputs
+| Output | Type | Destination |
+|---|---|---|
+| User row keyed by (tenant, sub) | record | `users` (spec/data.md) |
+| code0 session cookie `code0_session` | HttpOnly cookie | browser |
+| Session row with role + CSRF token | record | `web_sessions` |
+| Plain error page ("You don't have access to code0 in smalltech. Ask a Zer0 admin.") | HTML | browser |
+
+## External Calls
+| System | Operation | On Failure |
+|---|---|---|
+| Zer0 discovery `{iss}/.well-known/openid-configuration` | fetch, cache ≤ 1 h | login page shows "Zer0 sign-in is unavailable right now" + retry link; logged |
+| Zer0 JWKS | fetch, cache ≤ 1 h, refetch once on unknown `kid` | sign-in refused with plain reason; logged |
+| Zer0 token endpoint | POST code exchange, `client_secret_basic` | sign-in refused ("Sign-in expired, try again"); logged |
+
+## Business Rules
+- Implements `zer0/spec/identity.md` section B exactly: `scope=openid email profile`, `state`, `nonce`, PKCE S256, `tenant=<CODE0_ZER0_TENANT>`; verify RS256 signature, `iss`, `aud == "code0"` (strict: a list `aud` is refused), `exp`/`iat` with 60 s skew, **no `typ` claim** (Zer0 mints ID tokens with `typ` unset; only the section-A `X-Zer0-Identity` header token has `typ = "zer0-identity"`, so any `typ` on an ID token is refused — one kind can never stand in for the other), `nonce`, `tenant == CODE0_ZER0_TENANT`.
+- `roles` is a one-element list; compare with order `viewer < editor < admin`. A token with no `code0` role is refused.
+- Users are keyed on (`tenant`, `sub`) only; email is display data, never a join key.
+- Read endpoints need `viewer`+; starting builds, answering questions and cancelling need `editor`+; tenant settings (later) need `admin`.
+- Role is captured at sign-in and stored on the session; it refreshes at next sign-in. Session lifetime 7 days; logout ends the code0 session only.
+- Dev login exists only when `CODE0_DEV_LOGIN=1` AND `CODE0_ENV=local`; the app refuses to start if `CODE0_DEV_LOGIN=1` with any other environment. The dev login page is labelled "DEV SIGN-IN — local only".
+- When `CODE0_ZER0_ISSUER` is unset and dev login is off, the login page says "Sign-in is not configured" (no bypass).
+- Tokens are never logged; log `sub`, `tenant`, `decision`.
+- State-changing requests from the browser carry the session's CSRF token in header `X-CSRF-Token`.
+- Demo paths `/apps/*` and `/healthz` need no session.
+
+## Success Criteria
+- [ ] Against a fake issuer (local RSA key, served discovery + JWKS): a valid flow creates a user + session and redirects to `/`.
+- [ ] Refused with a plain reason: wrong `aud`, wrong `iss`, expired, bad signature, wrong `tenant`, missing role, `state` mismatch, `nonce` mismatch, code-exchange 4xx.
+- [ ] Unknown `kid` triggers exactly one JWKS refetch, after which a token signed by the new key verifies.
+- [ ] The PKCE `code_verifier` sent to the token endpoint hashes (S256) to the `code_challenge` sent to authorize.
+- [ ] A `viewer` session gets 403 `forbidden` on `POST /api/builds`; an `editor` gets 201.
+- [ ] With `CODE0_ENV=production` and `CODE0_DEV_LOGIN=1`, app startup raises a config error; `/auth/dev` returns 404 whenever dev login is off.

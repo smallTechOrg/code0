@@ -1,0 +1,90 @@
+{
+  "duration_api_ms": 6152,
+  "stop_reason": "end_turn",
+  "session_id": "REDACTED",
+  "total_cost_usd": 0.0175295,
+  "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 2581,
+    "cache_read_input_tokens": 2215,
+    "output_tokens": 698,
+    "output_tokens_details": {
+      "thinking_tokens": 0
+    },
+    "server_tool_use": {
+      "web_search_requests": 0,
+      "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+      "ephemeral_1h_input_tokens": 2581,
+      "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [],
+    "speed": "standard",
+    "fallback_credit": null
+  },
+  "modelUsage": {
+    "claude-sonnet-5-5": {
+      "inputTokens": 2,
+      "outputTokens": 698,
+      "cacheReadInputTokens": 2215,
+      "cacheCreationInputTokens": 2581,
+      "webSearchRequests": 0,
+      "costUSD": 0.0175295,
+      "contextWindow": 1000000,
+      "maxOutputTokens": 128000,
+      "thinkingTokens": 0,
+      "cacheCreationEphemeral5mInputTokens": 0,
+      "cacheCreationEphemeral1hInputTokens": 2581,
+      "canonicalModel": "claude-sonnet-5-5",
+      "provider": "firstParty",
+      "costBasis": "list"
+    }
+  },
+  "permission_denials": [],
+  "terminal_reason": "completed",
+  "fast_mode_state": "off",
+  "fast_mode_disabled_reason": "sdk_opt_in_required",
+  "subagent_stats": {
+    "spawned": 0,
+    "requested": {
+      "background": 0,
+      "foreground": 0,
+      "unset": 0
+    },
+    "started_in_background": 0,
+    "max_depth": 0,
+    "spawned_by_subagents": 0,
+    "completed": 0,
+    "failed": 0,
+    "killed": {
+      "parent": 0,
+      "user": 0,
+      "system": 0
+    },
+    "refused": {
+      "depth_limit": 0,
+      "concurrency_limit": 0,
+      "budget": 0
+    },
+    "by_type": {}
+  },
+  "safety_stops": 0,
+  "is_error": false,
+  "num_turns": 1,
+  "subtype": "success",
+  "api_error_status": null,
+  "result": "{\"kind\":\"questions\",\"round\":1,\"ack\":\"A shared grocery list for flatmates \u2014 love it, let's pin down what the list holds and what comes out of it.\",\"questions\":[{\"id\":\"q1\",\"text\":\"What should each item on the list carry beyond its name?\",\"multi\":true,\"options\":[{\"label\":\"Quantity\",\"description\":\"Free text like '2 L' or '6 eggs' next to the item name.\",\"default\":true},{\"label\":\"Who added it\",\"description\":\"Shows which flatmate put the item on the list.\",\"default\":true},{\"label\":\"Category / aisle\",\"description\":\"Group items like Dairy, Veg, Cleaning so shopping is faster.\"},{\"label\":\"Note\",\"description\":\"Short note such as 'the oat one, not soy'.\"},{\"label\":\"Price paid\",\"description\":\"Record what it cost when bought, for splitting later.\"}]},{\"id\":\"q2\",\"text\":\"How many lists does a flat have?\",\"multi\":false,\"options\":[{\"label\":\"One shared list\",\"description\":\"A single running list everyone adds to and ticks off.\",\"default\":true},{\"label\":\"A few named lists\",\"description\":\"E.g. 'Weekly shop', 'Party', 'Household supplies'.\"},{\"label\":\"Shared + personal\",\"description\":\"One flat list plus a private list for each flatmate.\"}]},{\"id\":\"q3\",\"text\":\"What happens when someone buys an item?\",\"multi\":false,\"options\":[{\"label\":\"Tick it, moves to 'Bought'\",\"description\":\"Item gets crossed off and shows in a recent-bought section.\",\"default\":true},{\"label\":\"Tick it, it disappears\",\"description\":\"Bought items vanish straight away to keep the list clean.\"},{\"label\":\"Tick it, record who + cost\",\"description\":\"Buyer and amount saved so the flat can settle up.\"}]},{\"id\":\"q4\",\"text\":\"Should the app help refill common items?\",\"multi\":true,\"options\":[{\"label\":\"Re-add from history\",\"description\":\"Quickly put back something bought before, like milk or bread.\",\"default\":true},{\"label\":\"Staples list\",\"description\":\"A saved set of usual items to add in one tap.\"},{\"label\":\"No, keep it simple\",\"description\":\"Just type items each time for now.\"}]}]}",
+  "ttft_ms": 6209,
+  "type": "result",
+  "duration_ms": 6238,
+  "uuid": "3abce1f4-217d-4258-988f-6b2cf0823dac",
+  "ttft_stream_ms": 957,
+  "time_to_request_ms": 78,
+  "first_content_frame_ms": 957,
+  "queued_turn_count": 0,
+  "result_index": 0,
+  "credential_expires_at": "2027-01-01T14:47:11.044Z"
+}
