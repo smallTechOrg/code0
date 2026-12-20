@@ -5,14 +5,19 @@
 code0 is one Python web service, one demos app and one worker entrypoint, sharing one package
 (`src/code0/`) and one Postgres database (which the demos app and the worker never touch).
 
-- **Service** (`uv run python -m code0`): serves the UI (static pages), the JSON + SSE API, the internal
-  ask-bridge / worker / demos / tick API, and Zer0 sign-in. It runs the intake rounds (short `claude -p`
-  calls) and background loops: the **dispatcher** (one build at a time per tenant, worker watchdog), the
-  **intake loop** (advances intake when a card is answered or times out) and the **outbox loop**. Phase 5:
-  the same work also runs from `POST /internal/tick` (Cloud Scheduler, every minute) and from a
-  rate-limited per-request nudge, so nothing waits for a person to open code0 ("Hardening (Phase 5)" →
-  "Background work while scaled to zero"). It never runs generated code and never serves a demo: `/apps/*`
-  on its origin is a redirect to the demos origin.
+- **Service** (`uv run python -m code0`): serves the UI (static pages; Round 2 R1: a public landing page
+  at `/` for signed-out visitors), the JSON + SSE API, the internal ask-bridge / worker / demos / tick API,
+  and Zer0 sign-in. It runs the intake rounds (short `claude -p` calls) and the background work: the
+  **dispatcher** (one build at a time per tenant, worker watchdog), **intake advancing** (when a card is
+  answered or times out) and the **outbox sweep**. Phase 5: that work runs from `POST /internal/tick`
+  (Cloud Scheduler, every minute) and from a rate-limited per-request nudge, so nothing waits for a person
+  to open code0 ("Hardening (Phase 5)" → "Background work while scaled to zero"). **Locally** it also runs
+  as in-process loops (dispatcher 2 s, intake 1 s, outbox 5 s); **in production it runs only while
+  handling a request routed to this instance** — never as an autonomous loop — so a revision that serves
+  no traffic can never claim work (Round 2 R1, "Background loops run only on the serving revision"). It
+  never runs generated code and never serves a demo: `/apps/*` on its origin is a redirect to the demos
+  origin. Production URL (Round 2 R1): `https://code0.smalltech.in` (`CODE0_PUBLIC_URL`); machines keep
+  using the run.app URL (`CODE0_INTERNAL_URL`) — "Custom domain and canonical host".
 - **Demos app** (Phase 5, `code0.demos.app`): the public demos at `<CODE0_DEMOS_URL>/apps/<build_id>/` on
   **their own origin** — locally an in-process second server on `CODE0_DEMOS_PORT` (8002), in the cloud the
   separate Cloud Run service `code0-demos` (`python -m code0 demos`) with a role-less service account, no
@@ -51,8 +56,8 @@ whether the worker is a local process or a cloud job.
 | Worker | `worker/__main__.py`, `worker/session.py`, `worker/highlights.py`, `worker/checkpoint.py`, `worker/claude_session.py`, `worker/failures.py`, `worker/workspace.py`, `worker/token.py` | spec/agent.md §4–8 (resume from checkpoint: §4.6) |
 | Ask bridge | `askbridge/__main__.py` | MCP stdio server, HTTP mode (real) and spike mode |
 | Demos | `demos/manifest.py`, `demos/launcher.py`, `demos/manager.py`, `demos/proxy.py`, `demos/routes.py` | manifest validation; install/start/verify; on-demand registry with LRU + idle reaper; streaming reverse proxy. Phase 5: `demos/app.py` (the demos ASGI app on its own origin), `demos/source.py` (what to serve + the bundle credential, over HTTP from the service), `demos/internal_routes.py` (the service side: `GET /internal/demos/{id}`), `demos/urls.py` (absolute demo URLs); `demos/routes.py` on the service only redirects `/apps/*` |
-| Internal callers (Phase 5) | `auth/google_idtoken.py`, `builds/tick.py`, `main.py` (`OriginGuardMiddleware`, `NudgeMiddleware`) | Google-signed ID tokens of the demos and scheduler service accounts (no shared secret); the tick; the cross-site refusal for `/api/*` / `/internal/*`; the per-request nudge |
-| Web | `web/routes.py`, `web/pages.py`, `web/static/` | pages `/login`, `/`, `/b/{id}`, (Phase 4) `/settings`; static assets (versioned `?v=`, cached; UI polish round 1); `/favicon.ico`; styled HTML 404/error pages |
+| Internal callers (Phase 5) | `auth/google_idtoken.py`, `builds/tick.py`, `main.py` (`OriginGuardMiddleware`, `NudgeMiddleware`; Round 2 R1: `CanonicalHostMiddleware` from `canonical_host.py`) | Google-signed ID tokens of the demos and scheduler service accounts (no shared secret); the tick; the cross-site refusal for `/api/*` / `/internal/*`; the per-request nudge; (R1) production page requests on a non-canonical host → 302 to `CODE0_PUBLIC_URL` |
+| Web | `web/routes.py`, `web/pages.py`, `web/static/` | pages `/` (Round 2 R1: the landing page for signed-out visitors, the app when signed in), `/login` (R1: the same landing page), `/b/{id}`, (Phase 4) `/settings`; static assets (versioned `?v=`, cached; UI polish round 1); `/favicon.ico`; styled HTML 404/error pages; (R1) one dark theme |
 | Prompts | `prompts/*.md` | intake, intake_repair, build, resume_after_limit, resume_from_checkpoint, repair_demo; Phase 3: retry_with_hint; Phase 4: iterate, `_rules` (spec/agent.md) |
 | Notifications (Phase 3) | `notify/base.py`, `notify/zer0.py`, `notify/log.py`, `notify/outbox.py`, `notify/messages.py`, `notify/loop.py`, `notify/routes.py` | `Notifier` selection, outbox sweep (loop every 5 s + bounded sweep inside `/finished`), prefs + per-build toggle API |
 | Partial demos (Phase 3) | `demos/partial.py` (+ `launcher.prepare(ref=)`, ref-aware `manager`) | last gated commit from events; serve it for failed/retrying builds |
@@ -224,6 +229,18 @@ class LatestWinsUploader:
     def submit(self, kind: str, job: Callable[[], None]) -> None: ...  # replaces a not-yet-started job of `kind`
     def drain(self, timeout_s: float) -> bool: ...                       # True when idle
     def close(self) -> None: ...
+
+# ---- Round 2 R1 -------------------------------------------------------------------------------
+# config.py (R1-S)
+class Settings:
+    @property
+    def in_process_loops(self) -> bool: ...   # env == "local"; no env var can change it
+# builds/tick.py (R1-S)
+def dispatch_soon() -> None: ...   # the nudge without its 5 s spacing: single-flight, never blocks, no-op until armed
+# canonical_host.py (R1-D)
+class CanonicalHostMiddleware:     # pure ASGI; production only; GET/HEAD page requests on a host other than
+    def __init__(self, app): ...   #   CODE0_PUBLIC_URL's → 302 there (exempt prefixes in "Custom domain and canonical host")
+def canonical_redirect(scope, settings: Settings) -> str | None: ...   # the Location, or None (pure; unit-tested)
 ```
 
 Demo launch commands (env scrubbed to `PATH`, `HOME`, `LANG`, `UV_CACHE_DIR` plus `ROOT_PATH`,
@@ -264,8 +281,8 @@ outside the base path is rewritten under it, `Clear-Site-Data` and `Service-Work
 1. Browser → `/auth/dev` (local) or Zer0 OIDC → `code0_session` cookie.
 2. `POST /api/builds {idea}` → `builds` row (`intake`) → background task `intake.service.run_round(build, 1)` → `claude/cli.run_json` → `IntakeReply` → `question_cards` row + `intake_round` event.
 3. Browser on `/b/<id>` opens `GET /api/builds/<id>/events` (SSE) → renders card → `POST …/questions/<card>/answer`.
-4. Intake loop (1 s tick) sees the answered (or deadline-passed → assumed) card, marks it consumed, runs the next round → … → `BriefReply` → `builds.brief`, status `queued`, `brief_ready` event.
-5. Dispatcher (2 s tick) finds no build holding the tenant slot → claims the oldest `queued` (`FOR UPDATE SKIP LOCKED`) → `running`, bridge token → `LocalRunner.start`.
+4. Intake loop (1 s tick; in production — Round 2 R1 — the answer request itself submits the next round, and the tick catches deadlines) sees the answered (or deadline-passed → assumed) card, marks it consumed, runs the next round → … → `BriefReply` → `builds.brief`, status `queued`, `brief_ready` event.
+5. Dispatcher (2 s tick locally; in production `tick.dispatch_soon()` right after the brief, the nudge and the scheduler tick) finds no build holding the tenant slot → claims the oldest `queued` (`FOR UPDATE SKIP LOCKED`) → `running`, bridge token → `LocalRunner.start`.
 6. Worker: workspace + `.code0/mcp.json` → `claude -p` stream → each line → storage log, limit detector, highlight extractor → `events` (+ bundle on commit).
 7. `ask_user` → bridge → `POST /internal/builds/<id>/questions` → card + `needs_you` → person answers (step 3) → bridge poll returns answers → tool result.
 8. `result` success → manifest check → bundle → `demos.launcher.verify_snapshot` → `demo_status=ready`, `succeeded`, `demo_ready` event.
@@ -293,6 +310,9 @@ outside the base path is rewritten under it, `Clear-Site-Data` and `Service-Work
 | Demo = subprocess + reverse proxy (not in-process ASGI mount) | MVP deps isolated in their own venv; a crashing or hanging MVP can't take code0 down; killable; same model in Cloud Run. |
 | Phase 5 demos origin: a second Cloud Run service `code0-demos` (same image) | a different `*.run.app` host is a different site (`run.app` is on the Public Suffix List), so code0's cookies never reach demo pages and demo scripts can't read code0's API; and generated code no longer runs next to the service's secrets and SA. A custom domain / wildcard needs DNS + certificates for no extra isolation |
 | Phase 5 service-to-service auth: Google-signed ID tokens (metadata server / Cloud Scheduler OIDC), verified with PyJWT against Google's JWKS | no shared secret to store or rotate, no IAM role needed to mint one's own ID token; PyJWT is already a dependency |
+| Round 2 R1 infra: OpenTofu in `smallTechOrg/infra` (`gcp/ai-agent-boilerplate0/product_code0.tf`), import blocks for what `deploy.sh` created | infra policy: every GCP resource lives in Terraform there and merging `main` applies it; `deploy.sh` keeps only the image rollout, which that repo's convention leaves to the app (`lifecycle.ignore_changes`) |
+| Round 2 R1 custom domain: a Cloud Run domain mapping `code0.smalltech.in` (Google-managed certificate) | the same pattern as inbox0/cloud0/scraper0; no load balancer needed for one service; DNS (CNAME → `ghs.googlehosted.com`) is already live |
+| Round 2 R1 landing page: one more static HTML page in the same zero-build frontend, no web-font download | it is one page of text; the system font stack keeps it third-party-free and fast at 375 px |
 | Playwright (Python, dev dependency) | headless-browser e2e — the primary journey is JS-driven. |
 | Dev port 8001 (`CODE0_PORT`) | avoids 8000; internal URL for the bridge defaults to `http://127.0.0.1:<port>`. |
 | Phase 2: Cloud Run service + Cloud Run Job (same image), GCS bucket `code0-builds-ai-agent-boilerplate0`, Secret Manager, project `ai-agent-boilerplate0`, `us-central1` | from the brief; the `BuildRunner`/`Storage` interfaces make it a swap. |
@@ -319,6 +339,8 @@ src/code0/
   __init__.py
   __main__.py             # uvicorn.run("code0.main:app", host=CODE0_HOST, port=CODE0_PORT)
   main.py                 # create_app(), app; BodySizeLimitMiddleware (1 MiB, BODY_CAP_PREFIXES)
+  canonical_host.py       # Round 2 R1 (R1-D): CanonicalHostMiddleware — production page requests on the run.app host → 302 to CODE0_PUBLIC_URL
+  origin_guard.py         # 5A stub → 5B: OriginGuardMiddleware (cross-site refusal for /api/, /internal/, non-GET /auth/)
   usertext.py             # Phase 3 (3D): strip_user_tags / USER_TAG_RE — shared by intake, retry API, iterate, worker; 4B: clean_hint / HINT_MIN / HINT_MAX moved here (DB-free for the worker)
   config.py
   logging.py              # REUSED from ontheroad/logging.py (JsonFormatter, RequestLoggingMiddleware minus the request_errors audit)
@@ -419,11 +441,12 @@ src/code0/
     routes.py             # (S0 stub)
     pages.py              # UI polish round 1: asset version (?v=), page render, styled 404/error pages
     static/
-      login.html  index.html  build.html  settings.html (4G)  forbidden.html (4G: /settings 403 page)
+      landing.html        # Round 2 R1 (R1-L): signed-out `/` and `/login` (replaces login.html)
+      index.html  build.html  settings.html (4G)  forbidden.html (4G: /settings 403 page)
       notfound.html  favicon.svg   # UI polish round 1
-      app.css
+      app.css             # R1-L: dark tokens + landing sections
       app.js              # shared: api() with CSRF + 401 redirect, formatting, timers
-      login.js  home.js  build.js  settings.js (4G)
+      login.js  home.js  build.js  settings.js (4G)   # login.js drives landing.html (flags, next, error codes)
   prompts/
     intake.md  intake_repair.md  build.md  resume_after_limit.md  resume_from_checkpoint.md  repair_demo.md
     retry_with_hint.md (3D)  iterate.md (4D)  _rules.md (4D)
@@ -457,6 +480,7 @@ tests/
     test_hint_retry.py    # 3E (real CLI; CODE0_REAL_E2E=1)
     test_iterate.py       # 4G (real CLI; CODE0_REAL_E2E=1)
     test_real_build_iterate.py  # close-out (real CLI; CODE0_REAL_E2E=1): a real build, then one real change request on it
+    test_landing.py       # Round 2 R1 (R1-L): landing at 375/1280, signed-in `/`, keyboard, screenshots ($CODE0_SHOTS_DIR)
 data/                     # gitignored: bucket/, workspaces/, demos/, logs/, tmp/
 ```
 
@@ -477,10 +501,10 @@ spec capability files listed in `spec/capabilities/index.md`.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `CODE0_ENV` | `local` | `local` \| `production` |
+| `CODE0_ENV` | `local` | `local` \| `production`. Round 2 R1: `production` also means **no in-process background loops** (`Settings.in_process_loops`, "Background loops run only on the serving revision") and turns on the canonical-host redirect |
 | `CODE0_HOST` / `CODE0_PORT` | `127.0.0.1` / `8001` | bind |
-| `CODE0_PUBLIC_URL` | `http://localhost:8001` | redirect URI base, build-page links (demo links: `CODE0_DEMOS_URL`, Phase 5) |
-| `CODE0_INTERNAL_URL` | `http://127.0.0.1:${CODE0_PORT}` | what the ask bridge and the worker's finished nudge call (cloud job: the service URL) |
+| `CODE0_PUBLIC_URL` | `http://localhost:8001` | redirect URI base, build-page links (demo links: `CODE0_DEMOS_URL`, Phase 5). Round 2 R1: `https://code0.smalltech.in` in production — the canonical host for pages ("Custom domain and canonical host") |
+| `CODE0_INTERNAL_URL` | `http://127.0.0.1:${CODE0_PORT}` | what the ask bridge and the worker's finished nudge call (cloud job: the service URL). Production: the run.app URL `https://code0-870371939888.us-central1.run.app` — also the audience of the demos and scheduler ID tokens and an allowed origin of the origin guard (R1); it does **not** change with the custom domain |
 | `CODE0_DATABASE_URL` | `postgresql+psycopg://sai@/code0?host=/tmp` | |
 | `CODE0_TEST_DATABASE_URL` | `postgresql+psycopg://sai@/code0_test?host=/tmp` | tests only |
 | `CODE0_SESSION_SECRET` | required in production (≥ 32 chars) **for the web service only** — the build worker (`python -m code0 worker …`) and the migrate job (`alembic …`) declare their process role in code (`code0.config.set_process_role` / `as_process_role`, never from env) and run without it; local generates an ephemeral per-process secret with a warning | signs `code0_login` cookie |
@@ -948,8 +972,12 @@ the local demos port, since cookies ignore ports).
 under `/api/` and `/internal/`, and for non-GET `/auth/` requests, refuse with 403 `forbidden` "This request
 came from another site." (logged `origin_refused`) when **any** of:
 `Sec-Fetch-Site` is `cross-site` or `same-site`; `Origin` is present and is neither code0's own origin
-(from `CODE0_PUBLIC_URL`, plus the request's own scheme+host) nor absent — `Origin: null` is refused; the
-`Referer`'s origin equals the demos origin. Allowed: no `Sec-Fetch-*`/`Origin` headers at all (the worker,
+(from `CODE0_PUBLIC_URL`; Round 2 R1 adds the origin of `CODE0_INTERNAL_URL`, code0's own run.app origin;
+plus the request's own scheme+host — which on Cloud Run is `http://<host>` because uvicorn trusts
+forwarded headers only from 127.0.0.1, so in production this fallback never matches an `https` browser
+`Origin` and the two configured origins are what count) nor absent — `Origin: null` is refused; the
+`Referer`'s origin equals the demos origin. With the custom domain, `same-site` refusals also cover pages on
+other `*.smalltech.in` hosts (e.g. `zer0.smalltech.in`). Allowed: no `Sec-Fetch-*`/`Origin` headers at all (the worker,
 the ask bridge, the demos service, Cloud Scheduler, Zer0's `/mcp` calls, curl), `Sec-Fetch-Site:
 same-origin` and `none` (typed URL / bookmark / Slack link). Top-level navigations to code0's pages (`/`,
 `/b/<id>`, `/settings`, `/login`, `/auth/zer0/callback` from Zer0) are not under these prefixes and keep
@@ -1057,8 +1085,9 @@ All in the demos app's `DemoManager` (`demos/manager.py`), a refactor of the exi
   passed since this process's last nudge and none is running, submit `run_tick(budget_s=5,
   wait_intake=False)` without the hourly part to a one-thread executor and return at once — never awaited,
   never on the request path. It covers the seconds between ticks while people use code0.
-- The in-process loops (dispatcher 2 s, intake 1 s, outbox 5 s) stay: while an instance is warm and has
-  CPU they keep latency low; correctness no longer depends on them.
+- The in-process loops (dispatcher 2 s, intake 1 s, outbox 5 s) run **only locally** (`CODE0_ENV=local`):
+  there they keep latency low; correctness never depends on them. In production they do not start at all
+  (Round 2 R1, next subsection).
 - **M2 — one query for actionable intake builds.** `intake.service.builds_needing_round(now, limit=20)`
   is one `SELECT b.id FROM builds b WHERE b.status = 'intake' AND (intake_lease_until IS NULL OR
   intake_lease_until < :now) AND NOT EXISTS (pending intake card) AND ( EXISTS (error intake card whose
@@ -1071,6 +1100,47 @@ All in the demos app's `DemoManager` (`demos/manager.py`), a refactor of the exi
   `builds.updated_at` and their intake cards' `created_at` / `answered_at`) is older than
   `CODE0_INTAKE_IDLE_DAYS` (7): status `cancelled`, title "Cancelled — nobody continued the intake for 7
   days", pending cards cancelled. Error-card intakes leave this way too.
+
+### Background loops run only on the serving revision (Round 2 R1, slice R1-S)
+
+**Incident (2026-12-06).** After a deploy, a code0 revision that served no traffic still had a live
+instance. Its lifespan had started the dispatcher loop, the intake loop and the outbox loop, and an open
+request on it (a timeline SSE stream holds a request for up to an hour, so request-based CPU stays
+allocated; idle instances also linger before Cloud Run reclaims them) gave those loops CPU. They claimed
+intake rounds with **that revision's** env — a Claude token that had since been replaced and was
+exhausted — so every other round failed. The deploy's revision cleanup (delete every non-serving
+revision, kept in `deploy.sh`) narrows the window but cannot be the guarantee: a cleanup can fail or be
+skipped, a rollback or a manual deploy can leave revisions, and deletion is not instant.
+
+**Why the tick model is the guarantee.** Cloud Run routes requests for the service URL and for a domain
+mapping only to revisions in the traffic split (no `--tag` revision URL is ever created or used). So work
+that runs **only while handling a request** can only run on a serving revision. Phase 5 already made every
+piece of background work available that way: Cloud Scheduler → `POST /internal/tick` (every minute), the
+per-request nudge, the worker's `/finished` call. What was left was the loops themselves.
+
+**Rule.** With `CODE0_ENV=production` (`Settings.in_process_loops` is False — derived from the
+environment, no setting can turn it on) the service process starts no autonomous loop:
+- `builds.routes.start` creates the `Dispatcher` and sets `app.state.dispatcher` (the tick shares its
+  cancel-grace state) but does **not** call `Dispatcher.start()` — no 2 s loop and no boot-time `recover()`
+  (the tick's watchdog finds dead executions through `runner.is_alive` and stale heartbeats within a
+  minute; at boot a new instance knows nothing the watchdog doesn't);
+- `intake.routes.start` registers the build-created hook but starts no `IntakeLoop`; `stop` still shuts the
+  module's executor down (it may exist through `intake.loop.submit`);
+- `notify.routes.start` starts no outbox loop.
+
+Every claim or advance then happens inside a request to this instance: `POST /internal/tick`; the nudge
+(`/api/*`); `POST /internal/builds/{id}/finished` (dispatch-next, bounded sweep); `POST /api/builds` and
+`POST /api/builds/{id}/intake/retry` (that build's round); `POST /api/builds/{id}/questions/{card}/answer`
+on an **intake** card (submits that build's next round — new in R1-S, so answering doesn't wait for the
+next tick); MCP `start_build`; and, when a round moves its build to `queued`, `tick.dispatch_soon()` (new in
+R1-S — a nudge without the 5 s spacing) so the build starts at once. Work submitted while the revision was
+serving may finish after traffic moves (bounded: an intake round by its 420 s lease, a nudge by its 5 s
+budget); nothing new starts. Locally (`CODE0_ENV=local`) the loops run as before — dev and the test suite
+are unchanged, and the in-process demos server keeps its own reaper (the demos app's reaper, local or in
+`code0-demos`, claims no work: it only stops idle demos in its own process).
+
+The `startup` log line carries `background_loops: "in_process" | "requests_only"`. Proof:
+`tests/integration/builds/test_serving_revision_only.py` (spec/roadmap.md → R1 → R1-S).
 
 ### Usage-limit pause = checkpoint and exit (H3)
 
@@ -1202,7 +1272,8 @@ metrics/alerts for stuck builds and a failing outbox are deferred (spec/roadmap.
 
 ### Structure (M10)
 
-Dedupe: `code0/timefmt.py` (`iso()` replaces the three `_iso` helpers; `resume_label()` replaces the
+Dedupe: `code0/timefmt.py` (`iso()` replaces the four `_iso` helpers — `builds/routes.py`,
+`builds/timers.py`, `tenants/service.py`, `worker/session.py`, re-counted at df46054; `resume_label()` replaces the
 copies in `worker/session.py` and `builds/worker_ops.py`), `code0/tokens.py` (`hash_token`, `new_token`
 replace `queue.hash_token` / `auth.sessions.hash_token` / `queue.new_bridge_token`), and the retry hand-over
 exists once (`worker_ops.retry_handover(build)`, delivered in the claim's `WorkerBuild.retry`; the worker
@@ -1223,7 +1294,7 @@ belongs to the UI pass).
   cap + 1 bytes (then replayed). `/apps/` (the demo proxy) is not capped. Phase 4 (4B):
   `BODY_CAP_EXEMPT_PREFIXES = ("/internal/blob/",)` — that route (multi-MB log chunks and bundles)
   enforces its own 2 GiB per-object cap while streaming (spec/api.md); `/mcp` has its own 256 KiB cap.
-- **Logging:** one JSON object per line to stdout: `ts`, `level`, `event`, plus fields. Required events: `request` (method, path, status, latency_ms), `claude_call` (spec/agent.md §10), `highlight`, `limit`, `dispatch` (build_id, action), `demo` (build_id, action, port, ms), `auth` (sub, tenant, decision). Phase 5 (L6): every line logged while a request is handled carries `request_id` (from a valid incoming `X-Request-Id` — 1–64 chars of `[A-Za-z0-9._:-]` — else 16 random hex chars; a contextvar the `JsonFormatter` reads; echoed as the `X-Request-Id` response header) and, when Cloud Run sends `X-Cloud-Trace-Context`, `logging.googleapis.com/trace` = `projects/<CODE0_GCP_PROJECT>/traces/<trace id>` so Cloud Logging groups a request's lines. Work started from a request on another thread (intake rounds, nudge, export) copies the contextvar. The worker's internal-API client sends `X-Request-Id: <build_id>.<run uuid8>.<call n>`, logged on both sides. Phase 5 events: `tick` (counts, ms), `origin_refused` (path, sec_fetch_site, origin host — never the full Referer), `internal_auth` (role, decision; never the token), `demo` actions `queued`, `rate_limited`, `legacy_server`. Never log tokens, cookies, prompts, or raw stream lines.
+- **Logging:** one JSON object per line to stdout: `ts`, `level`, `event`, plus fields. Required events: `request` (method, path, status, latency_ms), `claude_call` (spec/agent.md §10), `highlight`, `limit`, `dispatch` (build_id, action), `demo` (build_id, action, port, ms), `auth` (sub, tenant, decision). Phase 5 (L6): every line logged while a request is handled carries `request_id` (from a valid incoming `X-Request-Id` — 1–64 chars of `[A-Za-z0-9._:-]` — else 16 random hex chars; a contextvar the `JsonFormatter` reads; echoed as the `X-Request-Id` response header) and, when Cloud Run sends `X-Cloud-Trace-Context`, `logging.googleapis.com/trace` = `projects/<CODE0_GCP_PROJECT>/traces/<trace id>` so Cloud Logging groups a request's lines. Work started from a request on another thread (intake rounds, nudge, export) copies the contextvar. The worker's internal-API client sends `X-Request-Id: <build_id>.<run uuid8>.<call n>`, logged on both sides. Phase 5 events: `tick` (counts, ms), `origin_refused` (path, sec_fetch_site, origin host — never the full Referer), `internal_auth` (role, decision; never the token), `demo` actions `queued`, `rate_limited`, `legacy_server`. Round 2 R1: `canonical_redirect` (host, path), and `startup` carries `background_loops` (`in_process` | `requests_only`). Never log tokens, cookies, prompts, or raw stream lines.
 - **Migrations (Phase 5, M9 — expand/contract, binding from `0005` on):** `migrate` runs before the
   service deploy while the previous revision keeps serving, and a rollback runs the previous image on the
   new schema. So a migration may only **expand**: new tables; new columns that are nullable or have a
@@ -1289,6 +1360,10 @@ belongs to the UI pass).
   > bounded tenant-wide Claude-status effect), its tenant's Claude token, the job SA's role-less
   > metadata token, the public internet, and — on Cloud Run, until redeemed — the one-time claim code
   > in the execution's overrides. **PENDING-HUMAN:** the owner accepts that remaining surface.
+- **Custom domain (Round 2 R1).** On `code0.smalltech.in` other `*.smalltech.in` hosts are same-site: the
+  origin guard refuses their API calls (`Sec-Fetch-Site: same-site`), and the accepted cookie-tossing
+  surface is recorded in "Custom domain and canonical host". **Stale revisions:** a revision serving no
+  traffic runs no background work ("Background loops run only on the serving revision").
 - **Demo pages and code0's session (B1, fixed in Phase 5).** Until Phase 5 demos were served on code0's
   own origin; a demo page's script could `fetch('/api/me')` with the viewer's cookie, read the CSRF token
   and act as the viewer (incl. admins) — stripping `code0_session` in the proxy only protected the MVP's
@@ -1305,7 +1380,8 @@ belongs to the UI pass).
 - One image (Python + uv, Node + `@anthropic-ai/claude-code`, git, harness plugin baked in) serves both
   the service (`python -m code0`) and the job (`python -m code0 worker run <id>` via the execution's args
   override; see "Runner on Cloud Run").
-- Scale-to-zero: the in-process loops only have CPU while a request is in flight, so (a) the worker calls
+- Scale-to-zero (Round 2 R1: in production the in-process loops don't start at all — "Background loops
+  run only on the serving revision"; the text below explains why the request-driven paths exist): the in-process loops only have CPU while a request is in flight, so (a) the worker calls
   `POST /internal/builds/<id>/finished` on finish (slice 2B), and (b) from Phase 5 (H4) Cloud Scheduler
   calls the authenticated `POST /internal/tick` every minute (dispatch incl. builds resuming after a
   usage-limit pause, intake deadlines → defaults, the next intake round, the outbox sweep, idle-intake
@@ -1343,7 +1419,9 @@ belongs to the UI pass).
   CLI spawn, and explicitly in intake, the tenant "Test login" check (`credential_check`), the worker after
   any checkpoint / session-snapshot restore (which may replace `~/.claude` / HOME content) and before each
   of its sessions. No DB imports (the worker stays DB-free).
-- **`deploy/deploy.sh`:** dry-run unless `--apply`; `--only <steps>`; steps `apis registry bucket accounts
+- **`deploy/deploy.sh`** (Phase 2–5 form; **Round 2 R1 reduces it to image rollout** — "Infrastructure
+  ownership (Round 2 R1)", "R1 deploy plan"; the IAM, secret-handling and resource steps below are the
+  history of what `product_code0.tf` now imports): dry-run unless `--apply`; `--only <steps>`; steps `apis registry bucket accounts
   secrets database iam image migrate job service verify`; every name overridable by env. Builds with
   Cloud Build (`deploy/cloudbuild.yaml`). Service `code0`: `min-instances 0`, `max-instances 1`,
   concurrency 80, timeout 3600 s, `--allow-unauthenticated`. Job `code0-worker`: tasks 1, `max-retries 0`,
@@ -1424,6 +1502,11 @@ the Phase 4 columns and tables). Phase 5 (M9): `0005_hardening` adds a `BEFORE I
 insert builds again; the expand/contract rule (Conventions → "Migrations") prevents a repeat.
 
 ## Phase 5 deploy plan (`deploy/deploy.sh`; slice 5D writes it — demos, scheduler, job timeout, concurrency; 5E adds the verify probes below and the H3 comment fixes; applying it is PENDING-DEPLOY)
+
+> **Round 2 R1 supersedes the resource-creating parts of this plan:** the APIs, accounts, IAM, scheduler,
+> the demos service's existence and every other resource now come from `smallTechOrg/infra`
+> (`product_code0.tf`, "Infrastructure ownership (Round 2 R1)"), and `deploy.sh` only rolls out the image
+> ("R1 deploy plan"). The resource list, flags, verify probes and costs below remain the design record.
 
 **Image ordering (H3).** The job's `--task-timeout 23400s` is only safe in an image that contains 5F
 (pause = checkpoint and exit): before 5F a usage-limit pause still sleeps inside the job execution and
@@ -1536,3 +1619,163 @@ code0-tick` (a Phase 4 image answers 404 to `/internal/tick`, harmless but noisy
 | Cloud Scheduler `code0-tick` | **$0** (first 3 jobs per billing account free; else $0.10 / job / month) | $0 – $0.10 |
 | `code0` wake-ups by the tick | ≈ 43 200 × ~0.3 s × (1 vCPU × $0.000024 + 2 GiB × $0.0000025) ≈ **$0.40** + $0.02 requests | same |
 | Job `code0-worker` | unchanged per build-hour; **less** for builds that hit a usage limit (no paused hours billed) | — |
+
+## Custom domain and canonical host (Round 2 R1, slice R1-D)
+
+- **Domain:** `code0.smalltech.in` → Cloud Run domain mapping (Terraform, `product_code0.tf`) on service
+  `code0`, Google-managed certificate; DNS `CNAME code0 → ghs.googlehosted.com.` at GoDaddy (live). The
+  service keeps its run.app URL: the worker, the ask bridge, Cloud Scheduler (`uri` and OIDC `audience`),
+  the demos service's ID-token audience and `CODE0_INTERNAL_URL` all stay on
+  `https://code0-870371939888.us-central1.run.app`, so the domain change touches no service-to-service path.
+- **`CODE0_PUBLIC_URL=https://code0.smalltech.in`** (deploy env): the OIDC `redirect_uri`
+  (`/auth/zer0/callback`, already registered on the Zer0 client `code0`), build links in notifications and
+  MCP results, and the origin guard's own origin.
+- **Canonical host** (`canonical_host.CanonicalHostMiddleware`, pure ASGI, between the request log and the
+  origin guard; **production only**): a `GET`/`HEAD` whose `Host` (lower-cased, port ignored) differs from
+  `CODE0_PUBLIC_URL`'s host and whose path is **not** under `/api/`, `/internal/`, `/mcp`, `/health`,
+  `/healthz`, `/static/`, `/apps/`, `/favicon.ico`, `/auth/zer0/callback` → **302** to `CODE0_PUBLIC_URL` +
+  the raw path + the query, `Cache-Control: no-store`; logged `canonical_redirect` (host, path). Everything
+  else passes untouched — machine callers and `/apps/*` (whose 307 goes straight to the demos origin) keep
+  working on the run.app host. > **Assumed:** 302 rather than 301/308 so browsers cache nothing
+  permanently and the domain can be rolled back; the callback is exempt so a sign-in begun on the run.app
+  host before the switch finishes there (its `code0_login` cookie is host-only).
+- **Sessions:** `code0_session` stays host-only (no `Domain`), `SameSite=Lax`, `Secure`; a session made on
+  the run.app host is not valid on the custom domain, so people sign in once more after the switch.
+  > **Assumed:** cookie tossing from another `*.smalltech.in` host (a cookie set with
+  > `Domain=smalltech.in` reaches code0) is accepted: every `smalltech.in` host is run by smallTech, a
+  > tossed cookie cannot be read back by its setter, and the CSRF token lives in the server-side session,
+  > not a cookie. Renaming the cookies to the `__Host-` prefix (which forbids `Domain`) would sign everyone
+  > out and touch every auth test; revisit if a third party ever hosts content on a `smalltech.in`
+  > subdomain.
+- **Demos** stay on `https://code0-demos-870371939888.us-central1.run.app`: `run.app` is on the Public
+  Suffix List, so the demos origin is cross-site to `code0.smalltech.in` (as it was to the run.app host);
+  the config check (`CODE0_DEMOS_URL` must not share an origin with `CODE0_PUBLIC_URL`) still holds.
+
+## Infrastructure ownership (Round 2 R1, slices R1-T and R1-D)
+
+| What | Owned by |
+|---|---|
+| Existence, ingress, labels, `allUsers` invoker bindings, domain mapping of services `code0`, `code0-demos` | `smallTechOrg/infra` `gcp/ai-agent-boilerplate0/product_code0.tf` |
+| Jobs `code0-worker`, `code0-migrate` (existence, job-level IAM) | same |
+| Bucket `code0-builds-ai-agent-boilerplate0`, Artifact Registry repo `code0` | same |
+| Service accounts `code0-run`, `code0-worker`, `code0-demos`, `code0-scheduler` and every resource-level IAM binding of code0 | same |
+| Secret **containers** `code0-*` (never versions) | same |
+| Cloud Scheduler job `code0-tick` | same |
+| Database `code0` and user `code0` on `ai-agent-db` | `platform_sql.tf` (convention) |
+| APIs | `platform_apis.tf` (already lists Run, Scheduler, Secret Manager, …) |
+| **Revisions**: image, env, secrets mounts, CPU/memory, scaling, concurrency, timeouts, SA, VPC egress of the two services and the two jobs; executing the migrate job | `deploy/deploy.sh` (Terraform ignores `template`, `scaling`, `traffic`, `client*`) |
+| Secret **values** (Claude token, DB password + URL, session secret, Zer0 client secret, MCP bearer, GitHub token, tenant tokens) | humans (and code0's own Settings page for tenant tokens), never Terraform state |
+
+> **Assumed:** a GitHub Actions deploy through Workload Identity Federation is **out of R1**: it needs a
+> WIF provider for `smallTechOrg/code0` and membership in the `zer0` deployer group in
+> `platform_deployers.tf` (run.admin on two services and two jobs, actAs on three SAs, Cloud Build submit,
+> `secretmanager.viewer` on `code0-*`, `compute.networkUser` on the default subnet) — a separate infra
+> change with no user value in R1. `deploy.sh`'s rollout commands are exactly what such a workflow would
+> run.
+
+## R1 deploy plan (`deploy/deploy.sh`; slice R1-D writes it; applying it is PENDING-DEPLOY after the infra PR is merged)
+
+Steps: `image migrate job demos service verify` (dry run by default; `--only <steps>`; every name
+overridable by env as today). Removed steps (`apis registry bucket accounts secrets database iam
+scheduler`) → exit 2 pointing at `product_code0.tf`. `--apply` checks each target exists (read-only
+`describe`) before touching it and never creates one. The dry run prints exactly (other flags as today):
+
+```sh
+# step image
+gcloud builds submit --project ai-agent-boilerplate0 --region us-central1 --config deploy/cloudbuild.yaml --substitutions _IMAGE=<IMAGE> .
+# step migrate
+gcloud run jobs update code0-migrate --image <IMAGE> --project ai-agent-boilerplate0 --region us-central1 \
+  --service-account code0-run@ai-agent-boilerplate0.iam.gserviceaccount.com --command alembic --args upgrade,head \
+  --tasks 1 --max-retries 0 --task-timeout 600s --cpu 1 --memory 1Gi \
+  --network default --subnet default --vpc-egress private-ranges-only \
+  --set-env-vars CODE0_ENV=production --set-secrets CODE0_DATABASE_URL=code0-database-url:latest
+gcloud run jobs execute code0-migrate --project ai-agent-boilerplate0 --region us-central1 --wait
+# step job
+gcloud run jobs update code0-worker --image <IMAGE> --project ai-agent-boilerplate0 --region us-central1 \
+  --service-account code0-worker@ai-agent-boilerplate0.iam.gserviceaccount.com --tasks 1 --max-retries 0 \
+  --task-timeout 23400s --cpu 2 --memory 4Gi --execution-environment gen2 --clear-network \
+  --set-env-vars CODE0_ENV=production,CODE0_STORAGE=service,CODE0_INTERNAL_URL=https://code0-870371939888.us-central1.run.app,CODE0_LOG_LEVEL=INFO \
+  --clear-secrets
+# step demos
+gcloud run services update code0-demos --image <IMAGE> --project ai-agent-boilerplate0 --region us-central1 \
+  --service-account code0-demos@ai-agent-boilerplate0.iam.gserviceaccount.com --args demos --port 8080 \
+  --cpu 2 --memory 4Gi --min-instances 0 --max-instances 1 --concurrency 200 --timeout 3600 \
+  --execution-environment gen2 --cpu-boost --clear-network --clear-secrets \
+  --set-env-vars CODE0_ENV=production,CODE0_INTERNAL_URL=https://code0-870371939888.us-central1.run.app,CODE0_DEMOS_URL=https://code0-demos-870371939888.us-central1.run.app,CODE0_DEMO_MAX_RUNNING=3,CODE0_DEMO_IDLE_MIN=15,CODE0_DEMO_FIRST_HITS_PER_MIN=6,CODE0_DEMO_MAX_QUEUED=12,CODE0_LOG_LEVEL=INFO
+# step service (env = today's service env with CODE0_PUBLIC_URL=https://code0.smalltech.in; secrets as today,
+#   CODE0_GITHUB_TOKEN only once code0-github-token has a version)
+gcloud run services update code0 --image <IMAGE> --project ai-agent-boilerplate0 --region us-central1 \
+  --service-account code0-run@ai-agent-boilerplate0.iam.gserviceaccount.com --port 8080 --cpu 1 --memory 2Gi \
+  --min-instances 0 --max-instances 1 --concurrency 250 --timeout 3600 --execution-environment gen2 --cpu-boost \
+  --network default --subnet default --vpc-egress private-ranges-only \
+  --set-env-vars CODE0_ENV=production,…,CODE0_PUBLIC_URL=https://code0.smalltech.in,CODE0_INTERNAL_URL=https://code0-870371939888.us-central1.run.app,… \
+  --set-secrets CLAUDE_CODE_OAUTH_TOKEN=code0-claude-oauth-token:latest,…
+# then delete every revision of code0 except the serving one (old instances keep running loops)
+# step verify (read-only): the Phase 5 + B3 checks, plus
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' https://code0-870371939888.us-central1.run.app/login   # 302 https://code0.smalltech.in/login (fail closed)
+curl -fsS https://code0.smalltech.in/health                                                                       # warn only (certificate may still be issuing)
+gcloud beta run domain-mappings describe --domain code0.smalltech.in --project ai-agent-boilerplate0 --region us-central1 --format='value(status.conditions)'   # warn only unless Ready
+```
+
+**Order on the live deployment** (PENDING): merge the infra PR (CI applies) → `deploy/deploy.sh --apply`
+(all six steps, from the R1 commit; it contains 5F, so the 23 400 s job timeout is safe) → the deployed
+e2e. **Rollback:** `IMAGE_TAG=<previous> deploy/deploy.sh --apply --only job,demos,service` (a pre-Phase-5
+image also needs `JOB_TIMEOUT_S=86400` and ignores the new env); `PUBLIC_URL=<run.app URL>` with
+`--only service` makes the run.app URL canonical again (page requests on the custom domain then redirect
+there; the Zer0 client must still list the run.app callback); Terraform-owned resources are rolled back
+by reverting the infra PR.
+
+## Round 2 design seams (R2–R4; detailed contracts come with each phase's spec pass)
+
+**R2 — multi-tenant (SMA-252).**
+- *Tenant source:* `auth/oidc.py` takes `tenant` from the verified ID token (claim present, a slug
+  `^[a-z0-9][a-z0-9-]{0,40}$`); the authorize request drops `tenant=`; `CODE0_ZER0_TENANT` becomes the
+  **owner tenant** only. Users are already keyed (`tenant`, `sub`); sessions already carry the tenant;
+  `builds.tenant`, `claude_status.tenant`, `tenant_settings.tenant` exist — R2 is mostly an isolation audit,
+  not a schema change.
+- *Isolation:* one helper (`auth.scope.require_same_tenant(user, row)`) used by every route that loads a
+  row by id (builds, cards, events/SSE, retry, iterate, export, download, notify toggle, settings), MCP
+  tools (tenant from `X-Zer0-Identity`), and list queries (`WHERE tenant = :t`); internal routes stay keyed
+  by the per-build token; demos stay public by link (the demos endpoint never returns tenant data).
+- *Claude login policy* (`claude/policy.py`, the seam for a later rate limit or Zer0-hosted Claude setup):
+  ```python
+  @dataclass(frozen=True)
+  class LoginDecision: source: Literal["tenant", "owner", "none"]; pool: str; allowed: bool; reason: str | None
+  class ClaudeLoginPolicy(Protocol):
+      def decide(self, tenant: str, kind: Literal["intake", "build", "iterate", "retry", "mcp", "check"]) -> LoginDecision: ...
+  class OwnerFallbackPolicy:   # R2 default: tenant's own login, else the owner login, uncapped (pool "owner")
+  ```
+  Called where `require_claude_login` and `TenantCredentialProvider` are called today (create build,
+  intake rounds, claim, iterate, retry, MCP `start_build`, "Test login"). `pool` is the slot and
+  Claude-status key: `tenant:<t>` for a tenant's own login, `owner` for everyone on the owner login — so
+  "one build at a time" is per Claude login and the owner login's usage-limit state is shared by every
+  tenant using it. A future `RateLimitedOwnerPolicy` (per-tenant quota on the owner pool) or
+  `Zer0HostedPolicy` (credentials fetched from Zer0) replaces the default without touching callers.
+- *Secrets for new tenants:* `SecretManagerStore` creates `code0-claude-token-<tenant>` on first save;
+  infra grants `code0-run` `secretmanager.secrets.create` under an IAM condition on that name prefix.
+
+**R3 — GitHub via Zer0 (SMA-250).**
+- *Borrowed token* (`github/borrow.py`): `Zer0TokenExchange.token(tenant, sub, scopes, repo=None) ->
+  BorrowedToken(token, expires_at, scopes)` — zer0 `spec/identity.md` C.1/C.5 exchange with
+  `audience=github`, signed with code0's Zer0 client credentials; cached until shortly before expiry, never
+  logged, never stored. The existing `GitHubClient` protocol gains `list_repos`, `create_branch_ref`,
+  `open_pull_request`, `update_pull_request`, `check_runs`, `deployments`; `push_env()` stays the only way a
+  token reaches git (service-side only).
+- *Repo change* (new capability file at R3's spec pass): a `repo_changes` row (tenant, repo, base sha,
+  branch `code0/<id>`, request, plan, status `planning → awaiting_approval → working → testing → pr_draft |
+  pr_open | failed | cancelled`, test command + result, PR URL, screenshot keys). The service clones the
+  repo into `builds/<id>/base.bundle` (the Phase 4 revision path), a worker execution writes the PLAN (read-
+  only session), an editor approves it (a question card of kind `plan`), a second execution works on the
+  branch and runs the detected tests, and the service pushes `code0/<id>` from the worker's bundle and opens
+  the PR — refusing any ref other than `refs/heads/code0/<id>`. No `/apps` demo, no cloud resources.
+- *Export:* `export/service.py` takes the token from `Zer0TokenExchange` and the org from the tenant's
+  GitHub connection; `CODE0_GITHUB_TOKEN` stays only as the local/test path.
+
+**R4 — Zer0 MCP (SMA-251).** New tools in `zer0/tools.py` on the same identity verification:
+`start_repo_change(repo, request)` (editor; returns the change id and its code0 link; approval in the UI or
+`approve_repo_change(change_id)` after a Zer0 confirm), `get_status(id)` for builds and changes (links:
+build page, demo, PR), `ask_code(repo, question)` (viewer; runs as a short worker execution of kind `ask`
+with read-only tools and a borrowed `github:read` token used by the service to fetch the repo; the tool
+answers within its time budget or returns an id to poll). Registration: `MCP_AGENTS +=
+code0|https://code0.smalltech.in/mcp` and the bearer pair (`code0-mcp-token` = `zer0-mcp-token-code0`);
+Zer0's routing and fallback to `tools0 github_*` live in Zer0.

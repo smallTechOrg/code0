@@ -1,8 +1,8 @@
 # UI — code0
 
-A friendly, calm web app for non-engineers and engineers alike. Desktop-first, works on a phone. Light
-theme, one accent colour, generous spacing, plain words ("We're writing the spec", not "spawned
-spec-writer"). Every not-yet-functional control is visible but disabled and carries a grey chip
+A friendly, calm web app for non-engineers and engineers alike. Desktop-first, works on a phone. Dark
+theme (Round 2 R1; light until then), one accent colour, generous spacing, plain words ("We're writing
+the spec", not "spawned spec-writer"). Every not-yet-functional control is visible but disabled and carries a grey chip
 **"Coming in a later phase"** (class `stub`, `aria-disabled="true"`) so a stub is never mistaken for a bug.
 Viewers see the same pages with answer/cancel/start controls hidden and a small "View only" badge.
 
@@ -12,12 +12,63 @@ All interactive elements carry `data-testid` attributes named below (used by the
 components (button, badge, card, chip, form, disclosure) → pages, built on tokens in `:root`: font
 sizes `--fs-xs .75rem`, `--fs-sm .875rem`, `--fs-md 1rem`, `--fs-lg 1.15rem`, `--fs-xl 1.5rem`;
 spacing `--s1 .25rem` … `--s6 2rem`; every colour is a token (no hard-coded colours below `:root`).
-Contrast meets WCAG AA: `--green #17733f` on `--green-bg` (≥ 4.5:1), form-field borders
+Contrast meets WCAG AA (the light values below are the pre-R1 history; Round 2 R1 replaced them — "Dark
+theme" below): `--green #17733f` on `--green-bg` (≥ 4.5:1), form-field borders
 `--field-line #8c9196` (≥ 3:1), a visible focus ring on every control (`:focus-visible` → 2px solid
-`--accent`, offset 2px). `<meta name="color-scheme" content="light">` and `<meta name="theme-color"
-content="#3b5bdb">` on every page; favicon `static/favicon.svg` (also served at `/favicon.ico`).
+`--accent`, offset 2px). Until R1: `<meta name="color-scheme" content="light">` and `<meta name="theme-color"
+content="#3b5bdb">` on every page. Favicon `static/favicon.svg` (also served at `/favicon.ico`).
 Every page starts with a "Skip to content" link (`skip-link`). Motion honours
 `prefers-reduced-motion` (no pulse, no smooth scrolling).
+
+**Dark theme (Round 2 R1, slice R1-L).** > **Assumed:** the whole app goes dark, not only the landing
+page — every colour is already a `:root` token, so it is a token swap and one consistent visual family.
+`:root { color-scheme: dark; … }`; every page (`landing.html`, `index.html`, `build.html`,
+`settings.html`, `forbidden.html`, `notfound.html`, the error shell in `web/pages.py`) carries
+`<meta name="color-scheme" content="dark">` and `<meta name="theme-color" content="#1c1b18">`. No light
+variant and no theme switch. Token values (the starting point; the binding rule is the contrast list after
+the table — the builder may adjust a value to meet it):
+
+| Token | Dark value | Role |
+|---|---|---|
+| `--bg` | `#1c1b18` | page ground (smallTech "Terminal Ink") |
+| `--card`, `--white` | `#262520` | cards, fields, popovers (`--white` stops meaning white: any use of it as text on the accent moves to `--accent-ink`) |
+| `--soft` | `#2e2d28` | subtle panels, disclosure bodies |
+| `--ink` | `#f5f1ee` | body text ("Readme") |
+| `--muted` | `#b5b3af` | secondary text |
+| `--line` | `#4f4d4a` | decorative borders, rules |
+| `--field-line` | `#8f8d89` | form-field borders |
+| `--accent` / `--accent-ink` / `--accent-bg` | `#d68a2e` / `#1c1b18` / `#3a2e1e` | buttons, links, focus ring ("Gold Master"; hover `#e09a45`) / text on the accent / accent tint |
+| `--green` / `--green-bg` | `#7bc47f` / `#1e3324` | "Demo ready", "Tests passed" |
+| `--amber` / `--amber-dot` / `--amber-bg` / `--amber-line` / `--amber-soft` | `#f2b24c` / `#e8a33a` / `#3a2c14` / `#7a5a24` / `#2a2418` | needs-you, paused |
+| `--red` / `--red-bg` / `--red-line` / `--red-soft` | `#f28b82` / `#3b1f1c` / `#7a3a33` / `#2a1d1b` | failed, errors |
+| `--purple` / `--purple-bg` | `#c9a3f0` / `#2e2240` | revision chip |
+| `--grey-bg` | `#34332e` | neutral badges |
+| `--tail-bg` / `--tail-ink` | `#121110` / `#e6e6e6` | output tail |
+| `--shadow` | `0 6px 24px rgba(0, 0, 0, .45)` | |
+
+Contrast rules (the green badge, field border, focus ring and amber dot are asserted by `test_ui_fake.py`,
+the landing's text and CTA by `test_landing.py`; R1-L checks the remaining pairs with the same contrast
+helper and lists the measured ratios in its report): text on `--bg`, `--card` and `--soft`
+— `--ink` and `--muted` ≥ 4.5:1; every badge's text on its background (green, amber, red, purple, grey,
+accent) ≥ 4.5:1; `--accent-ink` on `--accent` ≥ 4.5:1; `--field-line` on `--card` ≥ 3:1; the focus ring
+(`--accent`) on `--bg` and `--card` ≥ 3:1; the needs-you dot stays amber, not red (`r > g > b`,
+`0.45 ≤ g/r ≤ 0.75`, `r ≥ 150`).
+
+**Shared with zer0.smalltech.in (the visual family), without copying its branding.** Read-only sources:
+the live site (`curl`) and `/Users/sai/workspace/code/zer0/web/code/src/app/globals.css` +
+`components/zer0/zer0Home.tsx`. Shared traits: the smallTech brand palette above (Terminal Ink ground,
+Readme text, Gold Master accent, ink-line borders); typography — a geometric sans (`font-family:
+"Montserrat", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`; > **Assumed:**
+no web-font download: Montserrat is used only where installed, so the page makes no third-party
+request), headings 700 with tight tracking (display `h1` 40px on phones → 56px from 960 px, line-height
+1.1, letter-spacing −0.02em; section `h2` 28px → 36px), eyebrow labels 13px uppercase 600 with
+letter-spacing .18em in `--muted`, body 16–17px with line-height 1.6; layout rhythm — one centred column
+max 1200 px with side padding `max(16px, 4%)`, sections 64 px apart (40 px on phones), 16 px-radius panels
+with 1 px `--line` borders, 6 px-radius buttons in weight 600; the product-line wordmark pattern — the
+product's own name with its `0` in the accent colour (`code<span class="zero">0</span>`). **Not shared:**
+the Zer0 wordmark, any logo file (`logo*.svg`), copy, the chat widget (`embed.js`), analytics scripts,
+the "Talk to us" CTA. code0 never presents itself as Zer0: "Zer0" appears only in "Sign in with Zer0",
+the "You'll sign in with your Zer0 account." line and the footer's "One of the agents of the Zer0 line".
 
 **Phone layout (≤ 600 px; tested at 375×800).** No page scrolls sideways
 (`documentElement.scrollWidth ≤ innerWidth`); primary controls (buttons, links styled as buttons,
@@ -49,14 +100,57 @@ only together with its coverage in `tests/e2e/test_ui_fake.py`. **After Phase 4 
 remain:** no page shows a "Coming in a later phase" chip (the `stub` styles are kept but unused). The
 stub descriptions below are the Phase 1–3 history.
 
-## Screen 1 — Sign in (`/login`)
-- code0 logo + one line: "smallTech's build agent — describe an idea, get a working demo."
-- Button **Sign in with Google** (`signin-zer0`) → `/auth/zer0/start`. If Zer0 sign-in is not configured: text "Sign-in isn't set up on this code0 yet. Ask the code0 owner." instead.
-- When dev login is enabled: a bordered box labelled **"DEV SIGN-IN — local only"** (`dev-login-form`) with email, name, role select (viewer/editor/admin), submit.
-- Error variant: plain reason from the callback ("You don't have access to code0 in smalltech. Ask a Zer0 admin.").
-  Known `?error=` codes only: `signin_failed` "Sign-in didn't complete. Please try again.",
-  `session_expired` "Your session ended. Please sign in again.", `not_allowed` "You don't have access
-  to code0. Ask a Zer0 admin to add you."; any other value shows nothing.
+## Screen 1 — Landing and sign-in (signed-out `/`, and `/login`; Round 2 R1, slice R1-L)
+
+Until R1 this was a small sign-in card at `/login` ("smallTech's build agent — describe an idea, get a
+working demo." + **Sign in with Google**). From R1 one page, `static/landing.html`, is both the public
+product page and the sign-in page: signed-out `GET /` answers it with 200 (no redirect) and `GET /login`
+answers the same page (deep links, `?next=`, `?error=`). Signed in, `/` is the app (Screen 2), unchanged
+apart from the dark theme. Dark only. `<title>code0 — describe an idea, get a working app</title>`;
+`<body class="landing" data-testid="landing" data-zer0="0|1" data-dev="0|1">` (flags set by the server
+as before). Copy is exact (tests assert the quoted strings):
+
+1. **Skip link** (`skip-link`) "Skip to content" → `#main`.
+2. **Header** — the wordmark `code0` with its `0` in the accent (`wordmark`, `aria-label="code0"`), and
+   on the right a secondary link **Sign in** (`header-signin`, → the same href as the main CTA) shown only
+   when Zer0 is configured.
+3. **Hero** (`landing-hero`, inside `<main id="main" tabindex="-1">`) — eyebrow "smallTech's build agent";
+   `<h1>` **"Describe an idea. Get a working app."**; lead (`landing-lead`) "code0 asks a few quick
+   questions, builds the app by itself and gives you a live demo link — usually in about 20 minutes. No
+   terminal, no setup."
+4. **Sign-in block** (`signin`) — primary button **Sign in with Zer0** (`signin-zer0`) →
+   `/auth/zer0/start`, plus `?next=<path>` when the page has a safe `next` (path-only, starts with a
+   single `/`); under it the muted line "You'll sign in with your Zer0 account." When Zer0 sign-in is not
+   configured: no button, the text "Sign-in isn't set up on this code0 yet. Ask the code0 owner."
+   (`signin-not-configured`). The error banner (`login-error`, `role=alert`) shows only for the known
+   `?error=` codes: `signin_failed` "Sign-in didn't complete. Please try again.", `session_expired` "Your
+   session ended. Please sign in again.", `not_allowed` "You don't have access to code0. Ask a Zer0 admin
+   to add you."; any other value shows nothing. When dev login is enabled: the bordered box **"DEV SIGN-IN
+   — local only"** (`dev-login-form`, fields `dev-email`, `dev-name`, `dev-role`, hidden `dev-next`,
+   submit `dev-submit`) — unchanged, below the button.
+5. **Example panel** (`landing-example`, a Terminal-Ink panel, `<ol aria-label="An example build">`,
+   static, no animation) — five rows, each a status dot + text: "3 rounds of questions answered", "Plan
+   written", "Building part 1 of 3", "Tests passed (12)", "Demo ready — open the link". At ≥ 960 px it sits
+   right of the hero text (two columns); on phones it follows the sign-in block.
+6. **How it works** (`how-it-works`, `<h2>` "How it works", `<ol>` of four `how-step`):
+   1. **Describe your idea** — "A sentence or two is enough: who it's for and what it should do."
+   2. **Answer a few questions** — "code0 asks short multiple-choice questions so it builds what you
+      mean. Short on time? Let code0 decide."
+   3. **code0 builds it** — "It plans, writes and tests the app on its own. You see the milestones, not the
+      noise — and it asks you if it gets stuck."
+   4. **Open your demo** — "Share the live link with your team. Ask for a change and get a new version of
+      the same app."
+7. **Coming next** (`coming-next`, eyebrow "Coming next", dashed-border panel) — `<h3>` "Change an app you
+   already have" + "Pick one of your team's GitHub repositories, describe the change and approve code0's
+   plan — you get a pull request to review. code0 never merges on its own."
+8. **Footer** (`landing-footer`) — "One of the agents of the Zer0 line, made by
+   [smallTech](https://smalltech.in)." (`rel="noopener"`). No copyright line, no other links.
+
+Layout and a11y: the design-system rules above (dark tokens, shared Zer0-family traits, 375 px without
+horizontal scroll, every control ≥ 44 px, visible 2px focus ring, one `<h1>`, landmarks `header`, `main`,
+`footer`, WCAG AA contrast); nothing animates. The page loads only `app.css` and `login.js` (no new JS
+file): `login.js` keeps its job — read the flags, show/hide the CTA, the not-configured line and the dev
+form, carry `next` into the CTA href and `dev-next`, and show known error codes.
 
 ## Screen 2 — Home (`/`)
 Header: logo, **Claude status pill** (`claude-status`, a button): green "Claude ready" / amber "Near usage

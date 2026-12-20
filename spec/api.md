@@ -31,7 +31,7 @@ outside these prefixes and caps its own body at 256 KiB.
 
 | Method | Path | Auth | Behaviour |
 |---|---|---|---|
-| GET | `/login` | public | login page (served by 1F): "Sign in with Google" (Zer0) and, when enabled, "Dev sign-in" |
+| GET | `/login` | public | sign-in page (served by 1F): "Sign in with Google" (Zer0) and, when enabled, "Dev sign-in". Round 2 R1: renders the landing page (same as signed-out `/`, "Sign in with Zer0"), honouring `?next=` (path-only) and the known `?error=` codes |
 | GET | `/auth/zer0/start?next=/path` | public | builds state, nonce, PKCE verifier; stores them in a signed, HttpOnly, 10-min cookie `code0_login`; 302 to Zer0 `authorization_endpoint` with `tenant=CODE0_ZER0_TENANT` |
 | GET | `/auth/zer0/callback?code&state` | public | verifies state cookie, exchanges code (client_secret_basic), verifies ID token (spec/capabilities/sign-in.md), upserts user, creates session, sets `code0_session` (HttpOnly, SameSite=Lax, Secure unless local; Phase 5: 12 h lifetime), 302 to `next` (path-only) or `/`. Error → 403 HTML page with plain reason |
 | GET | `/auth/dev` | public, only if dev login enabled (else 404) | dev form: email, name, role |
@@ -196,7 +196,14 @@ else → 401 `unauthenticated` ("Not allowed."), never saying which check failed
 `same-site`, or `Origin` is present and not code0's own origin (`Origin: null` included), or the
 `Referer`'s origin is the demos origin. Requests without `Sec-Fetch-*` / `Origin` (servers, the worker,
 Cloud Scheduler, Zer0, curl) and `Sec-Fetch-Site: same-origin` / `none` pass. HTML pages, `/static/*`,
-`/health`, `/mcp` are not guarded (`/mcp` has its own bearer).
+`/health`, `/mcp` are not guarded (`/mcp` has its own bearer). Round 2 R1: "code0's own origin" is the
+origin of `CODE0_PUBLIC_URL` (`https://code0.smalltech.in` in production) **or** of `CODE0_INTERNAL_URL`
+(the run.app URL).
+
+**Canonical host** (Round 2 R1, `CanonicalHostMiddleware`, production only): a `GET`/`HEAD` on a host other
+than `CODE0_PUBLIC_URL`'s, to a path not under `/api/`, `/internal/`, `/mcp`, `/health`, `/healthz`,
+`/static/`, `/apps/`, `/favicon.ico`, `/auth/zer0/callback` → **302** `Location: <CODE0_PUBLIC_URL><path>[?<query>]`,
+`Cache-Control: no-store`. Nothing else is redirected; every API and internal route answers on both hosts.
 
 ## Outbound contracts (code0 → other systems)
 
@@ -284,8 +291,8 @@ never serves demo content.
 
 | Path | Auth | Page |
 |---|---|---|
-| `/login` | public | sign-in |
-| `/` | viewer (else 302 `/login`) | home: idea form, Claude status pill, builds list |
+| `/login` | public | sign-in (Round 2 R1: the landing page, spec/ui.md → "Screen 1 — Landing and sign-in") |
+| `/` | viewer → home: idea form, Claude status pill, builds list. Signed out: until Round 2 R1 302 `/login`; **from R1 200 with the landing page** (`no-store`) | home / landing |
 | `/b/{id}` | viewer | build page |
 | `/settings` | admin (else 403 page) | tenant settings: Claude login (Phase 4, 4G) |
 | `/static/*` | public | CSS/JS |

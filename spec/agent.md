@@ -919,3 +919,24 @@ whether the worker, the dispatcher or the watchdog recorded it), for builds with
 Recipient: the build creator's `users.sub` in the build's tenant. One notification per triggering
 event (`(build_id, event_seq)` unique). The `Notifier` is chosen by `CODE0_NOTIFIER`
 (spec/architecture.md → "Notifications").
+
+## 12. Round 2 — AI-native lens per phase
+
+- **R1 — no new AI capability.** The landing page is static copy; R1-S changes *when* intake rounds and
+  builds are started in production (only inside requests: tick, nudge, answer, `/finished`), not how the
+  agent works — prompts, call kinds, models (Sonnet 5.5, low effort) and the build loop are unchanged.
+- **R2 — no new AI capability.** The Claude login a call runs on is chosen by `ClaudeLoginPolicy`
+  (spec/architecture.md → "Round 2 design seams"); every call kind keeps its prompt and argv.
+- **R3 — repo change → PR (to be detailed at R3's spec pass).** Pattern: **plan-and-execute with a human
+  approval gate** (catalogue: planner/executor + human-in-the-loop), on the existing harness-driven worker
+  session and its B3 isolation. Two worker sessions per change: (1) *plan* — read-only tools over the cloned
+  repo, output a structured PLAN (files to touch, approach, risks, the detected test command, for UI changes
+  a design mock), validated like `IntakeReply` with one repair round; (2) *execute* — after an editor
+  approves, the session works on `code0/<id>` with the approved plan inside `<user_text>`, runs the repo's
+  own tests, and ends with `CODE0_DONE`; the service decides draft vs ready from the test result. The
+  repo's content is untrusted input (prompt-injection boundary as in §4.4/M3), and the session never holds
+  a GitHub token (the service pushes).
+- **R4 — `ask_code` (to be detailed at R4's spec pass).** Pattern: **read-only retrieval-augmented Q&A**
+  with the CLI's own Read/Grep/Glob tools over a fresh clone in a short worker execution (kind `ask`, no
+  Bash, no write tools, no secrets), answer length-capped and quoted with file paths. Routing of code tasks
+  to code0 and the fallback to `tools0 github_*` is Zer0's agent logic, not code0's.

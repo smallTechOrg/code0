@@ -6,7 +6,7 @@ Signs a person in through Zer0 (OIDC authorization code + PKCE, client `code0`) 
 ## Inputs
 | Input | Type | Source | Required |
 |---|---|---|---|
-| Click "Sign in with Google" | browser action | login page | yes (production) |
+| Click "Sign in with Google" (Round 2 R1: "Sign in with Zer0") | browser action | login page (R1: the landing page at signed-out `/` and `/login`) | yes (production) |
 | Authorization `code` + `state` | query params | Zer0 redirect to `/auth/zer0/callback` | yes (production) |
 | ID token | signed JWT (RS256) | Zer0 token endpoint | yes (production) |
 | Dev login email, name, role | form | `/auth/dev` (only when dev login is enabled and environment is local) | yes (dev only) |
@@ -38,6 +38,9 @@ Signs a person in through Zer0 (OIDC authorization code + PKCE, client `code0`) 
 - Tokens are never logged; log `sub`, `tenant`, `decision`.
 - State-changing requests from the browser carry the session's CSRF token in header `X-CSRF-Token`.
 - Demo paths `/apps/*` and `/healthz` need no session (Phase 5: `/apps/*` on code0's origin only redirects to the demos origin).
+- (Round 2 R1) A signed-out visitor at `/` gets the public landing page (no redirect); `/login` shows the same page and keeps `?next=` (path-only) and the known `?error=` codes. Deep links (`/b/<id>`, `/settings`) still send a signed-out visitor to `/login?next=<path>`.
+- (Round 2 R1) In production code0's address is `CODE0_PUBLIC_URL` = `https://code0.smalltech.in`: the OIDC `redirect_uri` is always `<CODE0_PUBLIC_URL>/auth/zer0/callback`; a page opened on any other host (the run.app URL) is redirected there; the session cookie is host-only, so a session from the run.app host does not carry over (one more sign-in).
+- (Round 2 R2, to be detailed) The tenant comes from the ID token; the single-tenant check goes.
 
 ## Success Criteria
 - [ ] Against a fake issuer (local RSA key, served discovery + JWKS): a valid flow creates a user + session and redirects to `/`.
@@ -46,3 +49,5 @@ Signs a person in through Zer0 (OIDC authorization code + PKCE, client `code0`) 
 - [ ] The PKCE `code_verifier` sent to the token endpoint hashes (S256) to the `code_challenge` sent to authorize.
 - [ ] A `viewer` session gets 403 `forbidden` on `POST /api/builds`; an `editor` gets 201.
 - [ ] With `CODE0_ENV=production` and `CODE0_DEV_LOGIN=1`, app startup raises a config error; `/auth/dev` returns 404 whenever dev login is off.
+- [ ] (Round 2 R1) Signed-out `GET /` → 200 landing with "Sign in with Zer0"; signed-in `GET /` → the app's idea form.
+- [ ] (Round 2 R1) With `CODE0_ENV=production` and `CODE0_PUBLIC_URL=https://code0.smalltech.in`, `GET /login` on the run.app host → 302 `https://code0.smalltech.in/login`, and the authorize request's `redirect_uri` is `https://code0.smalltech.in/auth/zer0/callback`.

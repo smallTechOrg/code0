@@ -22,6 +22,7 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 | code0 admin | `admin` | everything an editor can, plus tenant settings (the team's Claude login, Phase 4) |
 | Zer0 (on behalf of a Slack user) | the Slack user's role, sent as `X-Zer0-Identity` | list/get builds (`viewer`), start a build (`editor`) — Phase 4 |
 | anyone with the link | none | open a finished demo at `/apps/<build_id>/` (public, no sign-in; Phase 5: on the demos origin, where a demo page can never act with a visitor's code0 session) |
+| any visitor (Round 2 R1) | none | read the public product page at `https://code0.smalltech.in/` and start "Sign in with Zer0" |
 
 ## Success Criteria (product level)
 
@@ -40,6 +41,9 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 - [ ] (Phase 4) A build session on Cloud Run cannot read the database or any other build's stored files.
 - [ ] (Phase 5) A demo page's scripts cannot read or act with the visitor's code0 session, and demo code never runs where code0's secrets live.
 - [ ] (Phase 5) With nobody using code0, a queued build starts within ~1 minute of the usage limit resetting, and an unanswered intake card turns into defaults within ~1 minute of its deadline.
+- [ ] (Round 2 R1) code0 answers at `https://code0.smalltech.in`; a signed-out visitor at `/` sees the product page with "Sign in with Zer0"; a signed-in person at `/` sees the app as before (dark theme).
+- [ ] (Round 2 R1) A code0 revision that serves no traffic never claims an intake round or starts a build.
+- [ ] (Round 2 R1) Every code0 GCP resource is declared in `smallTechOrg/infra` (`product_code0.tf`); `deploy/deploy.sh` only builds and rolls out the image.
 
 ## Out of Scope (whole product, until a phase below adds it)
 
@@ -49,8 +53,8 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 - Persisting demo data (demo SQLite data is ephemeral; it resets when the demo restarts).
 - Billing, per-user quotas, API-key–based Claude usage.
 - Answering question cards from inside Slack (notifications link to the build page; answers happen there).
-- Importing an arbitrary existing repository (Phase 4 iterates only on code0's own builds; see Phase 4 → "Scope decision").
-- Signing in people from more than one Zer0 tenant per deployment (data and Claude logins are keyed by tenant so this can come later).
+- Importing an arbitrary existing repository (Phase 4 iterates only on code0's own builds; see Phase 4 → "Scope decision"). Round 2 R3 adds "change an existing repo → pull request" (no demo, never merged); importing a repo as a code0 build stays out.
+- Signing in people from more than one Zer0 tenant per deployment (data and Claude logins are keyed by tenant so this can come later). **Removed when Round 2 R2 lands** (R2's last slice deletes this line).
 
 ## Phases of Development
 
@@ -459,25 +463,30 @@ tick, non-blocking worker), `intake` (lease, actionable query, idle cancel), `it
 (a revision's code, retry the latest only), `sign-in` (strict `aud`, 12 h sessions, origin guard).
 
 **Phase 5 rules on top of the shared ones above:**
-- **Strictly sequential:** 5A → 5B → 5C → 5D → 5E → 5F → 5G → 5H → 5I, then the gate 5J.
+- **Strictly sequential:** 5A → 5B → 5C → 5D → 5E → 5F → 5G → 5H → 5I, then the gate 5J. 5A–5E were built
+  on `hardening/round1` and merged into the feature branch (df46054). **5F–5J are built in Round 2 R1**
+  (below → "R1"), in the order 5F → 5G → 5H → 5I → R1-S → 5J, with R1's DB names and baseline.
 - **File ownership is section-scoped, not file-scoped.** Hardening cuts across files earlier phases owned
   (`main.py`, `builds/routes.py`, `worker/session.py`, `deploy/deploy.sh` …). A file may be changed by more
   than one Phase 5 slice; each slice's row says exactly what it changes in a shared file ("only: …"), and
   the auditor rejects edits outside that. Every `deploy/**` change of the phase is made by **5D**, except
   the 5E follow-ups from the 5D audit (verify probes and the H3 comment wording only).
-- **Fresh DB per gate run**, named `code0_hard_<slice>_<n>_test` (`<slice>` = `5a` … `5j`, `<n>` = attempt
-  from 1); scratch migration DB `code0_hard_<slice>_<n>_mig`.
-- **Every slice gate** (written with `n = 1`):
+- **Fresh DB per gate run**, named `code0_hard_<slice>_<n>_test` for 5A–5E (`<n>` = attempt from 1; scratch
+  migration DB `code0_hard_<slice>_<n>_mig`). **5F–5J use the R1 names** `code0_r2p1_<slice>_<n>_test` /
+  `code0_r2p1_<slice>_<n>_mig` (`<slice>` = `5f` … `5j`; Round 2 → "Rules for every Round 2 phase").
+- **Every slice gate** (written with `n = 1`; 5F shown):
 
   ```sh
-  createdb code0_hard_<slice>_1_test
-  CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_<slice>_1_test?host=/tmp' uv run pytest -q
-  CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_<slice>_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py -q
+  createdb code0_r2p1_5f_1_test
+  CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_5f_1_test?host=/tmp' uv run pytest -q
+  CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_5f_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py -q
   ```
-  → 0 failed, 7 skipped, passed ≥ 1866 + the slice's new tests (an existing test changed for a Phase 5
-  contract change is fine; a deleted test must be named in the slice report with its replacement). Slices
-  that change `deploy/**` (5D, 5E) also run `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_hard_plan.txt`
-  (dry run) and `tests/unit/deploy/test_deploy_static.py` must show **0 gcloud calls** in dry-run mode.
+  → 0 failed, 7 skipped, passed ≥ the baseline + the slice's new tests (baseline for 5F–5J: **2276 passed /
+  7 skipped** full suite and **17 passed** `test_ui_fake.py`, measured at df46054 after the hardening merge;
+  5A–5E used 1866). An existing test changed for a Phase 5 contract change is fine; a deleted test must be
+  named in the slice report with its replacement. Slices that change `deploy/**` (5D, 5E) also ran
+  `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_hard_plan.txt` (dry run) and
+  `tests/unit/deploy/test_deploy_static.py` must show **0 gcloud calls** in dry-run mode.
 - Real-CLI budget: none in slice gates; ONE real e2e at the phase gate.
 
 **Finding → slice map** (every review item; "+" = a secondary part in another slice):
@@ -523,8 +532,9 @@ tick, non-blocking worker), `intake` (lease, actionable query, idle cancel), `it
 | **5F Pause = checkpoint and exit (H3) + state machine (M8) + `queue.py` split (M10)** | new `builds/lifecycle.py`, `builds/dispatcher.py`, `builds/cards.py`; `builds/queue.py` (→ re-export facade), `builds/worker_ops.py` (`parked`, `_succeed` via `transition` + `cancel_pending`, `_pause` edges, claim `after_limit`), `builds/internal_routes.py` (only: claim/transition payloads), new `worker/wip.py`, `worker/session.py` (only: `pause_and_exit`, the `after_limit` start), `worker/api.py` (only: `WorkerBuild.after_limit`), `tests/fixtures/stub_worker.py` (park), `tests/unit/builds/test_lifecycle_edges.py`, `tests/unit/worker/test_wip.py`, `tests/integration/builds/test_pause_exit.py`, `tests/integration/worker/test_pause_exit_worker.py` | 5E (tick re-dispatches parked builds) |
 | **5G Worker I/O off the stream reader (H5)** | new `worker/uploader.py`, `worker/sender.py`; `worker/session.py` (only: `_on_line`, `_post`, `_flush_events`, `_save_session_id`, `_claude_status`, `_snapshot` wiring), `worker/checkpoint.py` (job form, state captured at submit), `worker/api.py` (only: per-call `budget_s`, `checkpoint()`), `builds/internal_routes.py` (only: `POST …/checkpoint`), `builds/worker_ops.py` (only: `register_checkpoint`), `tests/unit/worker/test_uploader.py`, `tests/unit/worker/test_sender.py`, `tests/integration/worker/test_nonblocking_io.py`, `tests/integration/builds/test_checkpoint_registration.py` | 5F |
 | **5H A revision's code (H2, L2, M7)** | new `builds/code.py`; `builds/iterate.py` (copy the code key; `bundle_kind='base'`), `builds/routes.py` (only: `has_bundle`/`phase4_detail` via `code_key`; `list_builds` batching), `builds/retry.py` (L2), `export/download.py`, `export/service.py` (only: the bundle key), `demos/internal_routes.py` (only: the code key), `demos/partial.py` (only: `gated_commits`), `tests/unit/builds/test_code_key.py`, `tests/integration/iterate/test_code_fallback.py`, `tests/integration/builds/test_retry_latest.py`, `tests/integration/builds/test_list_query_count.py` | 5G (`bundle_kind='repo'` registration) |
-| **5I Intake, prompts, sessions, streams, ops, dedupe (M1, M3, M4, M5, L9, L1, L6, M10)** | `intake/service.py` (only: lease instead of `round_guard`'s advisory lock), `intake/loop.py` (only: the shared executor), `intake/routes.py` (no `BackgroundTasks`), `zer0/tools.py` (only: created hook → `intake.loop.submit`), `db/engine.py` (pool sizing), `prompts/build.md`, `prompts/iterate.md`, `worker/session.py` + `worker/iterate.py` (only: prompt value wrapping), the `build.md` golden file, `auth/sessions.py` (12 h), `auth/oidc.py` (`strict_aud`, `azp`), `builds/routes.py` (only: SSE caps, lifetime, re-check), `logging.py` (request id, trace), `worker/api.py` (only: `X-Request-Id`), new `src/code0/timefmt.py`, `src/code0/tokens.py` and the call sites of the deduped helpers (`builds/lifecycle.py`, `builds/worker_ops.py`, `worker/session.py`, `auth/sessions.py`, `builds/routes.py`, `export/routes.py` — only the helper imports), `tests/unit/core/test_no_duplicates.py`, `tests/unit/core/test_request_id.py`, `tests/integration/intake/test_intake_lease.py`, `tests/integration/builds/test_sse_limits.py`, `tests/unit/auth/test_strict_aud.py`, `tests/unit/worker/test_prompt_boundary.py` | 5H |
-| **5J Phase gate** | `README.md` (two ports, Phase 5 settings, demos service, scheduler), `NOTES.md`; fixes only through the owning slice's row | 5A–5I |
+| **5I Intake, prompts, sessions, streams, ops, dedupe (M1, M3, M4, M5, L9, L1, L6, M10)** | `intake/service.py` (only: lease instead of `round_guard`'s advisory lock), `intake/loop.py` (only: the shared executor), `intake/routes.py` (no `BackgroundTasks`), `zer0/tools.py` (only: created hook → `intake.loop.submit`), `db/engine.py` (pool sizing), `prompts/build.md`, `prompts/iterate.md`, `worker/session.py` + `worker/iterate.py` (only: prompt value wrapping), the `build.md` golden file, `auth/sessions.py` (12 h), `auth/oidc.py` (`strict_aud`, `azp`), `builds/routes.py` (only: SSE caps, lifetime, re-check), `logging.py` (request id, trace), `worker/api.py` (only: `X-Request-Id`), new `src/code0/timefmt.py`, `src/code0/tokens.py` and the call sites of the deduped helpers — re-checked at df46054: `_iso` is defined **four** times (`builds/routes.py`, `builds/timers.py`, `tenants/service.py`, `worker/session.py`; `export/routes.py` imports the `builds/routes.py` one), `resume_label` twice (`builds/worker_ops.py`, `worker/session.py`), `hash_token` twice (`auth/sessions.py`, `builds/queue.py`) plus `queue.new_bridge_token` (used by `builds/worker_ops.py`; `builds/internal_routes.py` calls `queue.hash_token`) — so the call-site files are `builds/lifecycle.py`, `builds/worker_ops.py`, `builds/internal_routes.py`, `builds/timers.py`, `builds/routes.py`, `tenants/service.py`, `worker/session.py`, `auth/sessions.py`, `export/routes.py` (only the helper imports/calls; `notify/zer0.py`'s `_iso_z` — a `Z`-suffixed wire format — stays), `tests/unit/core/test_no_duplicates.py`, `tests/unit/core/test_request_id.py`, `tests/integration/intake/test_intake_lease.py`, `tests/integration/builds/test_sse_limits.py`, `tests/unit/auth/test_strict_aud.py`, `tests/unit/worker/test_prompt_boundary.py`; the `build.md` golden file is `tests/unit/iterate/golden/build_rendered.txt` | 5H |
+| **R1-S Background loops only on the serving revision** (Round 2 R1 addition, built between 5I and 5J) | see Round 2 → R1 → "R1-S" | 5I |
+| **5J Phase gate** | `README.md` (two ports, Phase 5 settings, demos service, scheduler, and R1-S: production runs no in-process loops), `NOTES.md`; fixes only through the owning slice's row | 5A–5I, R1-S |
 
 **Required tests per slice** (each in addition to the gate above):
 - **5A:** `0005` upgrade/downgrade round-trip on a scratch DB; the three columns are nullable with no
@@ -645,19 +655,23 @@ tick, non-blocking worker), `intake` (lease, actionable query, idle cancel), `it
   151st stream → 503; a stream ends at its (test-shortened) lifetime; deleting the session mid-stream ends
   it within the (test-shortened) re-check. L6: all lines logged during one request share a `request_id`;
   `X-Request-Id` is echoed and a malformed one replaced; worker calls carry `X-Request-Id`;
-  `X-Cloud-Trace-Context` → the trace field. M10: `def _iso`, `def resume_label`, `def hash_token` are each
-  defined exactly once under `src/code0`.
+  `X-Cloud-Trace-Context` → the trace field. M10 (scanning every `.py` under `src/code0`): no `def _iso`
+  is left; `def iso`, `def resume_label`, `def hash_token` and `def new_token` are each defined exactly
+  once (`timefmt.py` / `tokens.py`); no `def new_bridge_token` is left.
 
-**Phase 5 gate (5J — all must pass, in order):**
-1. Migration on a scratch DB: `createdb code0_hard_5j_1_mig && CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_5j_1_mig?host=/tmp' uv run alembic upgrade head && CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_5j_1_mig?host=/tmp' uv run alembic current` → `0005_hardening (head)`; then `alembic downgrade -1 && alembic upgrade head` on the same DB.
-2. `createdb code0_hard_5j_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_5j_1_test?host=/tmp' uv run pytest -q` → 0 failed, 7 skipped, passed ≥ 1866 + all Phase 5 tests.
-3. `CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_hard_5j_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py -q` → green (includes the `mvp_spy` B1 regression).
-4. `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_hard_plan.txt` → exit 0; the plan contains the "Phase 5 deploy plan" commands; `tests/unit/deploy/test_deploy_static.py` (in step 2) saw 0 gcloud calls.
-5. **Real e2e (ONE run):** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build.py -q -s` — local server (both ports), real CLI + harness. Beyond its Phase 1 assertions, the test (updated in 5B) asserts: the build's `demo_url` from `GET /api/builds/<id>` is `http://127.0.0.1:<demos port>/apps/<id>/` and its origin (scheme, host, port) is **different** from the server's base URL origin; `GET <base>/apps/<id>/` (no redirect following) → 307 with `Location` == `demo_url`; `GET <demo_url>` → 200 HTML whose `Content-Security-Policy` contains `sandbox`; the add-todo / list-todos round-trip goes through `demo_url` (the demos origin), not the base URL; the server log has an `/internal/demos/<id>` request answered 200 and a `demo action=started` line for the build.
-6. **Whole-tree drift audit** (qa-auditor): every Phase 5 statement in spec/architecture.md, api.md, data.md, agent.md §4.4/§4.9/§4.10 and the capability files matches the code; no stale claim remains (grep: "same origin", "Single origin", `86400` outside history notes, relative `/apps/` in API outputs, "dispatch on every API hit"); README documents both ports, every new `CODE0_*` setting, the demos service and the tick; `deploy/README.md` documents the new resources, costs, verification and rollback.
+**Phase 5 gate (5J — all must pass, in order; built in Round 2 R1, so steps 5 and 6 run once, at the R1
+gate, after R1-T/R1-D/R1-L — one real e2e and one drift audit cover Phase 5 and R1 together):**
+1. Migration on a scratch DB: `createdb code0_r2p1_5j_1_mig && CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_5j_1_mig?host=/tmp' uv run alembic upgrade head && CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_5j_1_mig?host=/tmp' uv run alembic current` → `0005_hardening (head)`; then `alembic downgrade -1 && alembic upgrade head` on the same DB.
+2. `createdb code0_r2p1_5j_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_5j_1_test?host=/tmp' uv run pytest -q` → 0 failed, 7 skipped, passed ≥ 2276 + all tests added by 5F–5I and R1-S.
+3. `CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_5j_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py -q` → green, ≥ 17 passed (includes the `mvp_spy` B1 regression).
+4. `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_r2p1_5j_plan.txt` → exit 0; the plan contains the "Phase 5 deploy plan" commands (R1-D replaces them afterwards); `tests/unit/deploy/test_deploy_static.py` (in step 2) saw 0 gcloud calls.
+5. **Real e2e (ONE run — at the R1 gate, step 5):** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build.py -q -s` — local server (both ports), real CLI + harness. Beyond its Phase 1 assertions, the test (updated in 5B) asserts: the build's `demo_url` from `GET /api/builds/<id>` is `http://127.0.0.1:<demos port>/apps/<id>/` and its origin (scheme, host, port) is **different** from the server's base URL origin; `GET <base>/apps/<id>/` (no redirect following) → 307 with `Location` == `demo_url`; `GET <demo_url>` → 200 HTML whose `Content-Security-Policy` contains `sandbox`; the add-todo / list-todos round-trip goes through `demo_url` (the demos origin), not the base URL; the server log has an `/internal/demos/<id>` request answered 200 and a `demo action=started` line for the build.
+6. **Whole-tree drift audit** (qa-auditor; at the R1 gate, step 6, together with R1's statements): every Phase 5 statement in spec/architecture.md, api.md, data.md, agent.md §4.4/§4.9/§4.10 and the capability files matches the code; no stale claim remains (grep: "same origin", "Single origin", `86400` outside history notes, relative `/apps/` in API outputs, "dispatch on every API hit"); README documents both ports, every new `CODE0_*` setting, the demos service and the tick; `deploy/README.md` documents the new resources, costs, verification and rollback.
 7. Working tree clean; committed by the orchestrator (`phase-5: hardening`).
 
-**PENDING items (Phase 5)**
+**PENDING items (Phase 5)** — the deploy item below is **superseded by Round 2 R1's PENDING items** (the
+infra PR creates the new resources; `deploy.sh` only rolls out the image); kept as the record of what
+Phase 5 needs.
 - **PENDING-DEPLOY:** in order, from an image that contains 5F (never a 5D/5E image — the 23400 s job
   timeout needs pause-exit) — `deploy.sh --apply --only apis,accounts,image,migrate` (0005 is
   expand-only; the running Phase 4 revision keeps working), `--only job,demos,service`, `--only
@@ -680,3 +694,544 @@ deploy, pick "decide for me after 5 minutes", start a build, close every code0 t
 return the intake card shows `Assumed:` and the build went on; a build that hit a usage limit shows
 "Resumed after the usage limit" about a minute after the reset and finishes. `gcloud scheduler jobs
 describe code0-tick` shows it running every minute.
+
+---
+
+## Round 2 — code0 joins the Zer0 line at code0.smalltech.in
+
+Source: the round-2 brief (2026-12-20; Linear P-SMA-16: SMA-250, SMA-251, SMA-252). code0 becomes a
+multi-tenant agent of the Zer0 line, served at `https://code0.smalltech.in`, with all its GCP resources in
+Terraform. Four phases in the owner's order: **R1** hardening close-out + Terraform + domain + landing;
+**R2** multi-tenant; **R3** GitHub via Zer0; **R4** Zer0 MCP. R1 is fully specified below and buildable
+now. R2–R4 carry goal, slices, gates and design seams (spec/architecture.md → "Round 2 design seams");
+their detailed contracts are **to be detailed when the phase starts** (one spec pass before the phase's
+first slice, like this one).
+
+**Rules for every Round 2 phase** (on top of "Rules for Phases 3, 4 and 5" above):
+- **Strictly sequential**, one slice at a time, in the listed build order: sub-agents run one at a time on
+  a shared Claude quota.
+- **Fresh DB per gate run**, named `code0_r2p<phase>_<slice>_<n>_test` (must end in `_test`;
+  `<phase>` = 1–4, `<slice>` = the slice id in lower case without the dash, e.g. `5f`, `r1s`, `r1l`, `r1g`
+  for the R1 gate; `<n>` = attempt from 1), with
+  `CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_<slice>_<n>_test?host=/tmp'`. A scratch
+  migration DB is `code0_r2p<phase>_<slice>_<n>_mig`. **Never** the dev DB `code0`, never port 8001 (no
+  gate starts the dev server; e2e servers use their own ports).
+- **Every R1 code slice gate** (written with `n = 1`):
+
+  ```sh
+  createdb code0_r2p1_<slice>_1_test
+  CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_<slice>_1_test?host=/tmp' uv run pytest -q
+  CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_<slice>_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py -q
+  ```
+  → 0 failed, 7 skipped, passed ≥ 2276 (the df46054 baseline) + every test added by earlier R1 slices + the
+  slice's new tests; `test_ui_fake.py` ≥ 17 passed. A deleted test is named in the slice report with its
+  replacement.
+- **Real-CLI budget:** none in slice gates; ONE real e2e per phase gate.
+- **External repositories** (`smallTechOrg/infra`, `smallTechOrg/zer0`): a phase opens a pull request on a
+  new branch and **never merges it**; merging (which applies infra) is a root PENDING item. This relaxes
+  the shared rule "nothing in a build creates resources in … GitHub" for those pull requests only (the
+  owner authorised them in the round-2 brief); still nothing is created in GCP, Zer0 or Slack. Read-only
+  `gcloud … describe/list/get-iam-policy` calls are allowed for inventories; no `gcloud` write, no
+  Terraform apply.
+- **Drift audit:** every phase gate ends with a whole-tree drift audit (qa-auditor) that must be CLEAN.
+
+### R1 — Hardening close-out, Terraform, custom domain, landing page
+
+**Goal:** code0 is finished hardening (5F–5J), safe against stale revisions (R1-S), fully described in
+Terraform (R1-T), deployed by an image-only `deploy.sh` at `https://code0.smalltech.in` (R1-D), and greets
+signed-out visitors with a dark product page in the Zer0 visual family (R1-L).
+
+Capabilities touched: `autonomous-build`, `intake`, `iterate`, `hint-retry`, `demo-serving` (the rest of
+Phase 5), `sign-in` (landing, custom domain, canonical host). No new capability, **no migration**
+(`0005_hardening` stays head). Contracts: Phase 5 above for 5F–5J; spec/architecture.md → "Background
+loops run only on the serving revision", "Custom domain and canonical host", "Infrastructure ownership
+(Round 2 R1)", "R1 deploy plan"; spec/api.md → "Pages", "Canonical host"; spec/ui.md → "Screen 1 — Landing
+and sign-in", "Design system".
+
+**Build order (strictly sequential):** 5F → 5G → 5H → 5I → R1-S → 5J → R1-T → R1-D → R1-L → R1 gate.
+
+| Slice | Owns / changes | Depends on | Gate |
+|---|---|---|---|
+| **5F** | Phase 5 table row 5F (unchanged) | 5E (merged) | slice gate, `code0_r2p1_5f_1_test` + required tests 5F |
+| **5G** | Phase 5 table row 5G (unchanged) | 5F | slice gate, `code0_r2p1_5g_1_test` + required tests 5G |
+| **5H** | Phase 5 table row 5H (unchanged) | 5G | slice gate, `code0_r2p1_5h_1_test` + required tests 5H |
+| **5I** | Phase 5 table row 5I (call-site list corrected at df46054) | 5H | slice gate, `code0_r2p1_5i_1_test` + required tests 5I |
+| **R1-S** | below | 5I | slice gate, `code0_r2p1_r1s_1_test` + required tests R1-S |
+| **5J** | Phase 5 table row 5J | 5A–5I, R1-S | Phase 5 gate steps 1–4 (`code0_r2p1_5j_1_*`) |
+| **R1-T** | `smallTechOrg/infra` only (no code0 file) | 5J | `tofu fmt -check`, `tofu validate`, read-only `tofu plan` (below) |
+| **R1-D** | below | R1-T (names the resources it now relies on) | slice gate, `code0_r2p1_r1d_1_test` + shellcheck + dry run + required tests R1-D |
+| **R1-L** | below | R1-D (`/` and `/login` behaviour under the canonical host) | slice gate, `code0_r2p1_r1l_1_test` + `tests/e2e/test_landing.py` |
+| **R1 gate** | `README.md`, `NOTES.md` (fixes only through the owning slice's row) | all | "R1 gate" below |
+
+Re-check of the 5F–5I rows against the code after the hardening merge (df46054; UI polish rounds 1 + 2
+changed `web/static/build.js`, the highlight titles and the timeline): no 5F–5I row owns a `web/**` file or
+`worker/highlights.py`, and every file and function they name exists as named (`worker/session.py`
+`_on_line`, `_post`, `_flush_events`, `_save_session_id`, `_claude_status`, `_snapshot`, `_pause`,
+`_succeed`; `builds/worker_ops.py` `_pause`, `_succeed`; `builds/routes.py` `has_bundle`,
+`phase4_detail`, `list_builds`; `intake/service.py` `round_guard`, `builds_needing_round`). The one stale
+item was 5I's dedupe call-site list and its M10 test, corrected in the Phase 5 table above.
+
+#### R1-S — background loops only on the serving revision
+
+**Incident (2026-12-06, recorded in `deploy/deploy.sh` at the revision-cleanup step):** a code0 revision
+that no longer served traffic kept a live instance whose in-process loops claimed intake rounds with that
+revision's own env — an exhausted Claude token — so every other intake round failed. Today
+`main.py`'s lifespan starts, in **every** environment: `builds.routes.start` → `Dispatcher.start()` (a
+`recover()` pass at boot, then the 2 s dispatch + watchdog loop); `intake.routes.start` → `IntakeLoop`
+(1 s: card expiry + next rounds); `notify.routes.start` → `notify.loop` (5 s outbox sweep);
+`builds.tick.start` arms the nudge (request-triggered only). `export.routes.start` only cleans temp dirs
+and expires stale exports once at boot (no claim). The service starts no demo manager or reaper (5B).
+The deploy's revision cleanup (delete every non-serving revision) narrows the window but is not a
+guarantee (a failed or skipped cleanup, a rollback, a manual deploy).
+
+**Rule** (design and reasoning: spec/architecture.md → "Background loops run only on the serving
+revision"): with `CODE0_ENV=production` the service starts **no autonomous loop** — no dispatcher loop,
+no boot-time `recover()`, no intake loop, no outbox loop. Every claim or advance runs only while this
+instance is handling a request that Cloud Run routed to it, and Cloud Run routes the service URL and the
+domain mapping only to revisions that serve traffic: `POST /internal/tick` (Cloud Scheduler), the
+per-request nudge (`/api/*`), `POST /internal/builds/{id}/finished` (dispatch-next + bounded outbox
+sweep), `POST /api/builds` and `POST /api/builds/{id}/intake/retry` (that build's round), an intake-card
+answer (that build's next round, new below), MCP `start_build`, and — new — the round that queues a build
+asks for a prompt dispatch. `CODE0_ENV=local` keeps every in-process loop (dev and the existing test
+suite are unchanged).
+
+**Owns / changes** (section-scoped, like Phase 5):
+- `src/code0/config.py` (only: a read-only property `Settings.in_process_loops` = `env == "local"` — no
+  new env var, so the incident can't be re-enabled by configuration);
+- `src/code0/builds/routes.py` (only: `start` always creates the `Dispatcher` and sets
+  `app.state.dispatcher`, and calls `await dispatcher.start()` only when `in_process_loops`; `stop`
+  copes with a dispatcher that was never started; `answer` — after its transaction commits, an
+  answered or "let code0 decide" **intake** card calls `intake.loop.submit(build_id)`);
+- `src/code0/intake/routes.py` (only: `start` always registers the created hook and starts `IntakeLoop`
+  only when `in_process_loops`; `stop` always calls `intake.loop.shutdown()`, since `submit` may have
+  created the executor lazily);
+- `src/code0/notify/routes.py` (only: `start` starts `notify.loop` only when `in_process_loops`);
+- `src/code0/builds/tick.py` (only: new `dispatch_soon()` — the nudge without its 5 s spacing, still
+  single-flight and never blocking, a no-op until armed; the module docstring states the rule);
+- `src/code0/intake/service.py` (only: right after the transaction in which a round moves the build to
+  `queued` commits, call `code0.builds.tick.dispatch_soon()`, imported inside the function);
+- `src/code0/main.py` (only: the `startup` log line gains `background_loops`: `"in_process"` |
+  `"requests_only"`);
+- new `tests/integration/builds/test_serving_revision_only.py`, new `tests/unit/core/test_config_loops.py`.
+
+**Required tests R1-S** (production-configured app = `CODE0_ENV=production` with the settings production
+requires — `CODE0_SESSION_SECRET` ≥ 32 chars, `CODE0_DEMOS_URL` on another origin,
+`CODE0_SCHEDULER_SA_EMAIL`, `CODE0_GOOGLE_CERTS_URL` → `tests/fixtures/fake_google_oidc.py`,
+`CODE0_NOTIFIER=log` (a due row turns `sent`) — the
+runner monkeypatched to the `stub_worker.py` runner, `CODE0_CLAUDE_BIN` = the fake CLI with
+`FAKE_CLAUDE_RECORD`; the lifespan **entered**):
+1. Seeded: one `intake` build with no card (needs round 1), one `queued` build with a brief (dispatchable),
+   one due outbox row, and — in a **second tenant**, so it doesn't hold the first tenant's slot — one
+   `running` build whose `runner_ref` the stub runner reports dead. Wait 7 s (longer
+   than the 1/2/5 s loop periods) with **no request**: the fake CLI record is empty; the queued build is
+   still `queued` with `runner_ref` NULL and the stub runner's `start` was never called; the outbox row is
+   still pending; the "dead" running build is still `running` (no boot `recover()`);
+   `app.state.dispatcher` exists and has no task; `asyncio.all_tasks()` contains no task named
+   `code0-dispatcher`, `code0-intake-loop` or `code0-notify-sweep`; the `startup` line says
+   `background_loops: "requests_only"`.
+2. Then `POST /internal/tick` with a scheduler ID token minted by `fake_google_oidc.py` → 200 with
+   `dispatched ≥ 1`, `intake_started = 1`, `sent = 1`; the intake build has its round-1 card; the queued
+   build is `running` via the stub runner; the dead-runner build was handled by the watchdog (re-queued
+   or failed `interrupted`, per its checkpoint).
+3. Fresh production app, lifespan entered, a queued build seeded: one `GET /api/me` (valid session) → within
+   3 s the build is dispatched (the nudge path), and nothing else ran before that request.
+4. Production app: answering an intake card with `let_code0_decide: true` → that build's next round runs
+   (fake CLI called once more) without any tick; a round whose reply is a brief moves the build to `queued`
+   and `dispatch_soon()` dispatches it within 3 s without a tick.
+5. Local app (`CODE0_ENV=local`), lifespan entered, the same intake build seeded: its round-1 card appears
+   within 5 s with no request (the in-process loops still run locally).
+6. Unit: `Settings(env="production", …).in_process_loops is False`; `Settings(env="local").in_process_loops
+   is True`; there is no `CODE0_*` variable that changes it.
+
+#### R1-T — Terraform in smallTechOrg/infra
+
+**Deliverable:** a pull request on `smallTechOrg/infra` from a new branch
+`code0-terraform-<YYYYMMDD-HHMM>` (UTC time the branch is cut, e.g. `code0-terraform-20261221-0930`), based
+on `origin/main`, **never merged by the build**. Local checkout: `/Users/sai/workspace/code/infra`; root
+`gcp/ai-agent-boilerplate0/`. Conventions to follow (read-only references): `README.md` (ownership table,
+"Not in code"), `product_inbox0.tf` (service shell + `lifecycle.ignore_changes`, domain mapping, secret
+containers), `product_cloud0.tf` (adopted service + job, product-owned SA), `product_scraper0.tf`
+(import blocks, scheduler job), `platform_sql.tf` (product databases and users), `platform_ci.tf` (WIF).
+
+**Step 0 — read-only inventory** (saved into the PR body): `gcloud run services describe code0` /
+`code0-demos`, `gcloud run jobs describe code0-worker` / `code0-migrate`, `gcloud storage buckets
+describe gs://code0-builds-ai-agent-boilerplate0`, `gcloud artifacts repositories describe code0
+--location us-central1`, `gcloud iam service-accounts list --filter='email~^code0-'`, `gcloud secrets
+list --filter='name~/secrets/code0-'`, and `get-iam-policy` of the bucket, every `code0-*` secret, the
+`code0-run` / `code0-worker` SAs, service `code0` and job `code0-worker`; `gcloud scheduler jobs describe
+code0-tick`; `gcloud beta run domain-mappings describe --domain code0.smalltech.in --region us-central1`;
+`gcloud sql databases describe code0 --instance ai-agent-db` and `gcloud sql users list --instance
+ai-agent-db`. Every resource or binding below that **exists** gets an import block; one that does not
+exist is created (listed as "added" in the PR body). Bindings that exist but are not in the desired state
+(e.g. B3 leftovers: `code0-worker` with `roles/storage.objectAdmin` on the bucket or `secretAccessor` on
+`code0-database-url` / `code0-claude-oauth-token`) are **not** imported; the PR body lists them as a
+PENDING-HUMAN removal (Terraform's `*_iam_member` resources are additive and can't express their absence).
+
+**New file `product_code0.tf`** — header comment in the inbox0 style: what the product is (smallTechOrg/code0;
+service `code0` + build job `code0-worker` + migrate job `code0-migrate` + demos service `code0-demos`, one
+image), who rolls out revisions (`deploy/deploy.sh` in smallTechOrg/code0, run by the owner — image, env,
+flags; Terraform ignores them), DNS note (CNAME `code0` → `ghs.googlehosted.com.` at GoDaddy, live).
+`locals { code0_service_url = "https://code0-${local.project_number}.${local.region}.run.app" }` (the
+deterministic URL; `CODE0_INTERNAL_URL`, the tick URI and audience). Labels on every labelable resource:
+`product = "code0"`, `env = "production"`.
+
+| Resource (Terraform address) | Real name | Import or new | Notes |
+|---|---|---|---|
+| `google_cloud_run_v2_service.code0` | `code0` | import | `ingress = INGRESS_TRAFFIC_ALL`, `deletion_protection = true`, **run.app URL kept** (no `default_uri_disabled`: the worker, the tick, the demos service's token audience and the transition all use it); `template { service_account = code0-run; containers { image = placeholder } }`; `lifecycle { ignore_changes = [client, client_version, template, scaling, build_config, traffic] }` (as inbox0) |
+| `google_cloud_run_v2_job.code0_worker` | `code0-worker` | import | `deletion_protection = true`; `ignore_changes = [client, client_version, template]` (as cloud0-migrate) |
+| `google_cloud_run_v2_job.code0_migrate` | `code0-migrate` | import | same |
+| `google_cloud_run_v2_service.code0_demos` | `code0-demos` | **new** (import if the inventory finds it) | service shell like inbox0: SA `code0-demos`, placeholder image `us-docker.pkg.dev/cloudrun/container/hello` until `deploy.sh` rolls out, run.app URL kept (it **is** the demos origin), same `ignore_changes` |
+| `google_storage_bucket.code0_builds` | `code0-builds-ai-agent-boilerplate0` | import | `location = US-CENTRAL1`, uniform bucket-level access, `public_access_prevention = "enforced"`, `STANDARD`; no lifecycle rule (retention is a PENDING-HUMAN decision, Phase 5) |
+| `google_artifact_registry_repository.code0` | `code0` (us-central1, DOCKER) | import | |
+| `google_service_account.code0_run` / `code0_worker` | `code0-run`, `code0-worker` | import | kept in the product file, like `cloud0_reader` |
+| `google_service_account.code0_demos` | `code0-demos` | **new** (or import) | description "code0 demos (Cloud Run; no roles)"; **no binding anywhere** |
+| `google_service_account.code0_scheduler` | `code0-scheduler` | **new** (or import) | "code0 tick (Cloud Scheduler invoker)" |
+| `google_secret_manager_secret.code0[each]` (for_each) | `code0-claude-oauth-token`, `code0-claude-token-smalltech`, `code0-database-url`, `code0-db-password`, `code0-github-token`, `code0-mcp-token`, `code0-session-secret`, `code0-zer0-client-secret` | import | containers only, `replication { auto {} }`, `deletion_protection = false` (convention); **never** a `google_secret_manager_secret_version` |
+| `google_cloud_run_v2_service_iam_member.code0_public` | `allUsers` → `roles/run.invoker` on `code0` | import | |
+| `google_cloud_run_v2_service_iam_member.code0_demos_public` | `allUsers` → `roles/run.invoker` on `code0-demos` | new | public demos |
+| `google_cloud_run_v2_service_iam_member.code0_tick_invoker` | `code0-scheduler` → `roles/run.invoker` on `code0` | new | its only binding |
+| `google_storage_bucket_iam_member.code0_run_builds` | `code0-run` → `roles/storage.objectAdmin` on the bucket | import | |
+| `google_secret_manager_secret_iam_member.code0_run_read[each]` | `code0-run` → `secretAccessor` on `code0-claude-oauth-token`, `code0-zer0-client-secret`, `code0-session-secret`, `code0-database-url`, `code0-github-token`, `code0-mcp-token` | import | |
+| `google_secret_manager_secret_iam_member.code0_run_tenant_token[each]` | `code0-run` → `secretAccessor`, `secretVersionAdder`, `secretVersionManager` on `code0-claude-token-smalltech` | import | |
+| `google_service_account_iam_member.code0_run_signs_as_itself` | `code0-run` → `roles/iam.serviceAccountTokenCreator` on `code0-run` | import | V4 signed URLs |
+| `google_service_account_iam_member.code0_run_acts_as_worker` | `code0-run` → `roles/iam.serviceAccountUser` on `code0-worker` | import | |
+| `google_cloud_run_v2_job_iam_member.code0_run_worker[each]` | `code0-run` → `roles/run.jobsExecutorWithOverrides`, `roles/run.viewer` on job `code0-worker` | import | |
+| `google_cloud_scheduler_job.code0_tick` | `code0-tick` | **new** (or import) | `schedule = "* * * * *"`, `time_zone = "Etc/UTC"`, `attempt_deadline = "300s"`, `retry_config { retry_count = 0 }`, `http_target { http_method = "POST", uri = "${local.code0_service_url}/internal/tick", oidc_token { service_account_email = code0-scheduler, audience = local.code0_service_url } }` |
+| `google_cloud_run_domain_mapping.code0_smalltech_in` | `code0.smalltech.in` → `code0` | **new** | exactly the inbox0 block (`metadata.namespace = "ai-agent-boilerplate0"`, `force_override = false`, `ignore_changes = [spec[0].certificate_mode]`) |
+
+**`platform_sql.tf`** (the convention puts each product's database and user there): `google_sql_database.ai_agent_db_code0`
+(`code0`, UTF8, `en_US.UTF8`, `deletion_policy = "DELETE"` like its neighbours) and
+`google_sql_user.ai_agent_db_code0` (`code0`, no password in code — set by hand, the value is in
+`code0-db-password`), each with an import block next to it. `platform_apis.tf` already lists
+`cloudscheduler.googleapis.com` and Cloud Run — no change.
+
+> **Assumed:** import IDs follow the provider's documented formats (e.g.
+> `projects/ai-agent-boilerplate0/locations/us-central1/services/code0`,
+> `projects/ai-agent-boilerplate0/secrets/<name>`, IAM members as `"<resource id> <role> <member>"`); the
+> builder confirms each against the provider docs for the version pinned in `versions.tf` (`~> 6.0`).
+> **Assumed:** on imported resources the only in-place changes allowed in the plan are added `labels`
+> (`product`, `env`) and Terraform-only fields (`deletion_protection`); each is listed in the PR body;
+> any other change is a mismatch to fix in HCL before the PR is opened. **Assumed:** the uptime check
+> (`local.public_hosts`, monitoring) is **not** added in this PR — like inbox0, it follows once the managed
+> certificate is issued, so the "Public endpoint down" alert can't fire during issuance; and no
+> keep-warm (code0 scales to zero by design).
+
+**GitHub Actions deploy via WIF — decision: OUT for R1.** > **Assumed:** the owner-run, image-only
+`deploy.sh` is the R1 deploy path. A workflow needs a WIF provider for `smallTechOrg/code0`, membership in
+the `zer0` deployer group (`platform_deployers.tf`: `roles/run.admin` on two services and two jobs, actAs
+`code0-run` / `code0-worker` / `code0-demos`, Cloud Build submit rights, `secretmanager.viewer` on `code0-*`,
+`compute.networkUser` on the default subnet for the VPC-attached service and migrate job) and a CI-held
+image build — a separate, reviewable infra change with no R1 user value. `deploy.sh`'s rollout steps are
+written as the exact commands such a workflow would run, so adding it later is mechanical. Recorded in
+spec/architecture.md → "Infrastructure ownership (Round 2 R1)".
+
+**PR body:** what the PR adopts and creates; the step-0 inventory; the plan summary line; the merge
+consequences in order — `code0-demos` appears serving the placeholder "hello" page until `deploy.sh`
+rolls out (public, harmless); `code0-tick` starts calling `/internal/tick` every minute (a pre-Phase-5
+image answers 404 until the R1 image is deployed — noisy, harmless); the domain mapping's certificate is
+issued asynchronously (minutes to about an hour; DNS is already live); leftover bindings to remove by
+hand; the fallback if creating the domain mapping fails for lack of a verified domain owner on the apply
+identity (the root creates it with `gcloud beta run domain-mappings create --service code0 --domain
+code0.smalltech.in --region us-central1` and the mapping becomes an import in a follow-up commit, as
+`product_scraper0.tf` did).
+
+**Gate R1-T** (from `/Users/sai/workspace/code/infra/gcp/ai-agent-boilerplate0`):
+1. `tofu fmt -check` → exit 0 (CI keeps `main` formatted, so a failure is in the PR's own files).
+2. `tofu init -backend=false -input=false && tofu validate` → "Success! The configuration is valid."
+3. If credentials work: `export GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token) && tofu init
+   -input=false -reconfigure && tofu plan -lock=false -input=false -no-color > /tmp/code0_r1t_plan.txt` →
+   its `Plan:` line reads `Plan: <I> to import, <A> to add, <C> to change, 0 to destroy.` where `<A>` is the
+   new resources above (seven when none of them exists yet: `code0-demos` service, its public binding, the
+   tick invoker binding, two SAs, the scheduler job, the domain mapping) plus any desired binding the
+   inventory found missing (each named in the PR body), `<C>` only the label/Terraform-only changes
+   allowed above, and every resource address in the plan is a `code0` one (`grep -E '^  # ' … | grep -v code0`
+   prints nothing — or, if `main` itself already drifts, exactly the lines a plan of an untouched
+   `origin/main` checkout also prints; the PR body says so). Read-only: `-lock=false`, no apply. If credentials don't work, step 3 is replaced by the
+   PR's CI plan comment, which must satisfy the same checks before the root merges.
+4. The branch is committed, pushed and the PR opened — by the orchestrator, which owns git — and never
+   merged; its URL goes into the R1 gate report.
+
+#### R1-D — `deploy.sh` shrinks to image rollout + the custom domain
+
+**Owns / changes:** `deploy/deploy.sh`, `deploy/README.md`, `deploy/cloudbuild.yaml` (only if a step needs
+it), `tests/unit/deploy/test_deploy_static.py`, new `src/code0/canonical_host.py`, `src/code0/main.py`
+(only: add `CanonicalHostMiddleware` between `RequestLoggingMiddleware` and `OriginGuardMiddleware`),
+`src/code0/origin_guard.py` (only: the allowed-origin set adds the origin of `effective_internal_url`),
+`tests/unit/core/test_canonical_host.py` (new), `tests/unit/core/test_origin_guard.py` (additions),
+`tests/unit/auth/test_redirect_uri_public_url.py` (new), `README.md` (only: the Deploy section).
+
+**`deploy/deploy.sh` after R1-D** (spec/architecture.md → "R1 deploy plan" is the exact command list):
+- Steps become `image migrate job demos service verify`. `image`: `gcloud builds submit` (unchanged).
+  `migrate`: `gcloud run jobs update code0-migrate --image …` (same flags as today) then `gcloud run jobs
+  execute code0-migrate --wait`. `job`: `gcloud run jobs update code0-worker …`. `demos`: `gcloud run
+  services update code0-demos …`. `service`: `gcloud run services update code0 …`, then the revision cleanup
+  (kept exactly). `verify`: read-only.
+- **Rollout only, never create:** every rollout uses `update` (which fails on a missing resource) — never
+  `gcloud run deploy`, `jobs deploy`, `create`, `services enable`, `add-/remove-iam-policy-binding`,
+  `secrets create`, `versions add|access`, `sql …`, `scheduler …`, `domain-mappings create`. In `--apply`
+  mode each step first checks (read-only `describe`) that its target exists, else exits 1 with "<name> does
+  not exist — it is created by smallTechOrg/infra (gcp/ai-agent-boilerplate0/product_code0.tf); merge that
+  PR first". `--allow-unauthenticated` is dropped (the `allUsers` invoker bindings are Terraform's).
+- Removed steps `apis registry bucket accounts secrets database iam scheduler`: `--only` naming one exits 2
+  with "step <s> is owned by smallTechOrg/infra (product_code0.tf); deploy.sh only rolls out images". The
+  `B3` and `TENANTS` knobs and every secret-value helper (`add_secret_value`, `random_*`, `secret_value`,
+  `db_url_value`, `create_sql_user`, the SQL Admin `curl`) are deleted; deploy.sh then handles **no secret
+  value at all**. Kept read-only: `secret_has_version` (Cloud Run refuses a reference to a versionless
+  secret: the Claude-token gate and the conditional `CODE0_GITHUB_TOKEN` mount stay).
+- `PUBLIC_URL` defaults to `https://code0.smalltech.in` (so `CODE0_PUBLIC_URL` in the service env is the
+  custom domain); `INTERNAL_URL` stays `SERVICE_URL` (the run.app URL). The top comment and `usage` describe
+  the ownership split; the stale `SERVICE_MAX_INSTANCES` comment ("demos + background loops stay coherent")
+  becomes "one instance: the SSE caps and the per-process tick lock assume one".
+- `verify` keeps every Phase 5 and B3 read-only check and adds: `curl -sS -o /dev/null -w '%{http_code}
+  %{redirect_url}' ${SERVICE_URL}/login` must be `302 ${PUBLIC_URL}/login` (fail closed); `curl -fsS
+  ${PUBLIC_URL}/health` and the domain mapping's `Ready` condition (`gcloud beta run domain-mappings
+  describe --domain <host> --region <region> --format=…`) are **warn only** (`WARN domain: …`: the managed
+  certificate is issued asynchronously).
+- Dry run stays the default, makes **0 gcloud calls**, prints every command; `shellcheck` clean.
+
+**Run.app URL during the transition — decision** (spec/architecture.md → "Custom domain and canonical
+host"): > **Assumed:** in production, a browser **page** request (GET/HEAD) that arrives on any host other
+than `CODE0_PUBLIC_URL`'s gets **302** to the same path and query on `CODE0_PUBLIC_URL`; everything a
+machine calls keeps working on the run.app host and is never redirected (`/api/`, `/internal/`, `/mcp`,
+`/health`, `/healthz`, `/static/`, `/apps/`, `/favicon.ico`, and `/auth/zer0/callback` so a sign-in
+started before the switch can finish where it began). 302, not 301/308: nothing is cached permanently, so
+the domain can be rolled back. The OIDC `redirect_uri` is always `CODE0_PUBLIC_URL/auth/zer0/callback`;
+the session cookie is host-only, so a person signed in on the run.app host signs in once more on the
+custom domain. The origin guard also accepts the origin of `CODE0_INTERNAL_URL` (code0's own run.app
+origin), so an already-open run.app tab's API calls keep working instead of getting 403. Demos stay on
+the `code0-demos` run.app origin, cross-site to `code0.smalltech.in`.
+
+**Required tests R1-D:**
+- `test_canonical_host.py`: production settings with `CODE0_PUBLIC_URL=https://code0.smalltech.in`:
+  `GET /` with `Host: code0-870371939888.us-central1.run.app` → 302 `Location: https://code0.smalltech.in/`,
+  `Cache-Control: no-store`; `/b/b_aaaaaaaaaa?x=1` and `/login?next=/b/b_x` keep path and query; HEAD → 302;
+  `POST /auth/logout` on the run.app host is not redirected; `/api/me`, `/internal/tick`,
+  `/internal/demos/b_aaaaaaaaaa`, `/mcp`, `/health`, `/healthz`, `/static/app.css`, `/apps/b_aaaaaaaaaa/`,
+  `/favicon.ico`, `/auth/zer0/callback?code=x&state=y` are not redirected; `Host: code0.smalltech.in` → no
+  redirect; `CODE0_ENV=local` (Host `127.0.0.1:8011`, public URL `http://localhost:8001`) → never redirects.
+- `test_origin_guard.py` additions (same production config, `CODE0_INTERNAL_URL` = the run.app URL):
+  `Origin: https://code0.smalltech.in` → allowed; `Origin` = the run.app origin → allowed;
+  `Origin: https://zer0.smalltech.in` → 403; `Sec-Fetch-Site: same-site` → 403 (another `*.smalltech.in`
+  page); `Origin` = the demos run.app origin → 403.
+- `test_redirect_uri_public_url.py`: the authorize URL's `redirect_uri` and the token exchange's
+  `redirect_uri` are `https://code0.smalltech.in/auth/zer0/callback` under that config (fake issuer).
+- `test_deploy_static.py` (rewritten for the new plan; each deleted test named in the report with its
+  replacement): the default dry run prints steps `image migrate job demos service verify` in that order,
+  0 gcloud calls; it contains `gcloud builds submit`, `gcloud run jobs update code0-migrate`, `gcloud run jobs
+  execute code0-migrate … --wait`, `gcloud run jobs update code0-worker … --task-timeout 23400s`, `gcloud run
+  services update code0-demos … --args demos … --clear-network --clear-secrets`, `gcloud run services update
+  code0 …` with `CODE0_PUBLIC_URL=https://code0.smalltech.in` and
+  `CODE0_INTERNAL_URL=https://code0-870371939888.us-central1.run.app`, and the revision-cleanup line; it
+  contains **none** of: `services enable`, `artifacts repositories create`, `buckets create`,
+  `service-accounts create`, `secrets create`, `versions add`, `versions access`, `add-iam-policy-binding`,
+  `remove-iam-policy-binding`, `sql databases`, `sql users`, `scheduler jobs create`, `scheduler jobs
+  update`, `domain-mappings create`, `gcloud run deploy`, `gcloud run jobs deploy`,
+  `--allow-unauthenticated`; `--only iam` (and every other removed step) → exit 2 with the infra pointer;
+  `--apply` against recording stubs where `describe` of `code0-demos` fails → exit 1 with the infra
+  pointer and no `update` call recorded; with every target present → calls in the order image, migrate
+  update, migrate execute, job, demos, service, revision cleanup, verify; verify exits 1 when
+  `${SERVICE_URL}/login` is not `302 ${PUBLIC_URL}/login`, and only warns (exit 0) when the custom domain's
+  `/health` fails or the mapping is not Ready; the text of `deploy/deploy.sh` contains neither `versions
+  access` nor `versions add`; the existing Dockerfile/ignore-file tests stay; shellcheck clean.
+
+**Gate R1-D:** the R1 code slice gate with `code0_r2p1_r1d_1_test`, plus `shellcheck deploy/*.sh && bash
+deploy/deploy.sh > /tmp/code0_r2p1_r1d_plan.txt && ! grep -qE 'gcloud run (jobs )?deploy|iam-policy-binding|secrets create' /tmp/code0_r2p1_r1d_plan.txt` → exit 0.
+
+#### R1-L — public landing page (dark)
+
+**Decision** (spec/ui.md → "Screen 1 — Landing and sign-in"): `GET /` for a signed-out visitor answers
+**200** with the landing page (no redirect); `GET /login` renders the **same** page (it stays the target of
+`/b/<id>`, `/settings` and 401 redirects, `?next=` and `?error=`); the signed-in `/` is the app,
+functionally unchanged. > **Assumed:** the whole app goes dark, not only the landing: every colour in
+`app.css` is already a `:root` token (no hard-coded colour below `:root`), so the dark theme is a token
+swap plus the `color-scheme` / `theme-color` meta tags — one consistent family.
+
+**Owns / changes:** `src/code0/web/routes.py` (`/` signed-out → landing; `render_login()` renders
+`landing.html`), `src/code0/web/pages.py` (only: `ERROR_SHELL`'s meta tags), new
+`src/code0/web/static/landing.html`, `src/code0/web/static/login.html` (deleted), `static/login.js`
+(drives the landing: flags, `next`, known error codes — same rules as today), `static/app.css` (dark tokens
++ landing section styles), `static/index.html`, `build.html`, `settings.html`, `forbidden.html`,
+`notfound.html` (only: `color-scheme` and `theme-color` meta), `tests/e2e/test_landing.py` (new),
+`tests/e2e/test_ui_fake.py` (only: `dev_login` no longer expects a redirect from `/`; the signed-out `/`
+assertions (≈ lines 513, 542, 1038) expect the landing; the focus-ring contrast is measured against the
+page background instead of white), `tests/unit/web/test_pages.py` (only: `landing.html` instead of
+`login.html`, dark meta), new `tests/unit/web/test_landing_route.py`, `README.md` (only: the Run section —
+landing and dark theme).
+
+**Content and visual rules:** spec/ui.md → "Screen 1 — Landing and sign-in" (exact copy and test ids) and
+"Design system" (dark tokens; the traits shared with zer0.smalltech.in). The builder studies
+`https://zer0.smalltech.in` read-only with `curl` and the source in the git submodule
+`/Users/sai/workspace/code/zer0/web` (`code/src/app/globals.css`, `code/src/app/components/zer0/zer0Home.tsx`)
+— shares palette, typography and layout rhythm, copies no branding text, logo or script, and never presents
+code0 as Zer0.
+
+**Required tests R1-L:**
+- `tests/unit/web/test_landing_route.py`: `GET /` with no session → 200, `Cache-Control: no-store`, body
+  contains `data-testid="landing"` and not `data-testid="idea-form"`; with a valid session → the app shell
+  (`idea-form`); `GET /login` → the landing; `GET /b/b_x` signed out → 302 `/login?next=/b/b_x`
+  (unchanged); the landing's `data-zer0` / `data-dev` flags follow the settings.
+- `tests/e2e/test_landing.py` (Playwright; own live server via `e2e_support.start_server` on port 8017,
+  `CODE0_DEMOS_PORT=0`, `CODE0_DEV_LOGIN=1`, Zer0 configured with a `tests/fixtures/fake_issuer.py`
+  instance so the CTA shows; screenshots to `$CODE0_SHOTS_DIR` when set, else the test's tmp dir):
+  1. at 375×800 and 1280×900, signed out: `page.goto(base + "/")` stays on `/`; `landing-hero` visible
+     with the h1 "Describe an idea. Get a working app."; `how-it-works` has 4 `how-step`; `coming-next`
+     visible; `landing-footer` contains "smallTech"; `signin-zer0` visible with text "Sign in with Zer0",
+     `href` starting `/auth/zer0/start`, bounding box ≥ 44 px tall and wide; `dev-login-form` visible;
+     `document.documentElement.scrollWidth <= window.innerWidth`; the computed `color-scheme` contains
+     `dark` and the body background's relative luminance ≤ 0.05; contrast ≥ 4.5 for the h1, the lead and
+     the CTA label against their backgrounds; screenshots `landing-375.png`, `landing-1280.png`;
+  2. keyboard: the first Tab focuses `skip-link`; `signin-zer0` is focused within 6 more Tabs and shows a
+     2px solid outline whose colour has ≥ 3:1 contrast with the page background;
+  3. signed in (dev form on the landing, role editor) at 375 and 1280: URL is `/`, `idea-form` visible, no
+     `landing-hero`, no horizontal overflow at 375; screenshots `home-375.png`, `home-1280.png`;
+  4. `/login?next=/b/b_x` → the landing, CTA `href` = `/auth/zer0/start?next=/b/b_x`, `dev-next` value
+     `/b/b_x`; `/login?next=https://evil.example/` → CTA `href` = `/auth/zer0/start` (path-only `next`).
+- `test_ui_fake.py` stays green with its edits; `test_contrast_tokens_and_focus_ring` keeps its thresholds
+  (badge ≥ 4.5, field border ≥ 3, ring ≥ 3 — now against the dark background); `assert_visual_home`'s amber
+  dot check still holds.
+
+**Gate R1-L:** the R1 code slice gate with `code0_r2p1_r1l_1_test`, plus
+`CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_r1l_1_test?host=/tmp' CODE0_SHOTS_DIR=/Users/sai/workspace/code/.code0-reviews/round2-p1-shots uv run pytest tests/e2e/test_landing.py -q`
+→ green and the four screenshots exist in that directory.
+
+#### R1 gate (all must pass, in order)
+1. **Migration round-trip** on a scratch DB: `createdb code0_r2p1_r1g_1_mig && export CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_r1g_1_mig?host=/tmp' && uv run alembic upgrade head && uv run alembic current | grep -q '0005_hardening (head)' && uv run alembic downgrade -1 && uv run alembic upgrade head && unset CODE0_DATABASE_URL`.
+2. **Full pytest:** `createdb code0_r2p1_r1g_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_r1g_1_test?host=/tmp' uv run pytest -q` → 0 failed, 7 skipped, passed ≥ 2276 + every test R1 added.
+3. **Playwright:** `CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p1_r1g_1_test?host=/tmp' CODE0_SHOTS_DIR=/Users/sai/workspace/code/.code0-reviews/round2-p1-shots uv run pytest tests/e2e/test_ui_fake.py tests/e2e/test_landing.py -q` → green.
+4. **Deploy script:** `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_r2p1_r1g_plan.txt` → exit 0; the plan is exactly "R1 deploy plan"; `test_deploy_static.py` (in step 2) saw 0 gcloud calls.
+5. **ONE real-CLI e2e:** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build.py -q -s` → passes with the Phase 5 assertions (Phase 5 gate step 5: absolute `demo_url` on the demos port, 307 from the service origin, CSP sandbox, the round-trip through `demo_url`, the `/internal/demos/<id>` 200 log line).
+6. **Whole-tree drift audit** (qa-auditor) → CLEAN: Phase 5 gate step 6's list, plus: no spec or doc says the service runs its loops in production; architecture "R1 deploy plan" = `deploy.sh`'s dry run; `deploy/README.md` and README describe the infra ownership split, the custom domain and the image-only deploy; spec/ui.md's landing copy and test ids = `landing.html`; no `login.html` reference left outside history notes; no claim that the current theme is light (pre-R1 history notes excepted).
+7. **Infra PR open** on `smallTechOrg/infra` (branch `code0-terraform-<YYYYMMDD-HHMM>`) with `tofu fmt -check` and `tofu validate` green (and the read-only plan, or CI's plan comment, meeting R1-T step 3); its URL in the gate report.
+8. Working tree clean; committed by the orchestrator (`round2-r1: hardening close-out, terraform, domain, landing`).
+
+**PENDING items (R1, for the root)**
+- **PENDING-HUMAN (root):** read the infra PR's plan (CI comment), then merge it — CI applies (imports,
+  `code0-demos` shell, `code0-demos` / `code0-scheduler` SAs, the tick, the domain mapping). If creating
+  the domain mapping fails (no verified domain owner on the apply identity): `gcloud beta run
+  domain-mappings create --service code0 --domain code0.smalltech.in --region us-central1` as the owner,
+  then turn the mapping into an import in a follow-up infra commit.
+- **PENDING-DEPLOY (root), after the merge:** `deploy/deploy.sh --apply` from the R1 commit (steps image →
+  migrate (`0005_hardening`, expand-only) → job → demos → service → verify). Then the deployed e2e:
+  `CODE0_REAL_E2E=1 CODE0_E2E_BASE_URL=https://code0.smalltech.in CODE0_E2E_SESSION_COOKIE='<code0_session
+  value from a sign-in on code0.smalltech.in>' uv run pytest tests/e2e/test_real_build.py -q -s` → a
+  `demo_url` on `code0-demos-870371939888.us-central1.run.app`.
+- **PENDING-HUMAN (root):** remove any leftover `code0-worker` binding the infra PR body or `verify` lists
+  (`gcloud storage buckets remove-iam-policy-binding …` / `gcloud secrets remove-iam-policy-binding …`).
+- **PENDING-HUMAN (follow-up infra PR, after the certificate is issued):** add `code0.smalltech.in` to
+  `local.public_hosts` (uptime check + "Public endpoint down" alert).
+- Carried from Phase 5: owner accepts "What a demo can reach"; GCS retention decision; apply `0005_hardening`
+  to the local dev DB `code0` (`uv run alembic upgrade head`).
+- **Already done by the root/owner:** GoDaddy CNAME `code0` → `ghs.googlehosted.com` is live; Zer0 client
+  `code0` has the redirect `https://code0.smalltech.in/auth/zer0/callback`.
+
+**How the user tests R1:** locally, `uv run python -m code0` and open http://localhost:8001/ signed out:
+the dark product page with "Sign in with Zer0" (and the dev sign-in box); sign in (dev) → the app, dark;
+everything else works as before. After the root's merge + deploy: open `https://code0.smalltech.in/` →
+landing → "Sign in with Zer0" → back on `code0.smalltech.in` signed in; the old
+`https://code0-870371939888.us-central1.run.app/` redirects to the custom domain; demos still open on
+`code0-demos-….run.app`. In the infra repo, `tofu plan` on `main` shows no code0 change.
+
+### R2 — Multi-tenant (SMA-252)
+
+**Goal:** any member of any Zer0 tenant who has a code0 role signs in at `code0.smalltech.in` and works in
+their own tenant: builds, revisions, demos (still public by link), settings and Claude status are
+isolated per tenant; a tenant with its own Claude login builds on it, every other tenant builds on the
+owner's login, uncapped, through a policy seam that can later rate-limit it or hand Claude setup to Zer0.
+
+Capabilities: `sign-in` (tenant from the ID token), `tenant-settings` (per-tenant login for any tenant),
+`autonomous-build` / `intake` / `iterate` / `zer0-agent` (tenant-scoped everywhere), plus the Claude
+login policy seam. Design seams: spec/architecture.md → "Round 2 design seams" → R2. **Detailed contracts
+to be detailed when the phase starts.**
+
+Decisions recorded now:
+- > **Assumed:** the tenant is the ID token's `tenant` claim; the `tenant == CODE0_ZER0_TENANT` check and
+  the `tenant=` authorize parameter go (Zer0 handles multi-membership and tenant choice);
+  `CODE0_ZER0_TENANT` remains only as the **owner tenant** (whose owner login is the default).
+- > **Assumed:** concurrency is **one build at a time per Claude login**, not per tenant and not global:
+  a tenant with its own login has its own slot; all tenants on the owner login share one slot (the
+  owner login is one Pro subscription; parallel builds on it would only reach its usage limit sooner and
+  its limit state is shared). The queue shows the position in that slot's queue.
+- > **Assumed:** per-tenant Claude logins keep the `secretmanager` store; secrets for new tenants are
+  created by code0 under an IAM condition limited to the `code0-claude-token-` prefix (an infra PR), not
+  pre-declared per tenant in Terraform (tenants appear at runtime).
+
+Slices (sequential): **R2-A** foundations (settings, migration for the login-pool key on the slot /
+Claude status if needed, `ClaudeLoginPolicy` stub, fake issuer minting tokens for two tenants);
+**R2-B** sign-in for any tenant (+ dev login gains a tenant field locally); **R2-C** isolation pass — every
+API, SSE, MCP tool, export, download and internal route scoped by tenant, with a cross-tenant test per
+endpoint; **R2-D** `ClaudeLoginPolicy` + per-login slots + Claude status per login; **R2-E** tenant
+settings for any tenant (secret creation under the prefix condition) + the infra PR; **R2-F** UI (tenant
+name in the header, Settings, the owner-login note) + e2e; **R2 gate**; the last slice removes the "one
+tenant per deployment" out-of-scope line.
+
+Gate: R1's rules with `code0_r2p2_<slice>_<n>_test`; an isolation suite where tenant B's session, MCP
+identity and build tokens get 404 / refused on every one of tenant A's resources; one real e2e: a build in
+a second tenant on the owner login (fallback) runs to `succeeded`, and its demo opens by link signed out;
+drift audit CLEAN. PENDING: Zer0 admin gives code0 roles to members of other tenants; infra PR for the
+secret-creation condition.
+
+### R3 — GitHub via Zer0 (SMA-250)
+
+**Goal:** code0 reaches GitHub only with tokens borrowed from Zer0 (zer0 `spec/identity.md` C.1/C.5 token
+exchange, `audience=github`): (1) a new MVP build exports into the **tenant's** GitHub org; (2) an editor
+picks one of the tenant's repositories, describes a change, approves code0's plan, and gets a pull request
+(draft until the repo's own tests pass) — never a push to the default branch, never a merge, never a cloud
+resource for the tenant's repo, no `/apps` demo.
+
+Capabilities: `export` (borrowed token, tenant org), new `repo-change` (plan → approve → branch → tests →
+PR). Design seams: spec/architecture.md → "Round 2 design seams" → R3; spec/agent.md → "Round 2 seams".
+**Detailed contracts to be detailed when the phase starts.**
+
+Decisions recorded now:
+- > **Assumed:** a Zer0 GitHub connection is required in production; without it the UI shows the plain
+  sentence "Connect GitHub for your team in Zer0 first." `CODE0_GITHUB_TOKEN` stays only as a local/test
+  path; the production `code0-github-token` mount is retired once R3's export is verified (infra
+  follow-up).
+- > **Assumed:** the **service** does all GitHub I/O with the borrowed token (clone → bundle, push the
+  `code0/<id>` branch from the worker's bundle, open/update the PR, read check runs and deployments); the
+  worker never holds a GitHub token (B3 stays intact), so a build session cannot push to the default
+  branch even if a repo's content tries to make it.
+- The zer0 PR (PENDING-HUMAN to merge): a code-write scope, e.g. `github:code.write` → `contents:write`
+  (+ `workflows: read`, `deployments: read` for CI status and preview links). The Zer0 GitHub App
+  `zer0-by-smalltech` already has `contents:write`, `administration:write`, `deployments:read`, accepted
+  on smallTechOrg; other orgs accept it themselves (PENDING-HUMAN per org).
+
+Slices (sequential): **R3-A** zer0 PR (scope) — external repo; **R3-B** token-exchange client + fake Zer0
+exchange; **R3-C** export via the borrowed token into the tenant org; **R3-D** repo change: data model,
+repo picker (list via the borrowed token), plan session (read-only) and the PLAN card (files, approach, a
+design mock for UI changes); **R3-E** approval (editor) → working session on branch `code0/<id>` → the
+repo's own tests (detected command) → results; **R3-F** PR open (draft until tests pass) with summary,
+test results, risks, before/after screenshots when the app can run in the worker sandbox, and the repo's
+preview-deploy link when its CI provides one; **R3-G** UI + e2e; **R3 gate**.
+
+Gate: `code0_r2p3_<slice>_<n>_test`; the fake GitHub (extended: branches, PRs, check runs, deployments)
+and fake Zer0 exchange suites, including "no push to the default branch ever" and "the worker env holds
+no GitHub token"; one real e2e against a smallTechOrg sandbox repository: a change ends as an open PR
+(draft → ready after tests), never merged; drift audit CLEAN.
+
+### R4 — Zer0 MCP (SMA-251)
+
+**Goal:** Zer0 routes code tasks to code0 and falls back to its own GitHub tools (`tools0 github_*`) only
+when code0 errors or is unavailable; code0's MCP surface grows to `start_build` (exists),
+`start_repo_change` (plan approval in the code0 UI or through a Zer0 confirm), build/change status with
+links, and `ask_code` (read-only Q&A about a repo with a borrowed `github:read` token).
+
+Capabilities: `zer0-agent` (new tools), `repo-change` (MCP entry). Design seams: spec/architecture.md →
+"Round 2 design seams" → R4. **Detailed contracts to be detailed when the phase starts.**
+
+Decisions recorded now:
+- > **Assumed:** `ask_code` runs as a short worker job execution (kind `ask`, no secrets, read-only
+  tools), never inside the service: Claude reading untrusted repo text in the service container could be
+  steered into reading the service's env.
+- Registration in Zer0: `MCP_AGENTS += code0|https://code0.smalltech.in/mcp`, bearer
+  `zer0-mcp-token-code0` = `code0-mcp-token` (infra: code0 joins `zer0_agents` / `zer0_mcp_agents` in
+  `platform_runtime_accounts.tf`); Zer0's routing change is a zer0 PR (PENDING-HUMAN to merge).
+
+Slices (sequential): **R4-A** infra + zer0 PRs (registration, routing with fallback); **R4-B**
+`start_repo_change` + approval via Zer0 confirm; **R4-C** status/links tool for builds and changes;
+**R4-D** `ask_code` (ask job); **R4-E** e2e with the fake signer + MCP client; **R4 gate**.
+
+Gate: `code0_r2p4_<slice>_<n>_test`; MCP client suites per tool (viewer/editor, linked/unlinked, replayed
+`jti`, cross-tenant refusal); one real `ask_code` e2e on a sandbox repo; PENDING-HUMAN: in Slack, "ask
+code0 what <repo> does" answers, and with code0 stopped Zer0 falls back to its GitHub tools; drift audit
+CLEAN.
