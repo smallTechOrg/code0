@@ -529,9 +529,9 @@ tick, non-blocking worker), `intake` (lease, actionable query, idle cancel), `it
 | **5C Demo start control (H1, M6, L5)** | `demos/manager.py` (semaphore, dedicated executor, queue cap, per-IP first-hit limiter, 30 s negative cache (`NO_DEMO_TTL_S`, LRU `MAX_NO_DEMO` = 4096), per-IP lookup budget, bounded counters/states), `demos/app.py` (only: 429 / busy pages, client IP), `src/code0/__main__.py` (only: the demos uvicorn server with `proxy_headers=False`), `demos/launcher.py` (launch argv, `server_in_lock` (root-project dependency walk incl. requested extras, excluding the root's optional/dev groups; False on missing/symlinked/malformed/>4 MB/rootless lock — architecture.md "Interfaces"), `LEGACY_UVICORN`/`LEGACY_GUNICORN` pins), `demos/manifest.py` (missing server = manifest problem), `prompts/_rules.md` (RUN MANIFEST server rule) + the `build.md` golden file, `tests/fixtures/mvp_fastapi/**`, `mvp_flask/**`, `mvp_spy/**` (server in `uv.lock`), new `tests/fixtures/mvp_legacy/**` (no server in its lock), `tests/unit/demos/test_start_control.py`, `tests/unit/demos/test_launch_argv.py`, `tests/integration/demos/test_legacy_server.py`, `tests/integration/worker/test_manifest_server.py` | 5B |
 | **5D Demos service + Google ID tokens + all Phase 5 deploy (B2 cloud)** | `auth/google_idtoken.py` (Google branch), `demos/source.py` (only: `MetadataIdTokenProvider`, `GCE_METADATA_HOST`-aware), `src/code0/__main__.py` (only: the production `demos` entry), `deploy/deploy.sh`, `deploy/README.md`, `deploy/Dockerfile` (only: the import check adds `code0.demos.app`), `tests/unit/deploy/test_deploy_static.py`, `tests/fixtures/fake_google_oidc.py` (new; also serves a fake metadata `identity` endpoint), `tests/unit/auth/test_google_idtoken.py`, `tests/integration/demos/test_demos_service_auth.py` | 5B, 5C |
 | **5E Background work while scaled to zero (H4, M2)** | `builds/tick.py` (real: `run_tick`, `nudge`, `NudgeMiddleware`, `POST /internal/tick`), `intake/service.py` (only: `builds_needing_round` as one SQL, `cancel_idle`), `intake/loop.py` (only: uses the SQL; module-level `submit`), `auth/sessions.py` (only: `prune_expired`), `notify/outbox.py` (only: `prune`), `tests/unit/intake/test_actionable_sql.py`, `tests/integration/builds/test_tick.py`, `tests/integration/builds/test_nudge.py`, `tests/integration/intake/test_idle_cancel.py`; **5D-audit follow-ups:** `demos/internal_routes.py` (only: the `verify_internal_caller` call via `run_in_threadpool`), `auth/google_idtoken.py` (only: the key cache — stale-while-refetch-fails ≤ 24 h, throttle kept on failure), `deploy/deploy.sh` and `deploy/README.md` (only: the `verify` probes and the H3 "from 5F on" comment wording — architecture.md → "Phase 5 deploy plan"), `tests/unit/deploy/test_deploy_static.py`, `tests/unit/auth/test_google_idtoken.py` (only: cache cases), new `tests/integration/demos/test_internal_auth_offloop.py`, `tests/integration/demos/test_demos_service_auth.py` (only: the ~143 placeholder → strict 401) | 5D (verifier), 5A |
-| **5F Pause = checkpoint and exit (H3) + state machine (M8) + `queue.py` split (M10)** | new `builds/lifecycle.py`, `builds/dispatcher.py`, `builds/cards.py`; `builds/queue.py` (→ re-export facade), `builds/worker_ops.py` (`parked`, `_succeed` via `transition` + `cancel_pending`, `_pause` edges, claim `after_limit`), `builds/internal_routes.py` (only: claim/transition payloads), new `worker/wip.py`, `worker/session.py` (only: `pause_and_exit`, the `after_limit` start), `worker/api.py` (only: `WorkerBuild.after_limit`), `tests/fixtures/stub_worker.py` (park), `tests/unit/builds/test_lifecycle_edges.py`, `tests/unit/worker/test_wip.py`, `tests/integration/builds/test_pause_exit.py`, `tests/integration/worker/test_pause_exit_worker.py` | 5E (tick re-dispatches parked builds) |
-| **5G Worker I/O off the stream reader (H5)** | new `worker/uploader.py`, `worker/sender.py`; `worker/session.py` (only: `_on_line`, `_post`, `_flush_events`, `_save_session_id`, `_claude_status`, `_snapshot` wiring), `worker/checkpoint.py` (job form, state captured at submit), `worker/api.py` (only: per-call `budget_s`, `checkpoint()`), `builds/internal_routes.py` (only: `POST …/checkpoint`), `builds/worker_ops.py` (only: `register_checkpoint`), `tests/unit/worker/test_uploader.py`, `tests/unit/worker/test_sender.py`, `tests/integration/worker/test_nonblocking_io.py`, `tests/integration/builds/test_checkpoint_registration.py` | 5F |
-| **5H A revision's code (H2, L2, M7)** | new `builds/code.py`; `builds/iterate.py` (copy the code key; `bundle_kind='base'`), `builds/routes.py` (only: `has_bundle`/`phase4_detail` via `code_key`; `list_builds` batching), `builds/retry.py` (L2), `export/download.py`, `export/service.py` (only: the bundle key), `demos/internal_routes.py` (only: the code key), `demos/partial.py` (only: `gated_commits`), `tests/unit/builds/test_code_key.py`, `tests/integration/iterate/test_code_fallback.py`, `tests/integration/builds/test_retry_latest.py`, `tests/integration/builds/test_list_query_count.py` | 5G (`bundle_kind='repo'` registration) |
+| **5F Pause = checkpoint and exit (H3) + state machine (M8) + `queue.py` split (M10)** | new `builds/lifecycle.py`, `builds/dispatcher.py`, `builds/cards.py`; `builds/queue.py` (→ re-export facade), `builds/worker_ops.py` (`parked`, `_succeed` via `transition` + `cancel_pending` and setting `bundle_kind='repo'` (the final snapshot stored `repo.bundle`), `_pause` edges, claim `after_limit`), `builds/internal_routes.py` (only: claim/transition payloads), new `worker/wip.py`; `parked_at` is cleared by the claim and by `finish()` (any terminal end) — **not** by the interruption requeue (a re-dispatched parked build whose worker died before claiming still resumes `after_limit`); the watchdog, `recover()` and the requeue re-check parked and the expected `runner_ref` on the locked row (a build that parked or was re-dispatched since the snapshot is left alone); `worker/session.py` (only: `pause_and_exit`, the `after_limit` start), `worker/api.py` (only: `WorkerBuild.after_limit`), `tests/fixtures/stub_worker.py` (park), `tests/unit/builds/test_lifecycle_edges.py`, `tests/unit/worker/test_wip.py`, `tests/integration/builds/test_pause_exit.py`, `tests/integration/worker/test_pause_exit_worker.py` | 5E (tick re-dispatches parked builds) |
+| **5G Worker I/O off the stream reader (H5)** | new `worker/uploader.py`, `worker/sender.py`; `worker/session.py` (only: `_on_line`, `_post`, `_flush_events`, `_save_session_id`, `_claude_status`, `_snapshot` wiring, plus the uploader/sender wiring in `run()`'s `finally`, `_transition`, `pause_and_exit`, `_final_snapshot` (the cancel path drains at most `CANCEL_DRAIN_S` = 30 s) and `_after_limit_start`), `storage/chunklog.py` (`append_log` only buffers; uploads run on the flusher thread, woken by an `Event` when a chunk is due), `worker/checkpoint.py` (job form, state captured at submit; `restore_repo(with_wip=…)` fetches `refs/code0/wip` only for an after-limit start), the 5F audit follow-ups in `builds/dispatcher.py` (parked / expected-`runner_ref` re-checks on the locked row) and `worker/wip.py` (the temporary index seeded from a copy of `.git/index`, else HEAD), `worker/api.py` (only: per-call `budget_s`, `checkpoint()`), `builds/internal_routes.py` (only: `POST …/checkpoint`), `builds/worker_ops.py` (only: `register_checkpoint`), `tests/unit/worker/test_uploader.py`, `tests/unit/worker/test_sender.py`, `tests/integration/worker/test_nonblocking_io.py`, `tests/integration/builds/test_checkpoint_registration.py` | 5F |
+| **5H A revision's code (H2, L2, M7)** | new `builds/code.py`; `builds/iterate.py` (copy the code key; `bundle_kind='base'`), `builds/routes.py` (only: `has_bundle`/`phase4_detail` via `code_key`; `list_builds` batching), `builds/retry.py` (L2), `export/download.py`, `export/service.py` (only: the bundle key), `demos/internal_routes.py` (only: the code key), `demos/partial.py` (only: `gated_commits`), `tests/unit/builds/test_code_key.py`, `tests/integration/iterate/test_code_fallback.py`, `tests/integration/builds/test_retry_latest.py`, `tests/integration/builds/test_list_query_count.py`, `tests/integration/builds/test_phase3_fields.py` (only: adjusted to the 5H contract) | 5G (`bundle_kind='repo'` registration) |
 | **5I Intake, prompts, sessions, streams, ops, dedupe (M1, M3, M4, M5, L9, L1, L6, M10)** | `intake/service.py` (only: lease instead of `round_guard`'s advisory lock), `intake/loop.py` (only: the shared executor), `intake/routes.py` (no `BackgroundTasks`), `zer0/tools.py` (only: created hook → `intake.loop.submit`), `db/engine.py` (pool sizing), `prompts/build.md`, `prompts/iterate.md`, `worker/session.py` + `worker/iterate.py` (only: prompt value wrapping), the `build.md` golden file, `auth/sessions.py` (12 h), `auth/oidc.py` (`strict_aud`, `azp`), `builds/routes.py` (only: SSE caps, lifetime, re-check), `logging.py` (request id, trace), `worker/api.py` (only: `X-Request-Id`), new `src/code0/timefmt.py`, `src/code0/tokens.py` and the call sites of the deduped helpers — re-checked at df46054: `_iso` is defined **four** times (`builds/routes.py`, `builds/timers.py`, `tenants/service.py`, `worker/session.py`; `export/routes.py` imports the `builds/routes.py` one), `resume_label` twice (`builds/worker_ops.py`, `worker/session.py`), `hash_token` twice (`auth/sessions.py`, `builds/queue.py`) plus `queue.new_bridge_token` (used by `builds/worker_ops.py`; `builds/internal_routes.py` calls `queue.hash_token`) — so the call-site files are `builds/lifecycle.py`, `builds/worker_ops.py`, `builds/internal_routes.py`, `builds/timers.py`, `builds/routes.py`, `tenants/service.py`, `worker/session.py`, `auth/sessions.py`, `export/routes.py` (only the helper imports/calls; `notify/zer0.py`'s `_iso_z` — a `Z`-suffixed wire format — stays), `tests/unit/core/test_no_duplicates.py`, `tests/unit/core/test_request_id.py`, `tests/integration/intake/test_intake_lease.py`, `tests/integration/builds/test_sse_limits.py`, `tests/unit/auth/test_strict_aud.py`, `tests/unit/worker/test_prompt_boundary.py`; the `build.md` golden file is `tests/unit/iterate/golden/build_rendered.txt` | 5H |
 | **R1-S Background loops only on the serving revision** (Round 2 R1 addition, built between 5I and 5J) | see Round 2 → R1 → "R1-S" | 5I |
 | **5J Phase gate** | `README.md` (two ports, Phase 5 settings, demos service, scheduler, and R1-S: production runs no in-process loops), `NOTES.md`; fixes only through the owning slice's row | 5A–5I, R1-S |
@@ -752,9 +752,9 @@ and sign-in", "Design system".
 
 | Slice | Owns / changes | Depends on | Gate |
 |---|---|---|---|
-| **5F** | Phase 5 table row 5F (unchanged) | 5E (merged) | slice gate, `code0_r2p1_5f_1_test` + required tests 5F |
-| **5G** | Phase 5 table row 5G (unchanged) | 5F | slice gate, `code0_r2p1_5g_1_test` + required tests 5G |
-| **5H** | Phase 5 table row 5H (unchanged) | 5G | slice gate, `code0_r2p1_5h_1_test` + required tests 5H |
+| **5F** | Phase 5 table row 5F (incl. what the audit accepted) | 5E (merged) | slice gate, `code0_r2p1_5f_1_test` + required tests 5F |
+| **5G** | Phase 5 table row 5G (incl. the audit follow-ups it owns) | 5F | slice gate, `code0_r2p1_5g_1_test` + required tests 5G |
+| **5H** | Phase 5 table row 5H (incl. what the audit accepted) | 5G | slice gate, `code0_r2p1_5h_1_test` + required tests 5H |
 | **5I** | Phase 5 table row 5I (call-site list corrected at df46054) | 5H | slice gate, `code0_r2p1_5i_1_test` + required tests 5I |
 | **R1-S** | below | 5I | slice gate, `code0_r2p1_r1s_1_test` + required tests R1-S |
 | **5J** | Phase 5 table row 5J | 5A–5I, R1-S | Phase 5 gate steps 1–4 (`code0_r2p1_5j_1_*`) |
@@ -807,9 +807,16 @@ suite are unchanged).
   created the executor lazily);
 - `src/code0/notify/routes.py` (only: `start` starts `notify.loop` only when `in_process_loops`);
 - `src/code0/builds/tick.py` (only: new `dispatch_soon()` — the nudge without its 5 s spacing, still
-  single-flight and never blocking, a no-op until armed; the module docstring states the rule);
+  single-flight and never blocking, a no-op until armed; the module docstring states the rule). Because it
+  is single-flight, a `dispatch_soon()` that lands while a nudge is in flight is dropped; a queued build it
+  missed is picked up by the next nudge or tick (≤ 60 s);
 - `src/code0/intake/service.py` (only: right after the transaction in which a round moves the build to
-  `queued` commits, call `code0.builds.tick.dispatch_soon()`, imported inside the function);
+  `queued` commits, call `code0.builds.tick.dispatch_soon()`, imported inside the function; plus the
+  intake follow-ups: `apply_create_options` locks the user row `FOR NO KEY UPDATE` (fixes the same-user
+  create deadlock), `round_guard` answers busy when the lease claim fails on a build still in intake (never
+  runs without a lease), and the lease is released only if it still holds the value this claim set);
+- `src/code0/intake/loop.py` (only: `submit(build_id, retry=True)` for a build whose round is already
+  pending upgrades that pending round to `retry=True`);
 - `src/code0/main.py` (only: the `startup` log line gains `background_loops`: `"in_process"` |
   `"requests_only"`);
 - new `tests/integration/builds/test_serving_revision_only.py`, new `tests/unit/core/test_config_loops.py`.
@@ -951,6 +958,11 @@ code0.smalltech.in --region us-central1` and the mapping becomes an import in a 
 4. The branch is committed, pushed and the PR opened — by the orchestrator, which owns git — and never
    merged; its URL goes into the R1 gate report.
 
+**R1-T status: done.** `smallTechOrg/infra` PR **#94** is open and **not merged**. Its CI plan reads
+`Plan: 32 to import, 7 to add, 13 to change, 0 to destroy.` — the 13 changes are labels only (`product`,
+`env`). The `code0-tick` scheduler job's OIDC `audience` (and `uri`) is the run.app URL
+(`local.code0_service_url`), not the custom domain. Merging it is the root's PENDING item below.
+
 #### R1-D — `deploy.sh` shrinks to image rollout + the custom domain
 
 **Owns / changes:** `deploy/deploy.sh`, `deploy/README.md`, `deploy/cloudbuild.yaml` (only if a step needs
@@ -958,7 +970,9 @@ it), `tests/unit/deploy/test_deploy_static.py`, new `src/code0/canonical_host.py
 (only: add `CanonicalHostMiddleware` between `RequestLoggingMiddleware` and `OriginGuardMiddleware`),
 `src/code0/origin_guard.py` (only: the allowed-origin set adds the origin of `effective_internal_url`),
 `tests/unit/core/test_canonical_host.py` (new), `tests/unit/core/test_origin_guard.py` (additions),
-`tests/unit/auth/test_redirect_uri_public_url.py` (new), `README.md` (only: the Deploy section).
+`tests/unit/core/test_config_phase5.py` (only: the middleware-order test now expects log → canonical host
+→ origin guard → nudge → body cap), `tests/unit/auth/test_redirect_uri_public_url.py` (new), `README.md`
+(only: the Deploy section).
 
 **`deploy/deploy.sh` after R1-D** (spec/architecture.md → "R1 deploy plan" is the exact command list):
 - Steps become `image migrate job demos service verify`. `image`: `gcloud builds submit` (unchanged).
@@ -987,7 +1001,9 @@ it), `tests/unit/deploy/test_deploy_static.py`, new `src/code0/canonical_host.py
   ${PUBLIC_URL}/health` and the domain mapping's `Ready` condition (`gcloud beta run domain-mappings
   describe --domain <host> --region <region> --format=…`) are **warn only** (`WARN domain: …`: the managed
   certificate is issued asynchronously).
-- Dry run stays the default, makes **0 gcloud calls**, prints every command; `shellcheck` clean.
+- Dry run stays the default, makes **0 gcloud calls**, prints every command — before each rollout a
+  `# requires <name> (checked with: gcloud run … describe …)` comment line naming the target `--apply`
+  checks; `shellcheck` clean.
 
 **Run.app URL during the transition — decision** (spec/architecture.md → "Custom domain and canonical
 host"): > **Assumed:** in production, a browser **page** request (GET/HEAD) that arrives on any host other
@@ -1105,7 +1121,10 @@ code0 as Zer0.
 8. Working tree clean; committed by the orchestrator (`round2-r1: hardening close-out, terraform, domain, landing`).
 
 **PENDING items (R1, for the root)**
-- **PENDING-HUMAN (root):** read the infra PR's plan (CI comment), then merge it — CI applies (imports,
+- **PENDING-DEPLOY (root), in order:** merge infra PR #94 → image deploy → migrate → verify (the two items
+  below spell each step out).
+- **PENDING-HUMAN (root):** read the infra PR's plan (CI comment on #94: 32 to import, 7 to add, 13 to
+  change — labels only, 0 to destroy), then merge it — CI applies (imports,
   `code0-demos` shell, `code0-demos` / `code0-scheduler` SAs, the tick, the domain mapping). If creating
   the domain mapping fails (no verified domain owner on the apply identity): `gcloud beta run
   domain-mappings create --service code0 --domain code0.smalltech.in --region us-central1` as the owner,

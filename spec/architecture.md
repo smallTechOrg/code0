@@ -59,7 +59,7 @@ whether the worker is a local process or a cloud job.
 | Internal callers (Phase 5) | `auth/google_idtoken.py`, `builds/tick.py`, `main.py` (`OriginGuardMiddleware`, `NudgeMiddleware`; Round 2 R1: `CanonicalHostMiddleware` from `canonical_host.py`) | Google-signed ID tokens of the demos and scheduler service accounts (no shared secret); the tick; the cross-site refusal for `/api/*` / `/internal/*`; the per-request nudge; (R1) production page requests on a non-canonical host → 302 to `CODE0_PUBLIC_URL` |
 | Web | `web/routes.py`, `web/pages.py`, `web/static/` | pages `/` (Round 2 R1: the landing page for signed-out visitors, the app when signed in), `/login` (R1: the same landing page), `/b/{id}`, (Phase 4) `/settings`; static assets (versioned `?v=`, cached; UI polish round 1); `/favicon.ico`; styled HTML 404/error pages; (R1) one dark theme |
 | Prompts | `prompts/*.md` | intake, intake_repair, build, resume_after_limit, resume_from_checkpoint, repair_demo; Phase 3: retry_with_hint; Phase 4: iterate, `_rules` (spec/agent.md) |
-| Notifications (Phase 3) | `notify/base.py`, `notify/zer0.py`, `notify/log.py`, `notify/outbox.py`, `notify/messages.py`, `notify/loop.py`, `notify/routes.py` | `Notifier` selection, outbox sweep (loop every 5 s + bounded sweep inside `/finished`), prefs + per-build toggle API |
+| Notifications (Phase 3) | `notify/base.py`, `notify/zer0.py`, `notify/log.py`, `notify/outbox.py`, `notify/messages.py`, `notify/loop.py`, `notify/routes.py` | `Notifier` selection, outbox sweep (loop every 5 s locally only + bounded sweep inside `/finished` and every tick), prefs + per-build toggle API |
 | Partial demos (Phase 3) | `demos/partial.py` (+ `launcher.prepare(ref=)`, ref-aware `manager`) | last gated commit from events; serve it for failed/retrying builds |
 | Hint & retry (Phase 3) | `builds/retry.py`, `builds/queue.py`, `worker/session.py`, `prompts/retry_with_hint.md` | `failed → queued` with a hint; worker retry path (spec/agent.md §4.7) |
 | Worker API (Phase 4, B3) | `builds/internal_routes.py`, `builds/worker_ops.py`, `worker/api.py`, `storage/service.py`, `storage/grants.py` | the worker's only interface: claim, heartbeat, events, transitions, storage grants (spec/api.md) |
@@ -128,7 +128,7 @@ def get_notifier() -> Notifier: ...                      # by CODE0_NOTIFIER; re
 # notify/outbox.py
 def sweep(limit: int = 50, budget_s: float = 10.0, build_id: str | None = None) -> int: ...
     # enqueue new rows, send due ones within budget_s; build_id → that build's rows first; returns sent count
-# notify/loop.py: start(app)/stop(app) — sweep every 5 s while the service is up
+# notify/loop.py: start(app)/stop(app) — sweep every 5 s while the service is up (R1: CODE0_ENV=local only)
 
 # demos/partial.py (3A stub → 3C)
 @dataclass(frozen=True)
@@ -570,15 +570,17 @@ spec capability files listed in `spec/capabilities/index.md`.
 - **Writes:** single uploads are atomic on GCS. `repo.bundle`/`state.json` have one writer (the build's
   worker) and are overwritten unconditionally; stream chunks are create-only (`if_generation_match=0`).
 - **Append on immutable objects:** lines buffer in memory per build and flush as numbered chunks
-  `builds/<id>/stream/<n>.jsonl` when the buffer reaches 256 KiB, when its oldest line is 5 s old (on the
-  next append or via a background flusher thread), and on `flush_log()` (the worker calls it when the
-  session ends). A new process lists the prefix once and continues after the highest chunk; a 412 on a
+  `builds/<id>/stream/<n>.jsonl` when the buffer reaches 256 KiB, when its oldest line is 5 s old, and on
+  `flush_log()` (the worker calls it when the session ends). Phase 5 (5G, `storage/chunklog.py`):
+  `append_log` never uploads — it only buffers and, when a chunk is due, wakes the background flusher
+  thread (a `threading.Event`; the thread also polls for age-due buffers), which does the upload;
+  `flush_log()` stays synchronous. A new process lists the prefix once and continues after the highest chunk; a 412 on a
   chunk means another writer owns that number, so we move on instead of overwriting. `read_log`
   concatenates chunks in numeric order. Chosen over `compose` (rewrite per append, 32-source cap).
   A hard kill can lose at most ~5 s of raw log lines (never events, bundles, or state).
-  Uploads never run while holding the buffer lock (appenders never wait on the network; an append that
-  finds an upload in flight just buffers). After a failed flush the buffer backs off (1 s, 2 s, … ≤ 60 s):
-  appends keep buffering without retrying the upload on every line; `flush_log()` still tries at once.
+  Uploads never run while holding the buffer lock (appenders never wait on the network). After a failed
+  flush the buffer backs off (1 s, 2 s, … ≤ 60 s): appends keep buffering and the flusher retries once the
+  backoff is over; `flush_log()` still tries at once.
   The buffer is bounded at 8 MiB per build: beyond it the oldest lines are dropped and counted
   (`stream_log_lines_dropped` log line). (slice 2C hardening)
 - **Retries/timeouts:** every call passes google-api-core's `DEFAULT_RETRY` (exponential backoff on
@@ -656,7 +658,8 @@ spec capability files listed in `spec/capabilities/index.md`.
   (`compose_error`, logged `notify_compose_error`); the sweep goes on. The lease is longer than a whole
   send (Zer0's 20 s total cap), so two concurrent sweeps never send the same row; a crash between claim
   and record only delays the row until the lease ends (Zer0 dedupes by `dedupe_key`).
-- **When it runs:** `notify/loop.py` every 5 s while the service is up (`sweep(limit=50, budget_s=10)`),
+- **When it runs:** `notify/loop.py` every 5 s while the service is up (`sweep(limit=50, budget_s=10)`;
+  Round 2 R1: locally only — in production the loop never starts),
   inside every `POST /internal/tick` (Phase 5: `budget_s=10`), and once inside `POST /internal/builds/{id}/finished` (`sweep(budget_s=5, build_id=<caller>)`: the
   calling build's rows are enqueued and sent first, the rest of the 5 s goes to everyone else's) — on
   Cloud Run (request-based CPU) a scaled-to-zero
@@ -783,7 +786,8 @@ metadata server — can reach only **its own build**.
 - **SecretManagerStore** (`google-cloud-secret-manager`, ADC; project `CODE0_GCP_PROJECT`, required):
   secret `code0-claude-token-<tenant>` (characters a secret id can't hold — anything outside
   `[A-Za-z0-9_-]` — become `_`) must
-  already exist (provisioned by `deploy.sh`, PENDING-DEPLOY) — `put` = `add_secret_version` then disable
+  already exist (the container is Terraform's — `product_code0.tf` in `smallTechOrg/infra` since Round 2
+  R1; before R1 `deploy.sh` created it) — `put` = `add_secret_version` then disable
   older enabled versions; `get` = access `latest` (cached 60 s; `NotFound`/no enabled version → None);
   `delete` = disable all versions. Tests run the real client with REST transport against
   `tests/fixtures/fake_secretmanager.py`.
@@ -1076,7 +1080,8 @@ All in the demos app's `DemoManager` (`demos/manager.py`), a refactor of the exi
   Each step is wrapped (an exception is logged `tick_step_failed` with the step name; the rest still run).
   → 200 `TickResult` counts (never ids). Logged `event=tick`.
 - **Cloud Scheduler job `code0-tick`:** `* * * * *` (UTC), POST to `<service URL>/internal/tick`, OIDC
-  token of `code0-scheduler@…` with audience = the service URL, attempt deadline 300 s, no retries (the
+  token of `code0-scheduler@…` with audience = the service URL (the run.app URL = `CODE0_INTERNAL_URL`,
+  never the custom domain; Terraform in infra PR #94 since R1), attempt deadline 300 s, no retries (the
   next minute is the retry). `code0-scheduler` holds exactly `roles/run.invoker` on the `code0` service
   (the service is public today, so the binding is not what lets the call in — the token check in code0 is;
   the binding keeps the tick working if the service is ever made private). Each tick wakes a
@@ -1133,7 +1138,9 @@ Every claim or advance then happens inside a request to this instance: `POST /in
 `POST /api/builds/{id}/intake/retry` (that build's round); `POST /api/builds/{id}/questions/{card}/answer`
 on an **intake** card (submits that build's next round — new in R1-S, so answering doesn't wait for the
 next tick); MCP `start_build`; and, when a round moves its build to `queued`, `tick.dispatch_soon()` (new in
-R1-S — a nudge without the 5 s spacing) so the build starts at once. Work submitted while the revision was
+R1-S — a nudge without the 5 s spacing) so the build starts at once; it shares the nudge's single-flight
+slot, so one that lands while a nudge runs is dropped and the queued build is picked up by the next nudge
+or tick (≤ 60 s). Work submitted while the revision was
 serving may finish after traffic moves (bounded: an intake round by its 420 s lease, a nudge by its 5 s
 budget); nothing new starts. Locally (`CODE0_ENV=local`) the loops run as before — dev and the test suite
 are unchanged, and the in-process demos server keeps its own reaper (the demos app's reaper, local or in
@@ -1159,7 +1166,10 @@ Worker side: spec/agent.md §4.10. Service side:
   `paused_seconds`, `paused_until = NULL`, a `resumed` event "Resumed after the usage limit", status
   `running` ("Resuming after the usage limit"), a fresh claim, `heartbeat_at = now`, `runner.start`.
   `parked_at` stays set until the claim, whose `WorkerBuild.after_limit` is then `true` (the claim clears
-  it). With the scheduler tick that is ≤ 1 min after `paused_until`.
+  it; so does any terminal end via `finish()`) — also across an interruption requeue of the re-dispatched
+  build whose worker died before claiming. With the scheduler tick that is ≤ 1 min after `paused_until`.
+  The watchdog's interruption paths, `recover()` and the requeue re-check parked and the expected
+  `runner_ref` on the locked row: a build that parked or was re-dispatched since the snapshot is left alone.
 - **MAX_RESUMES:** parking and re-dispatching never touch `resume_attempts`; only a real interruption
   (dead execution / stale heartbeat of a running/waiting build, or a parked build's re-dispatched worker
   that dies before or after its claim) counts.
@@ -1181,7 +1191,10 @@ Worker side: spec/agent.md §4.10. Service side:
 `builds/lifecycle.py` holds `ALLOWED` (the edge table in spec/data.md → "Build lifecycle → allowed
 edges") and `transition(session, build, to, …)`: the only function that changes `builds.status`; it
 returns `False` and writes nothing for an edge not in the table (callers that answer HTTP turn that into
-their existing 409 / `applied: false`). `set_status` becomes private to it. `worker_ops._succeed` goes
+their existing 409 / `applied: false`). The unchecked writer is the private `lifecycle._set_status`;
+`set_status` survives only as a checked facade (`queue.set_status` → `lifecycle.set_status`: the same
+`ALLOWED` check, a disallowed edge raises `AppError(conflict)` and writes nothing) for pre-5F callers —
+new code calls `lifecycle.transition` (as `intake/service.cancel_idle` does since 5I). `worker_ops._succeed` goes
 through it (allowed only from `running`/`waiting`) and calls `questions.cancel_pending` — a give-up of the
 ask bridge can no longer leave a "Needs you" card on a finished build; `_pause` is allowed only from
 `running`/`waiting`.
@@ -1283,6 +1296,17 @@ re-export facade so existing imports and tests keep working; the split removes t
 `queue` ↔ `worker_ops` function-local imports. `worker/session.py` and `web/static/build.js` are not split
 in Phase 5 (H5/H3 move code out of `session.py` into `uploader.py`, `sender.py`, `wip.py`; `build.js`
 belongs to the UI pass).
+
+### Known limitations (deferred at the R1 audit)
+
+- **Stale uploader error (5G).** An error the background uploader stored (3 failed tries) is still raised
+  on a later repair turn as `failed storage_error`, even when a later synchronous snapshot on the main
+  thread has since succeeded. Rare (needs a storage outage that ends mid-build) and fails safe (the build
+  can be retried); revisit if it shows up in practice.
+- **Lost retry upgrade (R1-S, `intake/loop.py`).** `submit(build_id, retry=True)` upgrades a pending round
+  to `retry=True`. A `submit` that lands in the microsecond window after the round's `run_round` returned
+  but before its done-callback clears the pending entry is swallowed (it sees a pending round and sets the
+  flag, which the callback then discards), so no retry round runs. The person can press retry again.
 
 ## Conventions
 
@@ -1462,12 +1486,19 @@ belongs to the UI pass).
 
 ## Phase 3 deploy notes (PENDING-DEPLOY; no `deploy.sh` change needed)
 
+> History: superseded by "R1 deploy plan" (one `deploy.sh --apply` rolls out every step).
+
 New image + `deploy.sh --apply --only image,migrate,job,service` (migration `0003_away_mode`). Once Zer0
 serves the notify endpoint (PENDING-HUMAN), set `CODE0_NOTIFIER=zer0` on the service (env override
 `SERVICE_EXTRA_ENV` or an edit of the service env list in `deploy.sh`, owned by whoever does that
 deploy). No new secret: the notifier uses `code0-zer0-client-secret`, already mounted on the service.
 
 ## Phase 4 deploy plan (`deploy/deploy.sh`, slice 4B writes it; applying it is PENDING-DEPLOY)
+
+> **History (superseded by Round 2 R1):** the secret, IAM and `verify` resource steps and the `B3` /
+> `TENANTS` knobs below were removed from `deploy.sh` in R1-D; the secrets and bindings now come from
+> `smallTechOrg/infra` (`product_code0.tf`, "Infrastructure ownership (Round 2 R1)"). The table remains
+> the design record of the desired state.
 
 Changes to the Phase 2 plan above — the dry-run output must show exactly these:
 
@@ -1653,6 +1684,14 @@ code0-tick` (a Phase 4 image answers 404 to `/internal/tick`, harmless but noisy
 
 ## Infrastructure ownership (Round 2 R1, slices R1-T and R1-D)
 
+**Status (R1-T done):** the Terraform lives in `smallTechOrg/infra` PR **#94** — open, **not merged**; CI
+plan `32 to import, 7 to add, 13 to change (labels only), 0 to destroy`. Until the root merges it, none of
+the "new" resources below (`code0-demos`, `code0-scheduler`, `code0-tick`, the domain mapping) exists and
+`deploy.sh --apply` stops at the first missing target. The `code0-tick` OIDC audience is the service's
+run.app URL (`https://code0-870371939888.us-central1.run.app`), which is what `CODE0_INTERNAL_URL` names
+and what `verify_internal_caller` checks. **PENDING-DEPLOY:** root merges PR #94 → image deploy → migrate
+→ verify (spec/roadmap.md → R1 → PENDING items).
+
 | What | Owned by |
 |---|---|
 | Existence, ingress, labels, `allUsers` invoker bindings, domain mapping of services `code0`, `code0-demos` | `smallTechOrg/infra` `gcp/ai-agent-boilerplate0/product_code0.tf` |
@@ -1678,7 +1717,10 @@ code0-tick` (a Phase 4 image answers 404 to `/internal/tick`, harmless but noisy
 Steps: `image migrate job demos service verify` (dry run by default; `--only <steps>`; every name
 overridable by env as today). Removed steps (`apis registry bucket accounts secrets database iam
 scheduler`) → exit 2 pointing at `product_code0.tf`. `--apply` checks each target exists (read-only
-`describe`) before touching it and never creates one. The dry run prints exactly (other flags as today):
+`describe`) before touching it and never creates one; in the dry run that check is a comment line printed
+before each rollout (`# requires <name> (checked with: gcloud run <jobs|services> describe <name> …)`; the
+service step also names the demos service it needs, `# requires code0-demos at <DEMOS_URL> …`). The dry run
+prints these commands (other flags as today; step headers are `## step: <name>`):
 
 ```sh
 # step image
@@ -1717,7 +1759,7 @@ curl -fsS https://code0.smalltech.in/health                                     
 gcloud beta run domain-mappings describe --domain code0.smalltech.in --project ai-agent-boilerplate0 --region us-central1 --format='value(status.conditions)'   # warn only unless Ready
 ```
 
-**Order on the live deployment** (PENDING): merge the infra PR (CI applies) → `deploy/deploy.sh --apply`
+**Order on the live deployment** (PENDING-DEPLOY): merge infra PR #94 (CI applies) → `deploy/deploy.sh --apply`
 (all six steps, from the R1 commit; it contains 5F, so the 23 400 s job timeout is safe) → the deployed
 e2e. **Rollback:** `IMAGE_TAG=<previous> deploy/deploy.sh --apply --only job,demos,service` (a pre-Phase-5
 image also needs `JOB_TIMEOUT_S=86400` and ignores the new env); `PUBLIC_URL=<run.app URL>` with

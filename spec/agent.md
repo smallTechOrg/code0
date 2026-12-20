@@ -348,7 +348,7 @@ def run_build(build_id):
                 return fail(build_id, failures.classify(out), out)
 
 def handle_line(raw):                                     # Phase 5 (H5): never waits on the network
-    storage.append_log(build_id, raw)                     # every line, verbatim (buffered, chunked)
+    storage.append_log(build_id, raw)                     # every line, verbatim (buffered; uploads on the flusher thread)
     ev = parse_json(raw)                                  # non-JSON lines → tail buffer only
     tail.feed(ev)                                         # readable output tail (§8)
     limits.observe(ev, tenant)                            # claude_status → sender queue (§7)
@@ -623,13 +623,14 @@ outage, turned into "heartbeat lost". Three pieces:
   3 tries → the existing `storage_error` failure is raised to the main loop on the next line/turn, not in
   the callback) and then `POST …/checkpoint {head}`. The `state.json` values (`last_seq`, `stage`, `phase`,
   counters) are captured when the job is **submitted**, so they describe the commit that triggered it.
-  `drain(timeout_s)` waits until idle; the worker drains (≤ 600 s) before its final snapshot, which itself
-  runs synchronously on the main thread after the CLI has exited.
+  `drain(timeout_s)` waits until idle; the worker drains (≤ 600 s; on the cancel path at most
+  `CANCEL_DRAIN_S` = 30 s, so a cancel isn't held up by a slow upload) before its final snapshot, which
+  itself runs synchronously on the main thread after the CLI has exited.
 - **`worker/sender.py`** — one daemon thread that owns the pending-events buffer (the existing bounded
   buffer: 1000 highlights, oldest `progress`/`note` dropped first) and two latest-wins slots for
   `POST …/session` and `POST …/claude-status`. `enqueue(...)` only appends under a lock and signals. Each
-  send uses a **short per-call budget** (`budget_s=10`, connection errors / 5xx / 429 retried inside it);
-  on failure the items stay buffered and the thread backs off (1 s, 2 s, … ≤ 30 s). A 401/409 sets the
+  send uses a **short per-call budget** (`budget_s=10`, connection errors / 5xx / 429 retried inside it;
+  the budget bounds the retry loop, a single request can still take up to its 30 s timeout); on failure the items stay buffered and the thread backs off (1 s, 2 s, … ≤ 30 s). A 401/409 sets the
   "ended" flag exactly as before. Events keep their order and `idem` keys.
 - **Before any transition** (terminal, `paused`, `parked`) the main thread calls `sender.flush(budget_s=
   300)` — the old 5-min budget, now off the reader — then transitions. The heartbeat thread and the
@@ -644,10 +645,12 @@ after the stall every highlight arrives once, in order.
 Until Phase 5 the worker slept through a usage-limit pause inside its execution (up to 24 h in total),
 which outlived the 24-h job timeout on multi-window pauses (→ interrupted → a burnt resume attempt) and
 billed 2 vCPU / 4 GiB while sleeping. Now (`worker/session.py` `pause_and_exit`, `worker/wip.py`):
-1. `POST …/transition {to: "paused", resets_at, paused_until, …}` (unchanged; `applied: false` or a zero
-   budget → `failed usage_limit_stuck` as before). The answer carries `exit: true`.
-2. **Save uncommitted work** (`wip.save(ws)`): with a temporary index (`GIT_INDEX_FILE=<tmp>`), `git add
-   -A` (respecting `.gitignore`, so `.venv/`, `data/`, `.code0/` stay out), `git write-tree`, `git
+1. `POST …/transition {to: "paused", resets_at, paused_until, …}` (unchanged; `applied: false`, a zero
+   budget, or a pause the budget can't cover (`paused_until - now > paused_budget_s`) → `failed
+   usage_limit_stuck` at once, nothing parked). The answer carries `exit: true`.
+2. **Save uncommitted work** (`wip.save(ws)`): with a temporary index (`GIT_INDEX_FILE=<tmp>`) seeded
+   from a copy of `.git/index` (no index yet → `git read-tree HEAD`, so every path git tracks stays in the
+   tree), `git add -A` (respecting `.gitignore`, so `.venv/`, `data/`, `.code0/` stay out), `git write-tree`, `git
    commit-tree -p HEAD -m "code0 wip"` and `git update-ref refs/code0/wip <sha>`; if the tree equals HEAD's,
    delete `refs/code0/wip` instead. `main` and the real index are never touched.
 3. Drain the uploader, then a final checkpoint (bundle `--all` now includes `refs/code0/wip`, session
@@ -655,7 +658,9 @@ billed 2 vCPU / 4 GiB while sleeping. Now (`worker/session.py` `pause_and_exit`,
 4. `POST …/transition {to: "parked"}` and exit 0 (no `/finished`).
 5. After the reset the dispatcher starts a new worker (spec/architecture.md → "Usage-limit pause =
    checkpoint and exit"); its claim says `after_limit: true`. It runs the §4.6 restore (fresh workspace at
-   the stable path, bundle, session snapshot, highlight-extractor seeding) and then `wip.restore(ws)`: if
+   the stable path, bundle, session snapshot, highlight-extractor seeding — `restore_repo(with_wip=True)`
+   fetches `refs/code0/wip` from the bundle only for this after-limit start; every other restore leaves it
+   out) and then `wip.restore(ws)`: if
    `refs/code0/wip` exists, `git read-tree -u --reset refs/code0/wip` then `git reset -q` (work tree =
    the saved tree incl. deletions, index = HEAD, new files return as untracked), and the ref is deleted. Session restored → `claude -p
    --resume <session_id>` with `prompts/resume_after_limit.md`; no transcript → the fresh-session form

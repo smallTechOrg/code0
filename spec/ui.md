@@ -24,7 +24,9 @@ Every page starts with a "Skip to content" link (`skip-link`). Motion honours
 page — every colour is already a `:root` token, so it is a token swap and one consistent visual family.
 `:root { color-scheme: dark; … }`; every page (`landing.html`, `index.html`, `build.html`,
 `settings.html`, `forbidden.html`, `notfound.html`, the error shell in `web/pages.py`) carries
-`<meta name="color-scheme" content="dark">` and `<meta name="theme-color" content="#1c1b18">`. No light
+`<meta name="color-scheme" content="dark">` and `<meta name="theme-color" content="#1c1b18">`. The
+local-only `/auth/dev` page (`auth/dev_login.py`) also uses the dark tokens (`app.css` +
+`color-scheme: dark`). No light
 variant and no theme switch. Token values (the starting point; the binding rule is the contrast list after
 the table — the builder may adjust a value to meet it):
 
@@ -72,7 +74,8 @@ the "You'll sign in with your Zer0 account." line and the footer's "One of the a
 
 **Phone layout (≤ 600 px; tested at 375×800).** No page scrolls sideways
 (`documentElement.scrollWidth ≤ innerWidth`); primary controls (buttons, links styled as buttons,
-form fields, radio/checkbox rows, the back link, summary toggles) are at least 44 px tall; a radio or
+form fields, radio/checkbox rows, the back link, summary toggles) are at least 44 px tall — inline text
+links inside running prose are exempt (WCAG 2.5.8's inline exception); a radio or
 checkbox row never wraps its box onto its own line (`.radio`/`.check`: no wrap, the label text wraps
 beside the box). Rows of buttons wrap; chips are full width.
 
@@ -147,7 +150,7 @@ as before). Copy is exact (tests assert the quoted strings):
    [smallTech](https://smalltech.in)." (`rel="noopener"`). No copyright line, no other links.
 
 Layout and a11y: the design-system rules above (dark tokens, shared Zer0-family traits, 375 px without
-horizontal scroll, every control ≥ 44 px, visible 2px focus ring, one `<h1>`, landmarks `header`, `main`,
+horizontal scroll, every control ≥ 44 px (inline prose links exempt, as above), visible 2px focus ring, one `<h1>`, landmarks `header`, `main`,
 `footer`, WCAG AA contrast); nothing animates. The page loads only `app.css` and `login.js` (no new JS
 file): `login.js` keeps its job — read the flags, show/hide the CTA, the not-configured line and the dev
 form, carry `next` into the CTA href and `dev-next`, and show known error codes.
@@ -301,7 +304,7 @@ Connection via EventSource with automatic reconnect from the last seq (no duplic
 answered or "assumed".
 
 **Result area**:
-- Succeeded: large **Open demo** button (`demo-link`, opens `/apps/<id>/` in a new tab) + **Copy link**
+- Succeeded: large **Open demo** button (`demo-link`, opens the build's `demo_url` — Phase 5: `<CODE0_DEMOS_URL>/apps/<id>/` on the demos origin — in a new tab) + **Copy link**
   (`copy-demo-link`; when the clipboard is unavailable a read-only, preselected input with the URL
   appears, `copy-demo-fallback`, labelled "Copy it from here"); stubs "Export to GitHub", "Download repo", "Iterate on this build" (disabled chat box) — all three real in Phase 4 (below).
 - Failed: red panel (`failure`), heading **"This build didn't finish"** — in this order: the
@@ -315,7 +318,7 @@ answered or "assumed".
 
 **Phase 3 — recovery on a failed build** (inside the `failure` panel):
 - **Partial demo** (`partial-demo`, when `partial_demo` is set): "The last version that passed its checks
-  is still available" + **Open partial demo** (`partial-demo-link`, `/apps/<id>/`, new tab) + "Saved
+  is still available" + **Open partial demo** (`partial-demo-link`, `partial_demo.url` on the demos origin, new tab) + "Saved
   version abc1234 — <subject without its prefix>. Later work is missing from it."
   (`partial-demo-commit`; round 2: the conventional or milestone prefix is dropped — `scaffold: FastAPI
   skeleton` → "FastAPI skeleton", `phase-1: rooms list` → "rooms list"; a prefix-only subject is kept

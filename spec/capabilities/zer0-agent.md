@@ -31,7 +31,7 @@ Lets a person ask Zer0 in Slack to list, check or start code0 builds, with code0
 - The identity token is never logged.
 
 ## Registration in Zer0 (PENDING-HUMAN — done by a Zer0 operator, outside this repo)
-1. Create the service bearer: `openssl rand -hex 32`; store the same value as secret `code0-mcp-token` (code0's project; mounted as `CODE0_MCP_TOKEN`) and as `zer0-mcp-token-code0` (Zer0's side). (`deploy.sh` step `secrets` generates `code0-mcp-token` the same way only when it has no version yet; then copy that value to Zer0.)
+1. Create the service bearer: `openssl rand -hex 32`; store the same value as secret `code0-mcp-token` (code0's project; mounted as `CODE0_MCP_TOKEN`) and as `zer0-mcp-token-code0` (Zer0's side). (Since Round 2 R1 `deploy.sh` handles no secret value: the `code0-mcp-token` container comes from `smallTechOrg/infra` and its value is added by hand; before R1 the `secrets` step generated it when it had no version.)
 2. Register the server in Zer0: `MCP_AGENTS` entry `code0|https://<code0 public URL>/mcp` (or the equivalent entry in `ZER0_MCP_SERVERS`), with that bearer.
 3. Zer0 has an OIDC client named `code0` (the identity's `aud`; the same client code0 signs in with).
 4. Give people code0 roles (`viewer` / `editor` / `admin`) in Zer0 admin for the tenant.

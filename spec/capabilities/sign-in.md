@@ -6,7 +6,7 @@ Signs a person in through Zer0 (OIDC authorization code + PKCE, client `code0`) 
 ## Inputs
 | Input | Type | Source | Required |
 |---|---|---|---|
-| Click "Sign in with Google" (Round 2 R1: "Sign in with Zer0") | browser action | login page (R1: the landing page at signed-out `/` and `/login`) | yes (production) |
+| Click "Sign in with Zer0" (before Round 2 R1 the button read "Sign in with Google") | browser action | the landing page at signed-out `/` and `/login` (Round 2 R1) | yes (production) |
 | Authorization `code` + `state` | query params | Zer0 redirect to `/auth/zer0/callback` | yes (production) |
 | ID token | signed JWT (RS256) | Zer0 token endpoint | yes (production) |
 | Dev login email, name, role | form | `/auth/dev` (only when dev login is enabled and environment is local) | yes (dev only) |

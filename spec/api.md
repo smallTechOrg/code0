@@ -31,7 +31,7 @@ outside these prefixes and caps its own body at 256 KiB.
 
 | Method | Path | Auth | Behaviour |
 |---|---|---|---|
-| GET | `/login` | public | sign-in page (served by 1F): "Sign in with Google" (Zer0) and, when enabled, "Dev sign-in". Round 2 R1: renders the landing page (same as signed-out `/`, "Sign in with Zer0"), honouring `?next=` (path-only) and the known `?error=` codes |
+| GET | `/login` | public | renders the landing page (Round 2 R1; same as signed-out `/`): "Sign in with Zer0" and, when enabled, the dev sign-in box; honours `?next=` (path-only) and the known `?error=` codes. (Before R1: a small sign-in card served by 1F.) |
 | GET | `/auth/zer0/start?next=/path` | public | builds state, nonce, PKCE verifier; stores them in a signed, HttpOnly, 10-min cookie `code0_login`; 302 to Zer0 `authorization_endpoint` with `tenant=CODE0_ZER0_TENANT` |
 | GET | `/auth/zer0/callback?code&state` | public | verifies state cookie, exchanges code (client_secret_basic), verifies ID token (spec/capabilities/sign-in.md), upserts user, creates session, sets `code0_session` (HttpOnly, SameSite=Lax, Secure unless local; Phase 5: 12 h lifetime), 302 to `next` (path-only) or `/`. Error → 403 HTML page with plain reason |
 | GET | `/auth/dev` | public, only if dev login enabled (else 404) | dev form: email, name, role |
@@ -45,7 +45,7 @@ Build summary object (`BuildSummary`):
 ```
 {id, title|null, idea_excerpt (≤120), status, stage|null, scope, created_by:{name,email},
  created_at, queued_at, started_at, finished_at, paused_seconds, paused_until|null,
- queue_position|null, needs_you: bool, demo_url|null ("/apps/<id>/" when demo_status=ready)}
+ queue_position|null, needs_you: bool, demo_url|null ("<CODE0_DEMOS_URL>/apps/<id>/" when demo_status=ready)}
 ```
 Phase 5: `demo_url`, `partial_demo_url` and `partial_demo.url` are **absolute** URLs on the demos origin,
 `<CODE0_DEMOS_URL>/apps/<id>/` (`demos/urls.py`); so are the `demo_url` in Zer0 notifications and the MCP
@@ -61,7 +61,7 @@ Phase 3 additions (slice 3A serialises them; defaults shown):
 - BuildSummary + `{notify: false, retry_count: 0, partial_demo_url: null}`.
 - BuildDetail + `{answer_timeout_min: <effective minutes>, answer_timeout_custom: bool, notify: false,
   retry_count: 0, max_retries: 3, can_retry: bool (failed ∧ retry_count < max), hints: [{hint, by_name,
-  at, failure_kind, failure_reason}], partial_demo: null | {url: "/apps/<id>/", sha, subject}}`.
+  at, failure_kind, failure_reason}], partial_demo: null | {url: "<CODE0_DEMOS_URL>/apps/<id>/", sha, subject}}` (absolute since Phase 5, above).
   `partial_demo` comes from `demos.partial.describe()` (spec/data.md → "Partial demo").
 
 Phase 4 additions (slice 4A):
@@ -73,7 +73,7 @@ Phase 4 additions (slice 4A):
 
 | Method | Path | Auth | Slice | Behaviour |
 |---|---|---|---|---|
-| POST | `/api/builds` | editor | 1C (3A, 4C) | body `{idea: str, scope?: "phase1"\|"full", skip_intake?: bool, notify?: bool, answer_timeout_min?: 5\|15\|30\|60\|120\|240\|480\|null}` → 201 `BuildDetail` (status `intake`); first round requested in the background. 422 `validation` on bad idea length or a timeout outside the list. `notify` defaults to the user's `notify_default` and is stored back as the new default (3A). 409 `conflict` "No Claude login for this team yet — a code0 admin can add one in Settings." when the tenant has no Claude credentials; 503 `unavailable` when the credential store can't be read (4C) |
+| POST | `/api/builds` | editor | 1C (3A, 4C) | body `{idea: str, scope?: "phase1"\|"full", skip_intake?: bool, notify?: bool, answer_timeout_min?: 5\|15\|30\|60\|120\|240\|480\|null}` → 201 `BuildDetail` (status `intake`); the first round runs on the intake executor (`intake.loop.submit`; Phase 5 — no `BackgroundTasks`). 422 `validation` on bad idea length or a timeout outside the list. `notify` defaults to the user's `notify_default` and is stored back as the new default (3A). 409 `conflict` "No Claude login for this team yet — a code0 admin can add one in Settings." when the tenant has no Claude credentials; 503 `unavailable` when the credential store can't be read (4C) |
 | POST | `/api/builds/{id}/intake/retry` | editor | 1C | re-runs the round whose card is in `error` → 202 |
 | GET | `/api/builds?status=&limit=50` | viewer | 1D | `{"builds": [BuildSummary]}` newest first, tenant-scoped |
 | GET | `/api/builds/{id}` | viewer | 1D | `BuildDetail`; 404 `not_found` (other tenant also 404) |
@@ -88,7 +88,7 @@ Phase 4 additions (slice 4A):
 |---|---|---|---|---|
 | PUT | `/api/me/prefs` | viewer | 3B | body `{notify_default: bool}` → 200 `{prefs}` |
 | POST | `/api/builds/{id}/notify` | editor | 3B | body `{enabled: bool}` → 200 `{notify}`. Only the build's creator or an admin (else 403 `forbidden`: notifications go to the creator). Switching on sets `notify_cursor = last_seq` (no notifications for earlier events). Allowed in any status |
-| POST | `/api/builds/{id}/retry` | editor | 3D (4C, 4E) | body `{hint: str}` (3–2000 chars after trimming; `<user_text>` tags stripped with the shared `usertext.strip_user_tags`, spec/agent.md §4.7) → 202 `BuildDetail` (status `queued`). 409 `conflict` when the build is not `failed` ("Only a failed build can be retried"), (Phase 5, L2) it is not its lineage's latest revision ("Retry the latest revision: <id>", `detail.reason = "not_latest"`), or `retry_count ≥ CODE0_MAX_RETRIES` ("This build has used its 3 retries — start a new build"); (Phase 4) also 409 when the tenant has no Claude login ("No Claude login for this team yet…", checked before the transition) or another revision of the same lineage is not terminal yet ("Another revision of this build is still running: <id>" — iterate's lineage rule and lock); 422 `validation` on the hint — a raw hint longer than 8000 chars (4 × 2000) gets the same 422 before any cleaning and before the build row is locked. Effects: spec/data.md → Build lifecycle (retry back-edge) |
+| POST | `/api/builds/{id}/retry` | editor | 3D (4C, 4E) | body `{hint: str}` (3–2000 chars after trimming; `<user_text>` tags stripped with the shared `usertext.strip_user_tags`, spec/agent.md §4.7) → 202 `BuildDetail` (status `queued`). 409 `conflict`, checked in this order: (Phase 4) the tenant has no Claude login ("No Claude login for this team yet…"); another revision of the same lineage is not terminal yet ("Another revision of this build is still running: <id>", `detail.reason = "lineage_busy"` — iterate's lineage rule and lock); (Phase 5, L2, failed builds only) it is not its lineage's latest revision ("Retry the latest revision: <id>", `detail.reason = "not_latest"`); then the build is not `failed` ("Only a failed build can be retried") or `retry_count ≥ CODE0_MAX_RETRIES` ("This build has used its 3 retries — start a new build"); 422 `validation` on the hint — a raw hint longer than 8000 chars (4 × 2000) gets the same 422 before any cleaning and before the build row is locked. Effects: spec/data.md → Build lifecycle (retry back-edge) |
 
 `GET /apps/{id}/…` (1E, extended by 3C; Phase 5: on the demos origin): a `failed` build — or one being
 retried and not yet terminal — whose events contain a gated commit serves that commit (partial demo)
