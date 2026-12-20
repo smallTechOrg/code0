@@ -49,7 +49,7 @@ Build summary object (`BuildSummary`):
 ```
 Phase 5: `demo_url`, `partial_demo_url` and `partial_demo.url` are **absolute** URLs on the demos origin,
 `<CODE0_DEMOS_URL>/apps/<id>/` (`demos/urls.py`); so are the `demo_url` in Zer0 notifications and the MCP
-tools. The `demo_ready` event's `detail.url` stays the path `/apps/<id>/`.
+tools. The `demo_ready` and `done` events' `detail.url` stays the path `/apps/<id>/`.
 Build detail (`BuildDetail`) = summary + `{idea, brief, phase1_path, assumptions, failure_kind,
 failure_reason, output_tail (failed only), result_summary, last_seq, cards: [Card], timers: Timers}`.
 `Card = {id, source, round, ack, context, questions, status, answers, answered_by:{name}|null,
@@ -198,7 +198,10 @@ else → 401 `unauthenticated` ("Not allowed."), never saying which check failed
 Cloud Scheduler, Zer0, curl) and `Sec-Fetch-Site: same-origin` / `none` pass. HTML pages, `/static/*`,
 `/health`, `/mcp` are not guarded (`/mcp` has its own bearer). Round 2 R1: "code0's own origin" is the
 origin of `CODE0_PUBLIC_URL` (`https://code0.smalltech.in` in production) **or** of `CODE0_INTERNAL_URL`
-(the run.app URL).
+(the run.app URL) **or** the request's own scheme+host (`_own_origin`). On Cloud Run that last one is
+`http://<host>` (uvicorn trusts forwarded headers only from 127.0.0.1), so it never matches an `https`
+browser `Origin` there; the two configured origins are what count (spec/architecture.md → "Origin guard on
+the service").
 
 **Canonical host** (Round 2 R1, `CanonicalHostMiddleware`, production only): a `GET`/`HEAD` on a host other
 than `CODE0_PUBLIC_URL`'s, to a path not under `/api/`, `/internal/`, `/mcp`, `/health`, `/healthz`,

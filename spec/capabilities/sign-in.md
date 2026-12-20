@@ -34,7 +34,7 @@ Signs a person in through Zer0 (OIDC authorization code + PKCE, client `code0`) 
 - Role is captured at sign-in and stored on the session; it refreshes at next sign-in. Session lifetime 7 days (Phase 5, M4: **12 hours**, so a role change in Zer0 reaches code0 within 12 h; expired sessions are deleted); logout ends the code0 session only.
 - (Phase 5) Browser API calls coming from another site (e.g. a demo page) are refused, whatever cookies they carry.
 - Dev login exists only when `CODE0_DEV_LOGIN=1` AND `CODE0_ENV=local`; the app refuses to start if `CODE0_DEV_LOGIN=1` with any other environment. The dev login page is labelled "DEV SIGN-IN — local only".
-- When `CODE0_ZER0_ISSUER` is unset and dev login is off, the login page says "Sign-in is not configured" (no bypass).
+- When `CODE0_ZER0_ISSUER` is unset and dev login is off, the landing/login page says "Sign-in isn't set up on this code0 yet. Ask the code0 owner." and `/auth/zer0/start` and `/auth/zer0/callback` answer 404 "Sign-in is not configured." (no bypass).
 - Tokens are never logged; log `sub`, `tenant`, `decision`.
 - State-changing requests from the browser carry the session's CSRF token in header `X-CSRF-Token`.
 - Demo paths `/apps/*` and `/healthz` need no session (Phase 5: `/apps/*` on code0's origin only redirects to the demos origin).

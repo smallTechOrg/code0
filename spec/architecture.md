@@ -972,7 +972,7 @@ isolation from code0 comes from the separate site; the sandbox still strips what
 `Authorization`, `X-CSRF-Token` and `code0_*` cookies (a code0 cookie for `127.0.0.1` can still arrive on
 the local demos port, since cookies ignore ports).
 
-**Origin guard on the service** (`main.py` `OriginGuardMiddleware`, pure ASGI, before routing): for paths
+**Origin guard on the service** (`OriginGuardMiddleware` in `origin_guard.py`, wired by `main.py`; pure ASGI, before routing): for paths
 under `/api/` and `/internal/`, and for non-GET `/auth/` requests, refuse with 403 `forbidden` "This request
 came from another site." (logged `origin_refused`) when **any** of:
 `Sec-Fetch-Site` is `cross-site` or `same-site`; `Origin` is present and is neither code0's own origin
@@ -1744,6 +1744,7 @@ gcloud run services update code0-demos --image <IMAGE> --project ai-agent-boiler
   --cpu 2 --memory 4Gi --min-instances 0 --max-instances 1 --concurrency 200 --timeout 3600 \
   --execution-environment gen2 --cpu-boost --clear-network --clear-secrets \
   --set-env-vars CODE0_ENV=production,CODE0_INTERNAL_URL=https://code0-870371939888.us-central1.run.app,CODE0_DEMOS_URL=https://code0-demos-870371939888.us-central1.run.app,CODE0_DEMO_MAX_RUNNING=3,CODE0_DEMO_IDLE_MIN=15,CODE0_DEMO_FIRST_HITS_PER_MIN=6,CODE0_DEMO_MAX_QUEUED=12,CODE0_LOG_LEVEL=INFO
+# then (checked with: gcloud run services describe code0-demos --project ai-agent-boilerplate0 --region us-central1): its URL must be https://code0-demos-870371939888.us-central1.run.app
 # step service (env = today's service env with CODE0_PUBLIC_URL=https://code0.smalltech.in; secrets as today,
 #   CODE0_GITHUB_TOKEN only once code0-github-token has a version)
 gcloud run services update code0 --image <IMAGE> --project ai-agent-boilerplate0 --region us-central1 \
@@ -1755,8 +1756,8 @@ gcloud run services update code0 --image <IMAGE> --project ai-agent-boilerplate0
 # then delete every revision of code0 except the serving one (old instances keep running loops)
 # step verify (read-only): the Phase 5 + B3 checks, plus
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' https://code0-870371939888.us-central1.run.app/login   # 302 https://code0.smalltech.in/login (fail closed)
-curl -fsS https://code0.smalltech.in/health                                                                       # warn only (certificate may still be issuing)
-gcloud beta run domain-mappings describe --domain code0.smalltech.in --project ai-agent-boilerplate0 --region us-central1 --format='value(status.conditions)'   # warn only unless Ready
+curl -fsS https://code0.smalltech.in/health                                                                       # warn only (the certificate may still be issuing)
+gcloud beta run domain-mappings describe --domain code0.smalltech.in --project ai-agent-boilerplate0 --region us-central1 --flatten='status.conditions[]' --filter='status.conditions.type=Ready' --format='value(status.conditions.status)'   # warn only unless True
 ```
 
 **Order on the live deployment** (PENDING-DEPLOY): merge infra PR #94 (CI applies) → `deploy/deploy.sh --apply`

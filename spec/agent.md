@@ -358,8 +358,8 @@ def handle_line(raw):                                     # Phase 5 (H5): never 
     if checkpointer.due(): uploader.submit("checkpoint", snapshot_job(state_now()))
 ```
 
-A heartbeat thread updates `builds.heartbeat_at` every 30 s and polls `builds.cancel_requested` every
-2 s; on cancel it sends SIGTERM to the CLI's process group (SIGKILL after 5 s) and the worker marks
+A heartbeat thread POSTs `…/heartbeat` every 5 s (`HEARTBEAT_S`) and gets `{status, cancel_requested}`
+back (§4.9); on cancel it sends SIGTERM to the CLI's process group (SIGKILL after 5 s) and the worker marks
 `cancelled`.
 
 Token + finish (slice 2B): the worker takes its bridge token from `CODE0_BUILD_TOKEN` (LocalRunner) or,

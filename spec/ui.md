@@ -129,7 +129,7 @@ as before). Copy is exact (tests assert the quoted strings):
    `?error=` codes: `signin_failed` "Sign-in didn't complete. Please try again.", `session_expired` "Your
    session ended. Please sign in again.", `not_allowed` "You don't have access to code0. Ask a Zer0 admin
    to add you."; any other value shows nothing. When dev login is enabled: the bordered box **"DEV SIGN-IN
-   — local only"** (`dev-login-form`, fields `dev-email`, `dev-name`, `dev-role`, hidden `dev-next`,
+   — local only"** (`dev-login-form`, fields `dev-email`, `dev-name`, `dev-role`, hidden input `#dev-next`,
    submit `dev-submit`) — unchanged, below the button.
 5. **Example panel** (`landing-example`, a Terminal-Ink panel, `<ol aria-label="An example build">`,
    static, no animation) — five rows, each a status dot + text: "3 rounds of questions answered", "Plan

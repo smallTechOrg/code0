@@ -289,6 +289,7 @@ uv run pytest -q                              # unit + integration: fake CLI, re
 CODE0_REAL_CLAUDE=1 uv run pytest -q          # + small real-CLI tests (uses Pro quota)
 uv run python scripts/spike_cli.py            # scaffold CLI spike: four "SPIKE … PASS" lines (~90 s)
 uv run pytest tests/e2e/test_ui_fake.py -q    # headless-browser walks (Playwright, fake CLI + fake GitHub; ports 8011, 8014, 8015)
+uv run pytest tests/e2e/test_landing.py -q    # landing page + dark home at 375/1280 (Playwright; port 8017, own DB code0_r1l_e2e_test; screenshots to $CODE0_SHOTS_DIR when set)
 ```
 
 Real end-to-end runs (real `claude` CLI + installed harness; they spend Claude quota, run them once per
