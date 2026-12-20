@@ -147,7 +147,7 @@ PROD_DEMOS = "https://code0-demos-870371939888.us-central1.run.app"
 
 
 @pytest.fixture
-def prod_client(monkeypatch):
+def prod_transport(monkeypatch):
     import httpx
 
     from code0.config import reset_settings
@@ -158,17 +158,33 @@ def prod_client(monkeypatch):
     monkeypatch.setenv("CODE0_INTERNAL_URL", PROD_INTERNAL)
     monkeypatch.setenv("CODE0_DEMOS_URL", PROD_DEMOS)
     reset_settings()
-    transport = httpx.ASGITransport(app=create_app())
-    yield httpx.AsyncClient(transport=transport, base_url=PROD_PUBLIC)
+    yield httpx.ASGITransport(app=create_app())
     reset_settings()
 
 
-@pytest.mark.parametrize("origin", [PROD_PUBLIC, PROD_INTERNAL], ids=["custom-domain", "run-app"])
-async def test_prod_public_and_internal_origins_are_allowed(prod_client, sign_in, origin):
+@pytest.fixture
+def prod_client(prod_transport):
+    import httpx
+
+    return httpx.AsyncClient(transport=prod_transport, base_url=PROD_PUBLIC)
+
+
+async def test_prod_public_origin_is_allowed(prod_client, sign_in):
     e = sign_in("editor")
     async with prod_client as c:
-        r = await c.get("/api/me", headers=e.cookie_header | {"Origin": origin,
-                                                              "Host": origin.split("//", 1)[1]})
+        r = await c.get("/api/me", headers=e.cookie_header | {"Origin": PROD_PUBLIC})
+    assert r.status_code == 200, r.text
+
+
+async def test_prod_internal_origin_is_allowed_behind_the_tls_proxy(prod_transport, sign_in):
+    """Real Cloud Run: the container sees scheme http, the browser's Origin is https. Only the
+    CODE0_INTERNAL_URL allowance (not the request's own scheme://host) lets this through."""
+    import httpx
+
+    e = sign_in("editor")
+    host = PROD_INTERNAL.split("//", 1)[1]
+    async with httpx.AsyncClient(transport=prod_transport, base_url=f"http://{host}") as c:
+        r = await c.get("/api/me", headers=e.cookie_header | {"Origin": PROD_INTERNAL})
     assert r.status_code == 200, r.text
 
 

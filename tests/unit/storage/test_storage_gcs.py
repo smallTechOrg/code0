@@ -307,3 +307,23 @@ def test_failed_batch_is_put_back_before_newer_lines_and_trimmed(gcs_bucket_fact
     log = b.read_log("r5").decode().split()
     assert log == sorted(log, key=lambda x: (x.startswith("new"), x)) and log[-1] == "new-4"
     assert sum(len(x) + 1 for x in log) <= 40 and b._bufs["r5"].dropped > 0
+
+
+def test_an_old_flusher_does_not_clear_a_newer_one(gcs_bucket_factory):
+    import threading
+
+    b = gcs_bucket_factory(chunk_bytes=1, flush_s=60)
+    newer = threading.Thread(target=lambda: None)
+    b._flusher = newer                       # a newer flusher owns the slot
+    done = threading.Event()
+
+    def old():
+        b._flush_loop()                      # nothing buffered → exits at once, as an old flusher would
+        done.set()
+
+    b._stop.clear()
+    b._wake.set()
+    t = threading.Thread(target=old, daemon=True)
+    t.start()
+    assert done.wait(5)
+    assert b._flusher is newer

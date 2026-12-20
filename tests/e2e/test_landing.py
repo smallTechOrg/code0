@@ -196,6 +196,10 @@ def test_next_is_carried_and_must_be_path_only(server, browser):
         assert page.locator("#dev-next").input_value() == "/"
         page.goto(server.url + "/login?next=//evil.example/x")
         expect(page.get_by_test_id("signin-zer0")).to_have_attribute("href", "/auth/zer0/start")
+        for bad in ("/%5Cevil.example", "/a%5Cb", "/a%0Ab", "/a%7Fb"):     # "/\\", backslash, control chars
+            page.goto(server.url + "/login?next=" + bad)
+            expect(page.get_by_test_id("signin-zer0")).to_have_attribute("href", "/auth/zer0/start")
+            assert page.locator("#dev-next").input_value() == "/", bad
         page.goto(server.url + "/login?error=not_allowed")
         expect(page.get_by_test_id("login-error")).to_have_text(
             "You don't have access to code0. Ask a Zer0 admin to add you.")

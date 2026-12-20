@@ -195,10 +195,12 @@ as `admin` → **Settings** → **Claude login** → paste a `claude setup-token
 ### Phase 4 — pending human / deploy steps
 
 - **PENDING-HUMAN:** apply `0004_living_projects` to the local dev DB `code0` (above).
-- **PENDING-DEPLOY (B3):** deploy the new image and run `code0-migrate` for `0004_living_projects`;
-  `deploy/deploy.sh --apply --only iam,job,service` applies the new IAM plan (job without secrets and
+- **PENDING-DEPLOY (B3):** deploy the new image and run `code0-migrate` for `0004_living_projects`
+  (`deploy/deploy.sh --apply --only image,migrate,job,service`). The IAM plan (job without secrets and
   without VPC egress, job SA without bucket or secret roles, `code0-run` with
-  `roles/iam.serviceAccountTokenCreator` on itself). Then verify that
+  `roles/iam.serviceAccountTokenCreator` on itself) is owned by Terraform
+  (smallTechOrg/infra `product_code0.tf`); `deploy.sh` no longer touches IAM (its `iam` step exits 2).
+  Then verify that
   `gcloud storage buckets get-iam-policy gs://code0-builds-ai-agent-boilerplate0` and
   `gcloud secrets get-iam-policy code0-database-url` / `code0-claude-oauth-token` list no `code0-worker`
   member, and re-run the Phase 2 deployed e2e (`test_real_build.py` with `CODE0_E2E_BASE_URL` +
@@ -206,18 +208,20 @@ as `admin` → **Settings** → **Claude login** → paste a `claude setup-token
 - **PENDING-HUMAN (owner):** accept the remaining, narrower build-session reach after B3 (its own
   build's token and objects, its team's Claude token, the public internet; spec/architecture.md →
   Security notes).
-- **PENDING-DEPLOY (team logins):** `CODE0_CREDENTIALS_STORE=secretmanager` on the service;
-  `deploy.sh` step `secrets` creates (empty) `code0-claude-token-<tenant>` for each tenant in `TENANTS`
-  (default `smalltech`) and grants `code0-run` `secretAccessor` + `secretVersionAdder` +
-  `secretVersionManager` on each. **PENDING-HUMAN:** a team admin pastes that team's
+- **PENDING-DEPLOY (team logins):** `CODE0_CREDENTIALS_STORE=secretmanager` on the service. Terraform
+  (smallTechOrg/infra `product_code0.tf`) creates the (empty) `code0-claude-token-<tenant>` secret containers
+  and grants `code0-run` `secretAccessor` + `secretVersionAdder` + `secretVersionManager` on them;
+  `deploy.sh` has no `secrets` step (it exits 2). **PENDING-HUMAN:** a team admin pastes that team's
   `claude setup-token` value on `/settings`.
 - **PENDING-HUMAN (GitHub):** a smallTechOrg owner creates a fine-grained token (resource owner
   smallTechOrg; repository permissions Administration: read/write, Contents: read/write, Metadata: read)
   and stores it: `printf %s "$TOKEN" | gcloud secrets versions add code0-github-token --data-file=-`.
-  **PENDING-DEPLOY:** `deploy.sh` mounts `code0-github-token` → `CODE0_GITHUB_TOKEN` on the service only.
+  **PENDING-DEPLOY:** `deploy.sh` mounts `code0-github-token` → `CODE0_GITHUB_TOKEN` on the service only
+  (the secret container is Terraform's; without a version the mount is skipped).
 - **PENDING-HUMAN (Zer0 MCP registration):** register code0 in Zer0's `AgentRegistry` as above.
-  **PENDING-DEPLOY:** `deploy.sh` creates `code0-mcp-token` (generated) and mounts it as
-  `CODE0_MCP_TOKEN` on the service only.
+  **PENDING-DEPLOY:** Terraform creates the `code0-mcp-token` secret container; a human adds its value
+  (a generated token, see above) as a version, and `deploy.sh` mounts it (`:latest`) as `CODE0_MCP_TOKEN`
+  on the service only. `deploy.sh` does not create or generate secrets.
 
 ## Hardening (Phase 5)
 

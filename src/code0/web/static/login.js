@@ -4,7 +4,8 @@
   var body = document.body;
   var params = new URLSearchParams(window.location.search);
   var next = params.get("next") || "/";
-  if (next.charAt(0) !== "/" || next.charAt(1) === "/") next = "/";
+  // same rule as the server's safe_next: path-only, no "//" or "/\", no backslash or control characters
+  if (next.charAt(0) !== "/" || next.charAt(1) === "/" || next.charAt(1) === "\\" || /[\\\u0000-\u001f\u007f]/.test(next)) next = "/";
   var zer0 = document.getElementById("signin-zer0");
   if (body.dataset.zer0 === "1") {
     // the home page ("/") needs no ?next=; any other safe path rides along

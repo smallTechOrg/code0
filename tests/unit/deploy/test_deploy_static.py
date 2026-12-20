@@ -680,6 +680,12 @@ def test_apply_service_refuses_without_a_claude_token_version(tmp_path):
     assert "run services update code0 " not in (stub / "argv").read_text()
 
 
+def test_apply_job_needs_no_claude_token_version(tmp_path):
+    res, stub = _run_apply(tmp_path, "--only", "job", STUB_NO_VERSION="code0-claude-oauth-token")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "run jobs update code0-worker " in (stub / "argv").read_text()
+
+
 # ---- verify: the canonical host (Round 2 R1) -----------------------------------------------------
 
 @pytest.mark.parametrize("answer", ["200 ", "302 https://evil.example/login", "302 https://code0.smalltech.in/",

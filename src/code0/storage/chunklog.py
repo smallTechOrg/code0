@@ -222,5 +222,6 @@ class ChunkedLog:
                     log.warning("stream_log_flush_failed", extra={"build_id": bid}, exc_info=True)
             with self._lock:
                 if not any(b.lines for b in self._bufs.values()):
-                    self._flusher = None
+                    if self._flusher is threading.current_thread():   # a newer flusher may own the slot
+                        self._flusher = None
                     return

@@ -56,15 +56,17 @@ def page(next_path: str = "/") -> str:
         for r in Role
     )
     return (
-        "<!doctype html><html><head><meta charset=utf-8><title>code0 — dev sign-in</title></head>"
-        f'<body><form method="post" action="/auth/dev" data-testid="dev-login-form" '
-        f'style="border:2px dashed #b45309;padding:1rem;max-width:24rem">'
+        "<!doctype html><html><head><meta charset=utf-8><meta name=color-scheme content=dark>"
+        '<meta name=viewport content="width=device-width, initial-scale=1">'
+        '<title>code0 — dev sign-in</title><link rel=stylesheet href="/static/app.css"></head>'
+        f'<body><main class="wrap"><form method="post" action="/auth/dev" data-testid="dev-login-form" '
+        f'class="dev-box" style="max-width:24rem;margin:var(--s5) auto">'
         f"<h1>{LABEL}</h1>"
-        '<label>Email <input name="email" type="email" required></label><br>'
-        '<label>Name <input name="name"></label><br>'
-        f'<label>Role <select name="role">{options}</select></label><br>'
+        '<label>Email <input name="email" type="email" required></label>'
+        '<label>Name <input name="name"></label>'
+        f'<label>Role <select name="role">{options}</select></label>'
         f'<input type="hidden" name="next" value="{html.escape(safe_next(next_path))}">'
-        '<button type="submit">Sign in</button></form></body></html>'
+        '<button type="submit">Sign in</button></form></main></body></html>'
     )
 
 
