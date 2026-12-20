@@ -52,7 +52,7 @@
 
   function rowView(b) {
     var st = c.statusInfo(b);
-    var demo = c.safeAppUrl(b.demo_url), partial = c.safeAppUrl(b.partial_demo_url);
+    var demo = c.safeHref(b.demo_url), partial = c.safeHref(b.partial_demo_url);  // absolute demos-origin URLs (Phase 5)
     return el("li", { class: "build-row", testid: "build-row", dataset: { id: b.id, status: b.status } }, [
       el("div", { class: "build-row-main" }, [
         el("a", { href: "/b/" + encodeURIComponent(b.id), class: "build-link", testid: "build-link" }, [

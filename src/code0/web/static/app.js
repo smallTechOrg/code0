@@ -371,7 +371,7 @@
     statusInfo: statusInfo, stageLabel: stageLabel, stagePhrase: stagePhrase, isTerminal: isTerminal,
     isEditor: isEditor, isAdmin: isAdmin, fmtMinutes: fmtMinutes, ANSWER_TIMEOUT_CHOICES: ANSWER_TIMEOUT_CHOICES,
     showError: showError, boot: boot, ApiError: ApiError, TROUBLE: TROUBLE,
-    safeAppUrl: safeAppUrl, safeHttpUrl: safeHttpUrl, announce: announce, setTabState: setTabState,
+    safeAppUrl: safeAppUrl, safeHttpUrl: safeHttpUrl, safeHref: safeHref, announce: announce, setTabState: setTabState,
     setOpen: setOpen, setupDisclosures: setupDisclosures, textForm: textForm,
   };
 })();
