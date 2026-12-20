@@ -54,7 +54,8 @@ async def test_create_build_rounds_then_brief_queued(client, sign_in, scenario, 
                                             {"question_id": "q2", "selected": ["Whole day"]}]},
                           headers=e.cookie_header | e.headers)
     assert r.status_code == 200, r.text
-    assert loop.tick() == [bid]
+    # R1-S: the answer itself submitted the next round (no tick needed)
+    assert await asyncio.to_thread(loop.wait_in_flight, 15)
     cs = h.cards(bid)
     assert [(c.round, c.status) for c in cs] == [(1, "answered"), (2, "pending")]
     assert cs[0].consumed_at is not None and len(cs[1].questions) == 3
@@ -216,7 +217,8 @@ async def test_let_code0_decide_then_next_round(client, sign_in, new_build, scen
     r = await client.post(f"/api/builds/{bid}/questions/{c.id}/answer",
                           json={"let_code0_decide": True}, headers=e.cookie_header | e.headers)
     assert r.status_code == 200 and r.json()["status"] == "assumed"
-    assert loop.tick() == [bid]
+    # R1-S: the answer itself submitted the next round (no tick needed)
+    assert await asyncio.to_thread(loop.wait_in_flight, 15)
     assert [(c.round, c.status) for c in h.cards(bid)] == [(1, "assumed"), (2, "pending")]
 
 

@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 
 from code0.auth.routes import require_editor, require_viewer
 from code0.auth.sessions import CurrentUser
+from code0.config import get_settings
 from code0.db.engine import session_scope
 from code0.db.models import Build, Role, User
 from code0.errors import AppError
@@ -64,6 +65,8 @@ def toggle_notify(build_id: str, body: NotifyBody, user: CurrentUser = Depends(r
 
 
 async def start(app: FastAPI) -> None:
+    if not get_settings().in_process_loops:    # R1-S: production = request-driven only
+        return
     await loop.start(app)
 
 

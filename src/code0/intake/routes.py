@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from code0.auth.routes import require_editor
 from code0.auth.sessions import CurrentUser
+from code0.config import get_settings
 from code0.builds import queue
 from code0.builds import routes as builds_routes
 from code0.db.engine import session_scope
@@ -31,7 +32,7 @@ from code0.errors import AppError
 from code0.logging import get_logger
 
 from . import service
-from .loop import IntakeLoop, submit
+from .loop import IntakeLoop, shutdown, submit
 
 log = get_logger("code0.intake.routes")
 router = APIRouter()
@@ -106,6 +107,8 @@ def retry(build_id: str, user: CurrentUser = Depends(require_editor)):
 
 async def start(app: FastAPI) -> None:
     register_hook()
+    if not get_settings().in_process_loops:    # R1-S: production = request-driven only
+        return
     intake_loop = IntakeLoop()
     app.state.intake_loop = intake_loop
     await intake_loop.start()
@@ -116,3 +119,4 @@ async def stop(app: FastAPI) -> None:
     intake_loop = getattr(app.state, "intake_loop", None)
     if intake_loop is not None:
         await intake_loop.stop()
+    shutdown()    # ``submit`` may have created the executor lazily

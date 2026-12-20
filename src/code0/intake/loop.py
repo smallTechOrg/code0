@@ -63,9 +63,17 @@ def _forget(build_id: str, fut: Future) -> None:
     with _lock:
         if _pending.get(build_id) is fut:
             del _pending[build_id]
+            _retry_wanted.discard(build_id)
+
+
+_retry_wanted: set[str] = set()
 
 
 def _run(build_id: str, retry: bool):
+    with _lock:
+        if build_id in _retry_wanted:
+            _retry_wanted.discard(build_id)
+            retry = True
     return service.run_round(build_id, retry=retry)
 
 
@@ -73,7 +81,10 @@ def submit(build_id: str, retry: bool = False) -> Future | None:
     """Schedule ``service.run_round(build_id)`` on this process's intake executor without blocking the
     caller. Returns its future, or None when that build's round is already queued/running here."""
     with _lock:
-        if build_id in _pending:
+        pending = _pending.get(build_id)
+        if pending is not None:
+            if retry:
+                _retry_wanted.add(build_id)   # the queued round upgrades to retry=True
             return None
         fut = _ensure_executor().submit(contextvars.copy_context().run, _run, build_id, retry)
         _pending[build_id] = fut
@@ -104,6 +115,7 @@ def shutdown() -> None:
     with _lock:
         executor, _executor = _executor, None
         _pending.clear()
+        _retry_wanted.clear()
     if executor is not None:
         executor.shutdown(wait=False, cancel_futures=True)
 

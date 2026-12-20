@@ -268,30 +268,40 @@ def in_flight(build_id: str) -> bool:
         return build_id in _inflight
 
 
-def claim_round(build_id: str, now: datetime | None = None) -> bool:
-    """M1: take the build's round lease — one ``UPDATE``, claimed iff one row changed. No connection
-    stays checked out while the round runs; a crashed process's lease simply expires."""
+def _claim(build_id: str, now: datetime | None = None) -> datetime | None:
+    """Take the build's round lease — one ``UPDATE``. Returns the lease value this claim set, or None."""
     now = now or utcnow()
+    until = now + timedelta(seconds=INTAKE_LEASE_S)
     with session_scope() as s:
         res = s.execute(
             update(Build).where(
                 Build.id == build_id, Build.status == BuildStatus.intake.value,
                 or_(Build.intake_lease_until.is_(None), Build.intake_lease_until < now))
-            .values(intake_lease_until=now + timedelta(seconds=INTAKE_LEASE_S),
+            .values(intake_lease_until=until,
                     updated_at=Build.updated_at))   # a lease is not an edit (idle cancel)
-        return res.rowcount == 1
+        return until if res.rowcount == 1 else None
 
 
-def _leased(build_id: str) -> bool:
+def claim_round(build_id: str, now: datetime | None = None) -> bool:
+    """M1: take the build's round lease — claimed iff one row changed. No connection stays checked out
+    while the round runs; a crashed process's lease simply expires."""
+    return _claim(build_id, now) is not None
+
+
+def _in_intake(build_id: str) -> bool:
     with session_scope() as s:
-        until = s.execute(select(Build.intake_lease_until).where(
-            Build.id == build_id, Build.status == BuildStatus.intake.value)).scalar_one_or_none()
-        return until is not None and until >= utcnow()
+        return s.execute(select(Build.id).where(
+            Build.id == build_id, Build.status == BuildStatus.intake.value)).first() is not None
 
 
-def release_round(build_id: str) -> None:
+def release_round(build_id: str, lease: datetime | None = None) -> None:
+    """Clear the lease. With ``lease`` only if it is still the value this claim set (a lease that
+    expired and was re-claimed by another process is theirs, not ours)."""
+    cond = [Build.id == build_id]
+    if lease is not None:
+        cond.append(Build.intake_lease_until == lease)
     with session_scope() as s:
-        s.execute(update(Build).where(Build.id == build_id)
+        s.execute(update(Build).where(*cond)
                   .values(intake_lease_until=None, updated_at=Build.updated_at))
 
 
@@ -307,16 +317,17 @@ def round_guard(build_id: str) -> Iterator[bool]:
     if not acquired:
         yield False
         return
-    claimed = False
+    lease: datetime | None = None
     try:
-        claimed = claim_round(build_id)
-        # not claimed: either a live lease (another process) → busy, or the build isn't in intake /
-        # doesn't exist → nothing to protect, ``_run_round`` answers "noop"
-        yield claimed or not _leased(build_id)
+        lease = _claim(build_id)
+        # not claimed: a build in intake is held by another process's lease → busy (never fall through
+        # to run without a lease); a build not in intake / missing → nothing to protect, ``_run_round``
+        # answers "noop"
+        yield lease is not None or not _in_intake(build_id)
     finally:
         try:
-            if claimed:
-                release_round(build_id)
+            if lease is not None:
+                release_round(build_id, lease)
         finally:
             with _inflight_lock:
                 _inflight.discard(build_id)
@@ -581,7 +592,18 @@ def _run_round(build_id: str, *, retry: bool) -> Outcome:
             _store_questions(s, build, plan, reply)
             return "questions"
         _store_brief(s, build, reply, skip)
-        return "brief"
+    _dispatch_soon()
+    return "brief"
+
+
+def _dispatch_soon() -> None:
+    """R1-S: the round queued a build (committed) — ask for a prompt dispatch, never fail the round."""
+    try:
+        from code0.builds import tick
+
+        tick.dispatch_soon()
+    except Exception:  # noqa: BLE001
+        log.error("dispatch_soon_failed", exc_info=True)
 
 
 def request_retry(s: Session, build: Build) -> None:
@@ -626,7 +648,7 @@ def apply_create_options(s: Session, build: Build, user_id: Any, *, notify: bool
         timeout = validate_answer_timeout(answer_timeout_min)
     except ValueError as e:
         raise AppError("validation", str(e), detail={"field": "answer_timeout_min"}) from None
-    user = s.get(User, user_id, with_for_update=True)
+    user = s.get(User, user_id, with_for_update={"key_share": True})
     chosen = bool(user.notify_default) if notify is None and user is not None else bool(notify)
     if user is not None:
         user.notify_default = chosen

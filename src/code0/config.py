@@ -291,6 +291,13 @@ class Settings(BaseSettings):
         return self.env == "local"
 
     @property
+    def in_process_loops(self) -> bool:
+        """R1-S: autonomous in-process loops (dispatcher, intake, outbox) run only locally; in
+        production all claiming work is request-driven, so only a serving revision does it. Derived
+        from ``CODE0_ENV`` — no setting can turn it on."""
+        return self.env == "local"
+
+    @property
     def dev_login_enabled(self) -> bool:
         return self.dev_login and self.is_local
 

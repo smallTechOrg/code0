@@ -19,6 +19,10 @@ is in flight, so correctness no longer depends on them:
   executor and returns at once — never awaited, never on the request path. The nudge is armed by this
   module's lifespan hook (``start``) and disarmed by ``stop``: an app without lifespan never nudges.
 
+**R1-S:** with ``CODE0_ENV=production`` no loop runs (``Settings.in_process_loops``); everything above
+runs only while a request reaches this revision, which Cloud Run does only for serving revisions.
+``dispatch_soon()`` is the nudge without its spacing, called when an intake round queues a build.
+
 Safe to run concurrently with itself and with the in-process loops: dispatch serialises per tenant with
 a Postgres advisory lock and re-checks the slot under it; card expiry and idle cancel re-check under the
 build's row lock; intake rounds are single-flight (``intake.loop.submit`` + ``service.round_guard``); the
@@ -258,6 +262,24 @@ def nudge() -> None:
         if _nudge_future is not None and not _nudge_future.done():
             return
         _last_nudge = now
+        if _nudge_executor is None:
+            _nudge_executor = ThreadPoolExecutor(1, thread_name_prefix="code0-nudge")
+        _nudge_future = _nudge_executor.submit(_nudge_run)
+
+
+def dispatch_soon() -> None:
+    """R1-S: the nudge without its ``NUDGE_MIN_INTERVAL_S`` spacing (a round just queued a build).
+    Still single-flight, never blocks the caller, a no-op until armed (and so never runs in a process
+    whose lifespan didn't arm it)."""
+    global _last_nudge, _nudge_executor, _nudge_future
+    if not _nudge_armed:
+        return
+    with _nudge_lock:
+        if not _nudge_armed:
+            return
+        if _nudge_future is not None and not _nudge_future.done():
+            return
+        _last_nudge = time.monotonic()
         if _nudge_executor is None:
             _nudge_executor = ThreadPoolExecutor(1, thread_name_prefix="code0-nudge")
         _nudge_future = _nudge_executor.submit(_nudge_run)

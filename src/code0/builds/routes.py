@@ -85,7 +85,8 @@ EXPORTS_IN_DETAIL = 5  # BuildDetail.exports: this lineage's newest exports
 async def start(app: FastAPI) -> None:
     dispatcher = queue.Dispatcher(get_runner())
     app.state.dispatcher = dispatcher
-    await dispatcher.start()
+    if get_settings().in_process_loops:    # R1-S: production = request-driven only (no loop, no boot recover)
+        await dispatcher.start()
 
 
 async def stop(app: FastAPI) -> None:
@@ -314,7 +315,13 @@ def answer(build_id: str, card_id: str, body: AnswerBody,
         card = queue.answer_card(s, build, card, answers=body.answers,
                                  let_code0_decide=body.let_code0_decide,
                                  user_id=user.user_id, user_name=user.name)
-        return card_dict(card, {user.user_id: user.name} | _user_names(s, [card.answered_by]))
+        out = card_dict(card, {user.user_id: user.name} | _user_names(s, [card.answered_by]))
+        is_intake = card.source == "intake" and build.status == BuildStatus.intake
+    if is_intake:   # R1-S: run that build's next round now, not on the next tick
+        from code0.intake.loop import submit
+
+        submit(build_id)
+    return out
 
 
 @router.post("/api/builds/{build_id}/cancel")

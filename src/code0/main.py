@@ -147,7 +147,9 @@ def create_app() -> FastAPI:
                 await _call_hook(getattr(module, "start", None), app)
                 started.append(module)
             log.info("startup", extra={"env": settings.env, "port": settings.port,
-                                       "version": __version__})
+                                       "version": __version__,
+                                       "background_loops": "in_process" if settings.in_process_loops
+                                       else "requests_only"})
             yield
         finally:
             for module in reversed(started):
