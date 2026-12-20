@@ -137,3 +137,48 @@ def test_guarded_paths():
     for path in ("/", "/b/b_aaaaaaaaaa", "/static/app.js", "/health", "/healthz", "/mcp",
                  "/apps/b_aaaaaaaaaa/", "/login", "/settings"):
         assert not guarded(path, "POST"), path
+
+
+# ---- Round 2 R1-D: production config — the custom domain and the run.app origin are both "own" ------
+
+PROD_PUBLIC = "https://code0.smalltech.in"
+PROD_INTERNAL = "https://code0-870371939888.us-central1.run.app"
+PROD_DEMOS = "https://code0-demos-870371939888.us-central1.run.app"
+
+
+@pytest.fixture
+def prod_client(monkeypatch):
+    import httpx
+
+    from code0.config import reset_settings
+    from code0.main import create_app
+
+    monkeypatch.setenv("CODE0_ENV", "production")
+    monkeypatch.setenv("CODE0_PUBLIC_URL", PROD_PUBLIC)
+    monkeypatch.setenv("CODE0_INTERNAL_URL", PROD_INTERNAL)
+    monkeypatch.setenv("CODE0_DEMOS_URL", PROD_DEMOS)
+    reset_settings()
+    transport = httpx.ASGITransport(app=create_app())
+    yield httpx.AsyncClient(transport=transport, base_url=PROD_PUBLIC)
+    reset_settings()
+
+
+@pytest.mark.parametrize("origin", [PROD_PUBLIC, PROD_INTERNAL], ids=["custom-domain", "run-app"])
+async def test_prod_public_and_internal_origins_are_allowed(prod_client, sign_in, origin):
+    e = sign_in("editor")
+    async with prod_client as c:
+        r = await c.get("/api/me", headers=e.cookie_header | {"Origin": origin,
+                                                              "Host": origin.split("//", 1)[1]})
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("headers", [
+    {"Origin": "https://zer0.smalltech.in"},
+    {"Sec-Fetch-Site": "same-site"},                     # another *.smalltech.in page
+    {"Origin": PROD_DEMOS},
+], ids=["other-smalltech-host", "same-site", "demos-origin"])
+async def test_prod_other_origins_are_refused(prod_client, sign_in, headers):
+    e = sign_in("editor")
+    async with prod_client as c:
+        r = await c.get("/api/me", headers=e.cookie_header | headers)
+    assert _refused(r), r.text

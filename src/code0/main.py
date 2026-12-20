@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from code0 import __version__
 from code0.builds.tick import NudgeMiddleware
+from code0.canonical_host import CanonicalHostMiddleware
 from code0.claude.cli import claude_available
 from code0.config import get_settings
 from code0.db.engine import ping
@@ -160,11 +161,12 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="code0", version=__version__, lifespan=lifespan, docs_url=None,
                   redoc_url=None, openapi_url=None)
-    # Outermost last. Request log → origin guard → nudge → body cap → app: the request log records
+    # Outermost last. Request log → canonical host → origin guard → nudge → body cap → app: the request log records
     # the guard's 403s and the cap's 413s; a refused cross-site request never nudges the tick.
     app.add_middleware(BodySizeLimitMiddleware)    # inner: the request log records its 413s
     app.add_middleware(NudgeMiddleware)            # Phase 5 (5A stub → 5E)
     app.add_middleware(OriginGuardMiddleware)      # Phase 5 (5A stub → 5B)
+    app.add_middleware(CanonicalHostMiddleware)    # R1-D: production page GET/HEAD on another host → 302
     app.add_middleware(RequestLoggingMiddleware)
     install_error_handlers(app)
     if settings.session_secret_ephemeral:

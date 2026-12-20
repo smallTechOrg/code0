@@ -7,8 +7,8 @@ requests, refuse with 403 ``forbidden`` "This request came from another site." (
 
 - ``Sec-Fetch-Site`` is ``cross-site`` or ``same-site`` (a demo on ``127.0.0.1:8002`` is *same-site*
   with code0 on ``127.0.0.1:8001`` — sites ignore ports — and is refused too);
-- ``Origin`` is present and is not code0's own origin (``CODE0_PUBLIC_URL``, or the request's own
-  scheme + host) — ``Origin: null`` included;
+- ``Origin`` is present and is not code0's own origin (``CODE0_PUBLIC_URL``, ``CODE0_INTERNAL_URL`` — the run.app
+  origin — or the request's own scheme + host) — ``Origin: null`` included;
 - the ``Referer``'s origin is the demos origin.
 
 Allowed: no ``Sec-Fetch-*``/``Origin`` at all (the worker, the ask bridge, the demos service, Cloud
@@ -60,7 +60,8 @@ def refusal_reason(scope) -> str | None:
     if origin_raw is not None:
         origin = origin_raw.decode("latin-1").strip()
         normalised = url_origin(origin) if origin and origin.lower() != "null" else None
-        allowed = {o for o in (url_origin(settings.public_url), _own_origin(scope, headers)) if o}
+        allowed = {o for o in (url_origin(settings.public_url), url_origin(settings.effective_internal_url),
+                               _own_origin(scope, headers)) if o}
         if normalised is None or normalised not in allowed:
             return "origin"
     referer = headers.get(b"referer")

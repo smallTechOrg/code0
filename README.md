@@ -319,13 +319,18 @@ suite drops and recreates its `public` schema).
 
 ## Deploy (Google Cloud)
 
-One image runs the Cloud Run service and the per-build Cloud Run Job. Runbook, human-only steps
-(Claude token, Zer0 client registration), costs, rollback and teardown:
-[`deploy/README.md`](deploy/README.md).
+code0 runs at **https://code0.smalltech.in**. Terraform (`smallTechOrg/infra`,
+`gcp/ai-agent-boilerplate0/product_code0.tf`) owns every GCP resource: the services `code0` and
+`code0-demos`, the jobs `code0-worker` and `code0-migrate`, the bucket, the Artifact Registry repo, the
+service accounts, IAM, secret containers, the `code0-tick` scheduler job and the domain mapping.
+`deploy/deploy.sh` only builds the image and rolls it out (`gcloud run services|jobs update`, then the
+migrate job and a read-only verify); it never creates anything. In production a page request on the
+run.app host is redirected (302) to the custom domain. Runbook, human-only steps (Claude token, Zer0
+client registration), rollback: [`deploy/README.md`](deploy/README.md).
 
 ```sh
-deploy/deploy.sh            # dry run (default): prints every gcloud command, runs none
-deploy/deploy.sh --apply    # really deploy (idempotent)
+deploy/deploy.sh            # dry run (default): prints every command, runs none (0 gcloud calls)
+deploy/deploy.sh --apply    # image migrate job demos service verify (PENDING-DEPLOY: needs the infra PR applied)
 uv run pytest tests/unit/deploy -q
 ```
 

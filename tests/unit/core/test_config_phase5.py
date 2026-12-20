@@ -254,17 +254,18 @@ def test_main_registers_the_phase5_routers_before_the_pages():
         assert SLICE_MODULES.index(name) < SLICE_MODULES.index("code0.web.routes")
 
 
-def test_middleware_order_log_guard_nudge_bodycap():
-    """Request log (outermost) → origin guard → nudge → body cap → app."""
+def test_middleware_order_log_canonical_guard_nudge_bodycap():
+    """Request log (outermost) → canonical host (R1-D) → origin guard → nudge → body cap → app."""
     from code0.builds.tick import NudgeMiddleware
+    from code0.canonical_host import CanonicalHostMiddleware
     from code0.logging import RequestLoggingMiddleware
     from code0.main import BodySizeLimitMiddleware, create_app
     from code0.origin_guard import OriginGuardMiddleware
 
     app = create_app()
     order = [m.cls for m in app.user_middleware]   # outermost first
-    assert order == [RequestLoggingMiddleware, OriginGuardMiddleware, NudgeMiddleware,
-                     BodySizeLimitMiddleware]
+    assert order == [RequestLoggingMiddleware, CanonicalHostMiddleware, OriginGuardMiddleware,
+                     NudgeMiddleware, BodySizeLimitMiddleware]
 
 
 async def test_origin_guard_refuses_cross_site_and_the_nudge_stub_passes_through():
