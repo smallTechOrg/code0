@@ -86,3 +86,16 @@ def test_upsert_user_keys_on_tenant_and_sub_not_email():
 def test_invalid_role_rejected():
     with pytest.raises(ValueError):
         sessions.require_role("owner")
+
+
+def test_a_new_session_lives_12_hours_and_the_cookie_says_so(sign_in):
+    from fastapi import Response
+
+    assert sessions.SESSION_LIFETIME == timedelta(hours=12)
+    ed = sign_in("editor")
+    with session_scope() as s:
+        row = s.get(WebSession, sessions.hash_token(ed.cookie))
+        assert row.expires_at - row.created_at == timedelta(hours=12)
+    resp = Response()
+    sessions.set_session_cookie(resp, "v")
+    assert "Max-Age=43200" in resp.headers["set-cookie"]

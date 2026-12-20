@@ -29,12 +29,13 @@ import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from code0 import events, questions
+from code0.timefmt import resume_label
+from code0.tokens import new_token
 from code0.claude import limits
 from code0.config import effective_answer_timeout_min, get_settings
 from code0.db.models import (
@@ -95,7 +96,7 @@ def hash_claim(code: str) -> str:
 
 def issue_claim(build: Build, now: datetime | None = None) -> str:
     """A fresh one-time claim code for ``build`` (its hash + 15-min expiry stored; caller commits)."""
-    code = secrets.token_urlsafe(32)  # 32 random bytes
+    code = new_token()
     build.claim_hash = hash_claim(code)
     build.claim_expires_at = (now or utcnow()) + timedelta(seconds=CLAIM_TTL_S)
     return code
@@ -146,7 +147,7 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
                                                    else None})
         raise ClaimRefused(reason)
     claude_env = _claude_env_or_refuse(s, build, execution)
-    token = lifecycle.new_bridge_token()
+    token = new_token()
     build.bridge_token_hash = lifecycle.hash_token(token)
     clear_claim(build)
     build.heartbeat_at = now
@@ -372,15 +373,6 @@ def _str(value: Any, limit: int) -> str:
 
 
 # ---- transitions ---------------------------------------------------------------------------------------
-
-
-def resume_label(paused_until: datetime, tz: str | None) -> str:
-    try:
-        zone = ZoneInfo(tz) if tz else None
-    except (ZoneInfoNotFoundError, ValueError):
-        zone = None
-    local = paused_until.astimezone(zone) if zone else paused_until.astimezone()
-    return f"{local:%H:%M}"
 
 
 def transition(s: Session, build: Build, payload: Any) -> dict[str, Any]:

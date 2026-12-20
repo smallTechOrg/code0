@@ -7,10 +7,42 @@ raw stream lines.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
+import re
+import secrets
 import sys
 import time
+
+REQUEST_ID_HEADER = "X-Request-Id"
+TRACE_HEADER = "X-Cloud-Trace-Context"
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+_TRACE_ID_RE = re.compile(r"[0-9a-fA-F]{1,64}")
+
+# L6: set per request by ``RequestLoggingMiddleware``; ``JsonFormatter`` adds it to every line. Work
+# started from a request on another thread copies the context (``contextvars.copy_context().run``).
+request_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar("code0_request_id",
+                                                                           default=None)
+trace_var: contextvars.ContextVar[str | None] = contextvars.ContextVar("code0_trace", default=None)
+
+
+def clean_request_id(value: str | None) -> str:
+    """A valid incoming ``X-Request-Id`` (1–64 of ``[A-Za-z0-9._:-]``) is kept; anything else is
+    replaced by 16 random hex chars."""
+    if value and _REQUEST_ID_RE.fullmatch(value):
+        return value
+    return secrets.token_hex(8)
+
+
+def trace_field(header: str | None, project: str | None) -> str | None:
+    """``X-Cloud-Trace-Context: TRACE/SPAN;o=1`` → ``projects/<project>/traces/<trace>``."""
+    if not header or not project:
+        return None
+    trace = header.split("/", 1)[0].strip()
+    if not _TRACE_ID_RE.fullmatch(trace):
+        return None
+    return f"projects/{project}/traces/{trace}"
 
 _RESERVED = set(logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys()) | {
     "message",
@@ -29,6 +61,12 @@ class JsonFormatter(logging.Formatter):
             "event": record.getMessage(),
             "logger": record.name,
         }
+        rid = request_id_var.get()
+        if rid:
+            line["request_id"] = rid
+        trace = trace_var.get()
+        if trace:
+            line["logging.googleapis.com/trace"] = trace
         for key, value in record.__dict__.items():
             if key not in _RESERVED:
                 line[key] = value
@@ -64,10 +102,25 @@ class RequestLoggingMiddleware:
             return
         start = time.perf_counter()
         status_holder = {"status": 0}
+        raw = {k.lower(): v for k, v in scope.get("headers", [])}
+        request_id = clean_request_id(raw.get(b"x-request-id", b"").decode("latin-1") or None)
+        project = None
+        if raw.get(b"x-cloud-trace-context"):
+            try:
+                from code0.config import get_settings
+                project = get_settings().gcp_project
+            except Exception:  # noqa: BLE001 — logging never breaks a request
+                project = None
+        trace = trace_field(raw.get(b"x-cloud-trace-context", b"").decode("latin-1") or None, project)
+        rid_token = request_id_var.set(request_id)
+        trace_token = trace_var.set(trace)
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
                 status_holder["status"] = message["status"]
+                message = {**message, "headers": [
+                    *(h for h in message.get("headers", []) if h[0].lower() != b"x-request-id"),
+                    (b"x-request-id", request_id.encode("latin-1"))]}
             await send(message)
 
         exc: BaseException | None = None
@@ -89,3 +142,5 @@ class RequestLoggingMiddleware:
                     "latency_ms": round((time.perf_counter() - start) * 1000, 2),
                 },
             )
+            request_id_var.reset(rid_token)
+            trace_var.reset(trace_token)

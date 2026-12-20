@@ -40,9 +40,10 @@ class ExportBody(BaseModel):
 
 
 def export_out(row: Export) -> dict:
-    from code0.builds.routes import _iso, export_dict
+    from code0.builds.routes import export_dict
+    from code0.timefmt import iso
 
-    return {**export_dict(row), "finished_at": _iso(row.finished_at)}
+    return {**export_dict(row), "finished_at": iso(row.finished_at)}
 
 
 @router.post("/api/builds/{build_id}/export/github")

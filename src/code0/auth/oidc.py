@@ -278,6 +278,9 @@ class OidcClient:
         # token", contract section B); only the X-Zer0-Identity header token carries typ="zer0-identity".
         if claims.get("typ") is not None:
             raise OidcError("This sign-in could not be verified. Try again.", "wrong_typ")
+        # L1: ``azp``, when the issuer sends one, must be this client (same strictness as the MCP identity)
+        if "azp" in claims and claims["azp"] != self.settings.zer0_client_id:
+            raise OidcError("This sign-in was not issued for code0.", "wrong_azp")
         sent = claims.get("nonce")
         if not isinstance(sent, str) or not hmac.compare_digest(sent.encode(), nonce.encode()):
             raise OidcError(EXPIRED, "nonce_mismatch")

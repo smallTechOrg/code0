@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import time
@@ -34,6 +35,7 @@ async def test_create_build_rounds_then_brief_queued(client, sign_in, scenario, 
                           headers=e.cookie_header | e.headers)
     assert r.status_code == 201, r.text
     bid = r.json()["id"]
+    await asyncio.to_thread(loop.wait_in_flight, 15)   # the round runs on the intake executor (M1)
     detail = (await client.get(f"/api/builds/{bid}", headers=e.cookie_header)).json()
     assert time.monotonic() - t0 < 2.0
     [c1] = detail["cards"]
@@ -139,6 +141,7 @@ async def test_retry_endpoint(client, sign_in, new_build, scenario, fake_claude,
     shutil.copy(FIX / "e2e" / "round_1.json", d / "call_2.json")
     r = await client.post(f"/api/builds/{bid}/intake/retry", headers=e.cookie_header | e.headers)
     assert r.status_code == 202, r.text
+    await asyncio.to_thread(loop.wait_in_flight, 15)   # the round runs on the intake executor (M1)
     [c] = h.cards(bid)
     assert c.status == "pending" and c.round == 1
     # Nothing in error any more → 409.
@@ -258,6 +261,7 @@ async def test_just_build_it_one_call_brief_queued(client, sign_in, scenario, fa
                                                "skip_intake": True},
                           headers=e.cookie_header | e.headers)
     bid = r.json()["id"]
+    await asyncio.to_thread(loop.wait_in_flight, 15)   # the round runs on the intake executor (M1)
     [call] = fake_claude.calls()
     assert TRANSCRIPT_SKIPPED in call["stdin"] and MUST_BRIEF_LAST in call["stdin"]
     b = h.load(bid)

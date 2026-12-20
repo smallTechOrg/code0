@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from typing import Any, Iterable
 
 from code0.db.models import BuildStatus, EventKind, Stage, utcnow
+from code0.timefmt import iso
 
 STATUS_STAGES = {BuildStatus.intake.value: Stage.intake.value,
                  BuildStatus.queued.value: Stage.queued.value}
@@ -44,10 +45,6 @@ def _as_view(e: Any) -> EventView:
     if isinstance(e, dict):
         return EventView(e["kind"], e.get("detail") or {}, e["created_at"])
     return EventView(e.kind, e.detail or {}, e.created_at)
-
-
-def _iso(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat()
 
 
 def _secs(a: datetime, b: datetime) -> float:
@@ -127,8 +124,8 @@ def compute(build: Any, events: Iterable[Any], now: datetime | None = None) -> d
         seg_end = s["ended_at"] or now
         seconds = max(0.0, _secs(s["started_at"], seg_end) - _overlap(s["started_at"], seg_end,
                                                                      all_paused))
-        out_stages.append({"stage": s["stage"], "started_at": _iso(s["started_at"]),
-                           "ended_at": _iso(s["ended_at"]) if s["ended_at"] else None,
+        out_stages.append({"stage": s["stage"], "started_at": iso(s["started_at"]),
+                           "ended_at": iso(s["ended_at"]) if s["ended_at"] else None,
                            "seconds": int(seconds)})
     return {"total_s": int(total_s), "active_s": int(active_s), "paused_s": int(paused_s),
             "stages": out_stages}

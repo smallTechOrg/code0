@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -29,15 +30,18 @@ from fastapi import APIRouter, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from code0 import events, questions
+from code0.timefmt import iso
 from code0.auth.routes import require_editor, require_viewer
 from code0.auth.sessions import CurrentUser
 from code0.claude import limits
 from code0.config import Settings, effective_answer_timeout_min, get_settings
 from code0.db.engine import session_scope
 from code0.db.models import (
+    ROLE_ORDER,
     TERMINAL_STATUSES,
     Build,
     BuildStatus,
@@ -47,7 +51,9 @@ from code0.db.models import (
     EventKind,
     Export,
     QuestionCard,
+    Role,
     User,
+    WebSession,
     utcnow,
 )
 from code0.demos import partial
@@ -67,6 +73,8 @@ router.include_router(internal_routes.router)
 SSE_POLL_S = 1.0
 SSE_PING_S = 15.0
 SSE_CLOSE_AFTER_TERMINAL_S = 5.0
+SSE_MAX_LIFETIME_S = 600.0   # M5: every stream ends after 10 min; EventSource reconnects and re-authorizes
+SSE_RECHECK_S = 60.0         # L9: the session / role / tenant is re-checked this often inside a stream
 EXCERPT_MAX = 120
 EXPORTS_IN_DETAIL = 5  # BuildDetail.exports: this lineage's newest exports
 
@@ -89,11 +97,6 @@ async def stop(app: FastAPI) -> None:
 # ---- serialisation ---------------------------------------------------------------------------------
 
 
-def _iso(value) -> str | None:
-    """Timestamps go out as UTC ISO-8601 (Postgres hands them back in the session's zone)."""
-    return value.astimezone(UTC).isoformat() if value is not None else None
-
-
 def _excerpt(text: str) -> str:
     text = " ".join((text or "").split())
     return text if len(text) <= EXCERPT_MAX else text[: EXCERPT_MAX - 1].rstrip() + "…"
@@ -107,8 +110,8 @@ def card_dict(card: QuestionCard, names: dict[Any, str]) -> dict[str, Any]:
         "questions": card.questions, "status": card.status,
         "answers": card.answers,
         "answered_by": {"name": names.get(card.answered_by, "")} if card.answered_by else None,
-        "deadline_at": _iso(card.deadline_at), "created_at": _iso(card.created_at),
-        "answered_at": _iso(card.answered_at), "error": card.error,
+        "deadline_at": iso(card.deadline_at), "created_at": iso(card.created_at),
+        "answered_at": iso(card.answered_at), "error": card.error,
     }
 
 
@@ -118,9 +121,9 @@ def summary_dict(build: Build, creator: User | None, position: int | None,
         "id": build.id, "title": build.title, "idea_excerpt": _excerpt(build.idea),
         "status": build.status, "stage": build.stage, "scope": build.scope,
         "created_by": {"name": creator.name if creator else "", "email": creator.email if creator else ""},
-        "created_at": _iso(build.created_at), "queued_at": _iso(build.queued_at),
-        "started_at": _iso(build.started_at), "finished_at": _iso(build.finished_at),
-        "paused_seconds": build.paused_seconds or 0, "paused_until": _iso(build.paused_until),
+        "created_at": iso(build.created_at), "queued_at": iso(build.queued_at),
+        "started_at": iso(build.started_at), "finished_at": iso(build.finished_at),
+        "paused_seconds": build.paused_seconds or 0, "paused_until": iso(build.paused_until),
         "queue_position": position, "needs_you": needs_you,
         # Phase 5: absolute on the demos origin (demos/urls.py)
         "demo_url": demo_urls.demo_url(build.id) if build.demo_status == DemoStatus.ready else None,
@@ -159,7 +162,7 @@ def export_dict(row: Export) -> dict[str, Any]:
     """An ``exports`` row for BuildDetail (4E's ``GET …/exports/{id}`` adds ``finished_at``)."""
     return {"id": str(row.id), "status": row.status, "repo_full_name": row.repo_full_name,
             "repo_url": row.repo_url, "pushed_sha": row.pushed_sha, "error": row.error,
-            "created_at": _iso(row.created_at)}
+            "created_at": iso(row.created_at)}
 
 
 def has_bundle(build: Build, s=None) -> bool:
@@ -187,12 +190,12 @@ def phase4_detail(s, build: Build, settings: Settings | None = None) -> dict[str
         Build.root_build_id == root, Build.tenant == build.tenant)
         .order_by(Build.revision, Build.created_at)).all()
     lineage = [{"id": b.id, "revision": b.revision, "change_request": b.change_request,
-                "status": b.status, "created_at": _iso(b.created_at),
+                "status": b.status, "created_at": iso(b.created_at),
                 "created_by": {"name": u.name if u else ""}} for b, u in rows]
     if not any(entry["id"] == build.id for entry in lineage):  # defensive: never an empty lineage
         lineage.append({"id": build.id, "revision": build.revision, "change_request":
                         build.change_request, "status": build.status,
-                        "created_at": _iso(build.created_at), "created_by": {"name": ""}})
+                        "created_at": iso(build.created_at), "created_by": {"name": ""}})
     latest_id = lineage[-1]["id"]
     lineage_busy = any(b.status not in TERMINAL_STATUSES for b, _ in rows if b.id != build.id)
     bundle = has_bundle(build, s)
@@ -332,7 +335,7 @@ def claude_status(user: CurrentUser = Depends(require_viewer)):
     with session_scope() as s:
         status = limits.read_status(s, user.tenant)
     if status.get("resets_at"):
-        status["resets_at"] = _iso(datetime.fromisoformat(status["resets_at"]))
+        status["resets_at"] = iso(datetime.fromisoformat(status["resets_at"]))
     return status
 
 
@@ -341,7 +344,7 @@ def claude_status(user: CurrentUser = Depends(require_viewer)):
 
 def _fetch_since(build_id: str, seq: int) -> list[dict[str, Any]]:
     with session_scope() as s:
-        return [events.to_dict(e) | {"created_at": _iso(e.created_at)}
+        return [events.to_dict(e) | {"created_at": iso(e.created_at)}
                 for e in events.since(s, build_id, seq, limit=500)]
 
 
@@ -362,39 +365,107 @@ def is_terminal_event(ev: dict[str, Any]) -> bool:
         s.value for s in TERMINAL_STATUSES}
 
 
+class StreamHandle:
+    """One open timeline stream (M5): ``closed`` is set when the user's newer stream displaces it."""
+
+    def __init__(self, user_id: Any):
+        self.user_id = user_id
+        self.closed = False
+
+
+_streams: list[StreamHandle] = []          # oldest first, this process only
+_streams_lock = threading.Lock()
+
+
+def open_stream_count() -> int:
+    with _streams_lock:
+        return len(_streams)
+
+
+def register_stream(user: CurrentUser) -> StreamHandle:
+    """M5: at most ``sse_max`` per process (else 503 ``unavailable``, ``Retry-After: 30``) and
+    ``sse_per_user`` per user — a newer stream closes that user's oldest."""
+    settings = get_settings()
+    with _streams_lock:
+        if len(_streams) >= settings.sse_max:
+            raise AppError("unavailable", "Live updates are busy right now. They will reconnect shortly.",
+                           headers={"Retry-After": "30"})
+        mine = [h for h in _streams if h.user_id == user.user_id]
+        for old in mine[:max(0, len(mine) - settings.sse_per_user + 1)]:
+            old.closed = True
+            _streams.remove(old)
+        handle = StreamHandle(user.user_id)
+        _streams.append(handle)
+        return handle
+
+
+def unregister_stream(handle: StreamHandle) -> None:
+    with _streams_lock:
+        if handle in _streams:
+            _streams.remove(handle)
+
+
+def _still_authorized(user: CurrentUser, build_id: str) -> bool:
+    """L9: the session row is re-loaded by its hash; expired/deleted session, role below viewer, or
+    the build no longer in the user's tenant → False."""
+    with session_scope() as s:
+        ws = s.get(WebSession, user.session_hash)
+        if ws is None or ws.expires_at <= utcnow() or ROLE_ORDER[Role(ws.role)] < ROLE_ORDER[Role.viewer]:
+            return False
+        build = s.get(Build, build_id)
+        return build is not None and build.tenant == user.tenant
+
+
 async def event_stream(build_id: str, start_seq: int, request: Request | None = None,
-                       terminal: bool = False):
+                       terminal: bool = False, *, handle: StreamHandle | None = None,
+                       user: CurrentUser | None = None):
     """Replay events with seq > start_seq, then poll the DB every SSE_POLL_S for new ones.
     ``: ping`` every SSE_PING_S; ends SSE_CLOSE_AFTER_TERMINAL_S after a terminal status event.
     ``terminal`` (the build had already finished when the stream opened): close
     SSE_CLOSE_AFTER_TERMINAL_S after the backlog is replayed even if the terminal status event
-    itself is at or before ``start_seq``."""
+    itself is at or before ``start_seq``. Phase 5: also ends after ``SSE_MAX_LIFETIME_S``, when
+    its ``handle`` is closed (a newer stream of the same user), or when the 60-s re-check of
+    ``user``'s session fails."""
     seq = start_seq
     last_send = time.monotonic()
+    opened = last_send
+    last_check = last_send
     close_at: float | None = None
-    yield ": connected\n\n"
-    while True:
-        batch = await run_in_threadpool(_fetch_since, build_id, seq)
-        for ev in batch:
-            seq = ev["seq"]
-            last_send = time.monotonic()
-            if is_terminal_event(ev) and close_at is None:
-                close_at = time.monotonic() + SSE_CLOSE_AFTER_TERMINAL_S
-            yield _sse(ev)
-        if batch and len(batch) >= 500:
-            continue  # more backlog to replay
-        now = time.monotonic()
-        if terminal and close_at is None:
-            close_at = now + SSE_CLOSE_AFTER_TERMINAL_S
-        if close_at is not None and now >= close_at:
-            return
-        if now - last_send >= SSE_PING_S:
-            last_send = now
-            yield ": ping\n\n"
-        if request is not None and await request.is_disconnected():
-            return
-        wait = SSE_POLL_S if close_at is None else max(0.0, min(SSE_POLL_S, close_at - now))
-        await asyncio.sleep(wait)
+    try:
+        yield ": connected\n\n"
+        while True:
+            if handle is not None and handle.closed:
+                return
+            batch = await run_in_threadpool(_fetch_since, build_id, seq)
+            for ev in batch:
+                seq = ev["seq"]
+                last_send = time.monotonic()
+                if is_terminal_event(ev) and close_at is None:
+                    close_at = time.monotonic() + SSE_CLOSE_AFTER_TERMINAL_S
+                yield _sse(ev)
+            if batch and len(batch) >= 500:
+                continue  # more backlog to replay
+            now = time.monotonic()
+            if now - opened >= SSE_MAX_LIFETIME_S:
+                return
+            if user is not None and now - last_check >= SSE_RECHECK_S:
+                last_check = now
+                if not await run_in_threadpool(_still_authorized, user, build_id):
+                    return
+            if terminal and close_at is None:
+                close_at = now + SSE_CLOSE_AFTER_TERMINAL_S
+            if close_at is not None and now >= close_at:
+                return
+            if now - last_send >= SSE_PING_S:
+                last_send = now
+                yield ": ping\n\n"
+            if request is not None and await request.is_disconnected():
+                return
+            wait = SSE_POLL_S if close_at is None else max(0.0, min(SSE_POLL_S, close_at - now))
+            await asyncio.sleep(wait)
+    finally:
+        if handle is not None:
+            unregister_stream(handle)
 
 
 def _int_or_zero(value: str | None) -> int:
@@ -412,8 +483,11 @@ async def build_events(build_id: str, request: Request, since: str | None = None
     if terminal and not newer:
         # Finished and fully seen: 204 tells EventSource to stop reconnecting (no endless poll).
         return Response(status_code=204)
-    return StreamingResponse(event_stream(build_id, start_seq, request, terminal),
+    handle = register_stream(user)
+    return StreamingResponse(event_stream(build_id, start_seq, request, terminal, handle=handle,
+                                          user=user),
                              media_type="text/event-stream",
+                             background=BackgroundTask(unregister_stream, handle),
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 

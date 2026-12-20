@@ -5,8 +5,8 @@ queue.
 Entry point: ``run_round(build_id, retry=False) -> Outcome``. It decides itself what the build needs
 (``next_action``) so it is safe to call from anywhere — the ``POST /api/builds`` background hook, the
 intake loop tick, the Retry endpoint — and at most one call per build is ever in flight
-(``round_guard``: an in-process set plus a Postgres session advisory lock, so a second server process
-can't double-run a round either).
+(``round_guard``: an in-process set plus the ``builds.intake_lease_until`` lease, so a second server
+process can't double-run a round either and no connection is held during the call).
 
 Round numbering: round N = ``builds.intake_round + 1`` (``intake_round`` = question rounds asked so
 far). Round ``CODE0_INTAKE_MAX_ROUNDS`` (or the only call of "Just build it") must reply with the
@@ -39,10 +39,10 @@ from sqlalchemy import and_, delete, exists, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from code0 import events, prompts, questions
-from code0.builds import queue
+from code0.builds import lifecycle, queue
 from code0.claude import cli, limits, onboarding
 from code0.config import ANSWER_TIMEOUT_CHOICES, Settings, get_settings
-from code0.db.engine import get_engine, session_scope
+from code0.db.engine import session_scope
 from code0.db.models import (
     Build,
     BuildStatus,
@@ -260,13 +260,39 @@ _inflight: set[str] = set()
 _inflight_lock = threading.Lock()
 
 
-def _lock_key(build_id: str):
-    return func.hashtext(f"code0.intake:{build_id}")
+INTAKE_LEASE_S = 420   # ≤ 180 s call + ≤ 180 s repair + slack
 
 
 def in_flight(build_id: str) -> bool:
     with _inflight_lock:
         return build_id in _inflight
+
+
+def claim_round(build_id: str, now: datetime | None = None) -> bool:
+    """M1: take the build's round lease — one ``UPDATE``, claimed iff one row changed. No connection
+    stays checked out while the round runs; a crashed process's lease simply expires."""
+    now = now or utcnow()
+    with session_scope() as s:
+        res = s.execute(
+            update(Build).where(
+                Build.id == build_id, Build.status == BuildStatus.intake.value,
+                or_(Build.intake_lease_until.is_(None), Build.intake_lease_until < now))
+            .values(intake_lease_until=now + timedelta(seconds=INTAKE_LEASE_S),
+                    updated_at=Build.updated_at))   # a lease is not an edit (idle cancel)
+        return res.rowcount == 1
+
+
+def _leased(build_id: str) -> bool:
+    with session_scope() as s:
+        until = s.execute(select(Build.intake_lease_until).where(
+            Build.id == build_id, Build.status == BuildStatus.intake.value)).scalar_one_or_none()
+        return until is not None and until >= utcnow()
+
+
+def release_round(build_id: str) -> None:
+    with session_scope() as s:
+        s.execute(update(Build).where(Build.id == build_id)
+                  .values(intake_lease_until=None, updated_at=Build.updated_at))
 
 
 @contextmanager
@@ -281,24 +307,19 @@ def round_guard(build_id: str) -> Iterator[bool]:
     if not acquired:
         yield False
         return
-    conn = None
+    claimed = False
     try:
-        conn = get_engine().connect()
-        got = bool(conn.execute(select(func.pg_try_advisory_lock(_lock_key(build_id)))).scalar())
-        conn.commit()
-        if not got:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            conn.execute(select(func.pg_advisory_unlock(_lock_key(build_id))))
-            conn.commit()
+        claimed = claim_round(build_id)
+        # not claimed: either a live lease (another process) → busy, or the build isn't in intake /
+        # doesn't exist → nothing to protect, ``_run_round`` answers "noop"
+        yield claimed or not _leased(build_id)
     finally:
-        if conn is not None:
-            conn.close()
-        with _inflight_lock:
-            _inflight.discard(build_id)
+        try:
+            if claimed:
+                release_round(build_id)
+        finally:
+            with _inflight_lock:
+                _inflight.discard(build_id)
 
 
 # ---- the CLI call ----------------------------------------------------------------------------------
@@ -722,8 +743,8 @@ def cancel_idle(now: datetime | None = None) -> list[str]:
             build.finished_at = now
             queue.retire_token(build)
             questions.cancel_pending(s, build_id)
-            queue.set_status(s, build, BuildStatus.cancelled, title, reason="idle",
-                             idle_days=days)
+            lifecycle.transition(s, build, BuildStatus.cancelled, title=title, reason="idle",
+                                 idle_days=days)
             events.append(s, build_id, EventKind.cancelled, title, {"by": None, "reason": "idle"})
             done.append(build_id)
     if done:

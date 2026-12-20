@@ -3,7 +3,7 @@
 - ``POST /api/builds`` (spec/api.md: slice "1C (3A, 4C)"; moved here from ``code0.builds.routes`` in
   3A) creates the build through ``queue.create_build``, applies the Phase-3 options (``notify``,
   ``answer_timeout_min``; ``intake.service.apply_create_options``) and runs every callable in
-  ``code0.builds.queue.ON_BUILD_CREATED`` as a background task. ``start(app)`` registers
+  ``code0.builds.queue.ON_BUILD_CREATED`` on the intake executor (no ``BackgroundTasks``). ``start(app)`` registers
   ``on_build_created`` there (and ``stop`` removes it), so the live app asks round 1 (or, for
   "Just build it", the brief) right after the build is created. Phase 4 (4C): a tenant without a
   Claude login gets 409 ``conflict`` "No Claude login for this team yet…" before any row is written
@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -28,17 +28,19 @@ from code0.builds import routes as builds_routes
 from code0.db.engine import session_scope
 from code0.db.models import Scope
 from code0.errors import AppError
+from code0.logging import get_logger
 
 from . import service
-from .loop import IntakeLoop
+from .loop import IntakeLoop, submit
 
+log = get_logger("code0.intake.routes")
 router = APIRouter()
 
 
 def on_build_created(build_id: str) -> None:
-    """``ON_BUILD_CREATED`` hook: first round (or the skip-intake brief), in the request's
-    background task. Safe to race with the loop tick — ``run_round`` is single-flight."""
-    service.run_round(build_id)
+    """``ON_BUILD_CREATED`` hook: queue the first round (or the skip-intake brief) on the intake
+    executor — never blocks the caller. Safe to race with the loop tick — rounds are single-flight."""
+    submit(build_id)
 
 
 def register_hook() -> None:
@@ -73,8 +75,7 @@ class CreateBody(BaseModel):
 
 
 @router.post("/api/builds", status_code=201)
-def create_build(body: CreateBody, background: BackgroundTasks,
-                 user: CurrentUser = Depends(require_editor)):
+def create_build(body: CreateBody, user: CurrentUser = Depends(require_editor)):
     service.require_claude_login(user.tenant)   # 4C: 409 before anything is stored
     with session_scope() as s:
         build = queue.create_build(s, user, body.idea, Scope(body.scope).value, body.skip_intake)
@@ -83,13 +84,15 @@ def create_build(body: CreateBody, background: BackgroundTasks,
         s.flush()
         out = builds_routes.detail_dict(s, build)
     for hook in list(queue.ON_BUILD_CREATED):
-        background.add_task(hook, out["id"])
+        try:
+            hook(out["id"])
+        except Exception:  # noqa: BLE001 — the loop picks up anything missed
+            log.error("build_created_hook_failed", extra={"build_id": out["id"]}, exc_info=True)
     return out
 
 
 @router.post("/api/builds/{build_id}/intake/retry", status_code=202)
-def retry(build_id: str, background: BackgroundTasks,
-          user: CurrentUser = Depends(require_editor)):
+def retry(build_id: str, user: CurrentUser = Depends(require_editor)):
     with session_scope() as s:
         build = queue.lock_build(s, build_id)
         if build is None or build.tenant != user.tenant:
@@ -97,7 +100,7 @@ def retry(build_id: str, background: BackgroundTasks,
         service.request_retry(s, build)
     if service.in_flight(build_id):
         raise AppError("conflict", "code0 is already preparing these questions.")
-    background.add_task(service.run_round, build_id, retry=True)
+    submit(build_id, retry=True)
     return JSONResponse({"ok": True, "build_id": build_id}, status_code=202)
 
 

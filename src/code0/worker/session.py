@@ -88,9 +88,9 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from code0 import prompts
+from code0.timefmt import iso, resume_label
 from code0.claude import cli, limits, onboarding
 from code0.config import Settings, get_settings
 from code0.db.models import SLOT_STATUSES, TERMINAL_STATUSES, EventKind, FailureKind, utcnow
@@ -174,10 +174,11 @@ def render_build_prompt(build: Any, settings: Settings | None = None) -> str:
     """Harness selector line (slash / skillfile) + the rendered ``build.md`` (spec/agent.md §4.3–4.4)."""
     settings = settings or get_settings()
     body = prompts.render(
-        "build", build_id=build.id, scope=build.scope, title=build.title or "Untitled MVP",
-        brief=(build.brief or getattr(build, "idea", None) or "").strip(),
-        phase1_path=(build.phase1_path or "").strip() or "(see brief)",
-        assumptions=workspace.format_assumptions(build.assumptions),
+        "build", build_id=build.id, scope=build.scope,
+        title=strip_user_tags(build.title or "Untitled MVP").strip() or "Untitled MVP",
+        brief=strip_user_tags(build.brief or getattr(build, "idea", None) or "").strip(),
+        phase1_path=strip_user_tags((build.phase1_path or "").strip()).strip() or "(see brief)",
+        assumptions=strip_user_tags(workspace.format_assumptions(build.assumptions)).strip(),
         scope_rule=SCOPE_RULES.get(build.scope, SCOPE_RULES["phase1"]))
     return f"{cli.harness_first_line(settings)}\n{body}"
 
@@ -206,19 +207,6 @@ def render_retry_prompt(build_id: str, retry: RetryInfo, commits: str) -> str:
     commits = strip_user_tags(str(commits or ""))
     return prompts.render("retry_with_hint", build_id=build_id, attempt=retry.attempt,
                           failure_kind=kind, failure_reason=reason, hint=hint, commits=commits)
-
-
-def resume_label(paused_until: datetime, tz: str | None) -> str:
-    try:
-        zone = ZoneInfo(tz) if tz else None
-    except (ZoneInfoNotFoundError, ValueError):
-        zone = None
-    local = paused_until.astimezone(zone) if zone else paused_until.astimezone()
-    return f"{local:%H:%M}"
-
-
-def _iso(dt: datetime | None) -> str | None:
-    return dt.astimezone(UTC).isoformat() if dt is not None else None
 
 
 def _count(value: Any) -> int:
@@ -663,7 +651,7 @@ class BuildWorker:
 
     def _claude_status(self, sig: limits.LimitSignal) -> None:
         self.sender.claude_status({"state": "near_limit" if sig.kind == "near_limit" else "limited",
-                                   "resets_at": _iso(sig.resets_at), "message": sig.message,
+                                   "resets_at": iso(sig.resets_at), "message": sig.message,
                                    "shape": sig.shape, "rate_limit_type": sig.rate_limit_type})
 
     def _state(self) -> dict[str, Any]:
@@ -749,8 +737,8 @@ class BuildWorker:
         now = utcnow()
         resets_at = sig.resets_at or now + limits.fallback_delay(attempt)
         paused_until = resets_at + timedelta(seconds=PAUSE_GRACE_S)
-        r = self._transition({"to": "paused", "resets_at": _iso(resets_at),
-                              "paused_until": _iso(paused_until), "shape": sig.shape,
+        r = self._transition({"to": "paused", "resets_at": iso(resets_at),
+                              "paused_until": iso(paused_until), "shape": sig.shape,
                               "rate_limit_type": sig.rate_limit_type, "message": sig.message})
         budget = float(r.get("paused_budget_s") or 0)
         needed = max(0.0, (paused_until - now).total_seconds())
@@ -772,7 +760,7 @@ class BuildWorker:
         self._parked = True
         self._hb_stop.set()                  # the token is gone: no more heartbeats
         log.info("worker_parked", extra={"build_id": self.build_id, "wip": bool(saved),
-                                         "paused_until": _iso(paused_until)})
+                                         "paused_until": iso(paused_until)})
         return "parked"
 
     # ---- after a usage-limit pause: the new worker (spec/agent.md §4.10 step 5) ------------------------

@@ -17,7 +17,10 @@ _factory: sessionmaker[Session] | None = None
 def get_engine() -> Engine:
     global _engine, _factory
     if _engine is None:
-        _engine = create_engine(get_settings().database_url, pool_pre_ping=True, future=True)
+        st = get_settings()
+        _engine = create_engine(st.database_url, pool_pre_ping=True, future=True,
+                                pool_size=st.db_pool_size, max_overflow=st.db_max_overflow,
+                                pool_timeout=st.db_pool_timeout_s)
         _factory = sessionmaker(bind=_engine, expire_on_commit=False, future=True)
     return _engine
 

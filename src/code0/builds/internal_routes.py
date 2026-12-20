@@ -55,6 +55,7 @@ from code0.db.models import SLOT_STATUSES, TERMINAL_STATUSES, Build, QuestionCar
 from code0.errors import AppError
 from code0.logging import get_logger
 from code0.notify import outbox as notify_outbox
+from code0.tokens import hash_token
 from code0.storage import grants as storage_grants
 
 from . import queue, worker_ops
@@ -71,7 +72,7 @@ NOTIFY_SWEEP_BUDGET_S = 5.0     # < half the worker's 10 s /finished timeout
 def _supplied_hash(request: Request) -> str:
     header = request.headers.get("authorization", "")
     scheme, _, token = header.partition(" ")
-    return queue.hash_token(token.strip()) if scheme.lower() == "bearer" and token.strip() else ""
+    return hash_token(token.strip()) if scheme.lower() == "bearer" and token.strip() else ""
 
 
 def _authorize(s: Session, request: Request, build_id: str) -> Build:

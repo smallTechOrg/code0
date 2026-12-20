@@ -4,6 +4,7 @@ to and is stored back as ``users.notify_default``)."""
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -11,7 +12,7 @@ import pytest
 from code0.builds import queue
 from code0.db.engine import session_scope
 from code0.db.models import Build, User
-from code0.intake import routes
+from code0.intake import loop, routes
 
 IDEA = "a booking page for our meeting rooms"
 
@@ -53,6 +54,7 @@ async def test_timeout_5_gives_intake_card_a_5_minute_deadline(client, sign_in, 
     body = r.json()
     assert (body["answer_timeout_min"], body["answer_timeout_custom"]) == (5.0, True)
     assert _row(body["id"]).answer_timeout_min == 5.0
+    await asyncio.to_thread(loop.wait_in_flight, 15)
     detail = (await client.get(f"/api/builds/{body['id']}", headers=e.cookie_header)).json()
     [card] = detail["cards"]
     assert card["source"] == "intake" and card["status"] == "pending"
@@ -75,6 +77,7 @@ async def test_null_timeout_uses_the_setting_for_intake_cards(client, sign_in, s
     assert r.status_code == 201, r.text
     assert (r.json()["answer_timeout_min"], r.json()["answer_timeout_custom"]) == (30.0, False)
     assert _row(r.json()["id"]).answer_timeout_min is None
+    await asyncio.to_thread(loop.wait_in_flight, 15)
     [row] = h.cards(r.json()["id"])
     assert row.deadline_at - row.created_at == timedelta(minutes=30)
 

@@ -28,8 +28,6 @@ leave the commit to the caller's ``session_scope()``.
 
 from __future__ import annotations
 
-import hashlib
-import secrets
 from datetime import UTC
 from typing import Any, Callable
 
@@ -37,6 +35,7 @@ from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session
 
 from code0 import events, questions
+from code0.tokens import hash_token
 from code0.config import get_settings
 from code0.db.models import (
     TERMINAL_STATUSES,
@@ -155,14 +154,6 @@ def set_status(session: Session, build: Build, status: BuildStatus | str, title:
 
 
 # ---- tokens --------------------------------------------------------------------------------------
-
-
-def new_bridge_token() -> str:
-    return secrets.token_urlsafe(32)  # 32 random bytes
-
-
-def hash_token(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 RETIRED_PREFIX = "retired:"

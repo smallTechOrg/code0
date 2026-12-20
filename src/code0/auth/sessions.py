@@ -9,9 +9,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import hmac
-import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
@@ -20,13 +18,14 @@ from fastapi import Request, Response
 from sqlalchemy import delete, select
 
 from code0.config import Settings, get_settings
+from code0.tokens import hash_token, new_token
 from code0.db.engine import session_scope
 from code0.db.models import ROLE_ORDER, Role, User, WebSession, utcnow
 from code0.errors import AppError
 
 COOKIE_NAME = "code0_session"
 CSRF_HEADER = "X-CSRF-Token"
-SESSION_LIFETIME = timedelta(days=7)
+SESSION_LIFETIME = timedelta(hours=12)
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
@@ -46,10 +45,6 @@ class CurrentUser:
         return ROLE_ORDER[self.role] >= ROLE_ORDER[Role(role)]
 
 
-def hash_token(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
 def upsert_user(db, *, tenant: str, sub: str, email: str, name: str,
                 picture: str | None = None) -> User:
     user = db.execute(select(User).where(User.tenant == tenant, User.sub == sub)).scalar_one_or_none()
@@ -66,10 +61,10 @@ def upsert_user(db, *, tenant: str, sub: str, email: str, name: str,
 
 def create_session(db, user_id: uuid.UUID, role: Role | str) -> tuple[str, WebSession]:
     """Returns ``(cookie_value, row)``; only the hash of the cookie value is stored."""
-    value = secrets.token_urlsafe(32)
+    value = new_token()
     now = utcnow()
     row = WebSession(id_hash=hash_token(value), user_id=user_id, role=Role(role).value,
-                     csrf_token=secrets.token_urlsafe(32), created_at=now,
+                     csrf_token=new_token(), created_at=now,
                      expires_at=now + SESSION_LIFETIME)
     db.add(row)
     db.flush()

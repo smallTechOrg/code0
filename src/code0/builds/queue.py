@@ -55,7 +55,6 @@ from .lifecycle import (  # noqa: F401
     hash_token,
     hint_excerpt,
     lock_build,
-    new_bridge_token,
     queue_position,
     queue_positions,
     request_cancel,

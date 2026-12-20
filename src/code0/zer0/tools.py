@@ -337,20 +337,14 @@ def _start(settings: Settings, who: ident.Zer0Identity, idea: str, scope: str) -
 
 
 def _run_created_hooks(build_id: str) -> None:
-    """Like the web form's background tasks: the intake hook writes the brief (and queues the build).
-    On a daemon thread so the tool answers at once; the intake loop catches anything missed."""
-    hooks: list[Callable[[str], Any]] = list(queue.ON_BUILD_CREATED)
-    if not hooks:
-        return
-
-    def run() -> None:
-        for hook in hooks:
-            try:
-                hook(build_id)
-            except Exception:  # noqa: BLE001
-                log.error("mcp_build_hook_failed", extra={"build_id": build_id}, exc_info=True)
-
-    threading.Thread(target=run, name=f"code0-mcp-{build_id}", daemon=True).start()
+    """Like the web form: the created hooks run at once — the intake hook only queues the round on
+    ``intake.loop.submit``'s executor (``code0-intake-*`` threads), so the tool answers immediately;
+    the intake loop catches anything missed."""
+    for hook in list(queue.ON_BUILD_CREATED):
+        try:
+            hook(build_id)
+        except Exception:  # noqa: BLE001
+            log.error("mcp_build_hook_failed", extra={"build_id": build_id}, exc_info=True)
 
 
 # ---- the tools -----------------------------------------------------------------------------------------

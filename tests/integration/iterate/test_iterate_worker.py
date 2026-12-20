@@ -180,7 +180,7 @@ def test_third_revision_prompt_carries_the_lineage_history(fake_claude, seed_par
     assert ("Earlier change requests in this project, oldest first:\n"
             f"Revision 2: <user_text>{REQUEST}</user_text> (succeeded)\n") in stdin
     # request + one history entry + the template's own explanatory mention — nothing else
-    assert stdin.count("<user_text>") == 3 and stdin.count("</user_text>") == 3
+    assert stdin.count("<user_text>") == 4 and stdin.count("</user_text>") == 4
 
     ws = workspace_dir(rev3, settings)
     assert _git(ws, "log", "--format=%s").splitlines() == [

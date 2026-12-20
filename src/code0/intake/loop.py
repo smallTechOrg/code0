@@ -9,12 +9,13 @@
 Rounds run on one bounded thread pool per process, reached through the module-level ``submit(build_id)``
 (Phase 5: the loop and ``POST /internal/tick`` / the per-request nudge share it — ``builds.tick``;
 created lazily when the loop isn't started). Duplicates are dropped while a build's round is queued or
-running; ``service.round_guard`` still keeps one call per build in flight across processes.
+running; ``service.round_guard`` (the ``intake_lease_until`` lease) still keeps one call per build in flight across processes.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -64,13 +65,17 @@ def _forget(build_id: str, fut: Future) -> None:
             del _pending[build_id]
 
 
-def submit(build_id: str) -> Future | None:
+def _run(build_id: str, retry: bool):
+    return service.run_round(build_id, retry=retry)
+
+
+def submit(build_id: str, retry: bool = False) -> Future | None:
     """Schedule ``service.run_round(build_id)`` on this process's intake executor without blocking the
     caller. Returns its future, or None when that build's round is already queued/running here."""
     with _lock:
         if build_id in _pending:
             return None
-        fut = _ensure_executor().submit(service.run_round, build_id)
+        fut = _ensure_executor().submit(contextvars.copy_context().run, _run, build_id, retry)
         _pending[build_id] = fut
     fut.add_done_callback(lambda f, b=build_id: _forget(b, f))
     return fut

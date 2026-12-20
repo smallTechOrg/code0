@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from code0.claude import cli, onboarding
+from code0.timefmt import iso
 from code0.claude.credentials import Source, get_credential_provider
 from code0.config import Settings, get_settings
 from code0.db.engine import session_scope
@@ -73,10 +74,6 @@ def require_claude_login(tenant: str) -> Source:
 # ---- status ----------------------------------------------------------------------------------------
 
 
-def _iso(dt: datetime | None) -> str | None:
-    return dt.isoformat() if dt is not None else None
-
-
 def status(tenant: str, settings: Settings | None = None) -> dict[str, Any]:
     """``{store, source, updated_at, updated_by: {name}|null, check: {ok, at, message}|null,
     problem}`` — never the token. ``problem`` is a plain sentence when the store can't be read (e.g.
@@ -87,9 +84,9 @@ def status(tenant: str, settings: Settings | None = None) -> dict[str, Any]:
         by = s.get(User, row.claude_token_updated_by) if row and row.claude_token_updated_by else None
         meta = {
             "set": bool(row and row.claude_token_set),
-            "updated_at": _iso(row.claude_token_updated_at) if row else None,
+            "updated_at": iso(row.claude_token_updated_at) if row else None,
             "updated_by": {"name": by.name or by.email} if by is not None else None,
-            "check": ({"ok": bool(row.check_ok), "at": _iso(row.check_at),
+            "check": ({"ok": bool(row.check_ok), "at": iso(row.check_at),
                        "message": row.check_message or ""}
                       if row is not None and row.check_ok is not None else None),
         }

@@ -116,15 +116,12 @@ def test_one_call_in_flight_per_build(new_build, scenario, fake_claude, h):
     assert not service.in_flight(bid)
 
 
-def test_other_process_holding_the_lock_blocks(new_build, scenario, fake_claude, h):
+def test_other_process_holding_the_lease_blocks(new_build, scenario, fake_claude, h):
     scenario(round_1="e2e/round_1.json")
     bid = new_build()
-    with get_engine().connect() as other:  # stands in for a second server process
-        assert other.execute(select(func.pg_try_advisory_lock(service._lock_key(bid)))).scalar()
-        other.commit()
-        assert service.run_round(bid) == "busy"
-        other.execute(select(func.pg_advisory_unlock(service._lock_key(bid))))
-        other.commit()
+    assert service.claim_round(bid)   # stands in for a second server process
+    assert service.run_round(bid) == "busy"
+    service.release_round(bid)
     assert fake_claude.calls() == []
     assert service.run_round(bid) == "questions"
 
@@ -224,6 +221,7 @@ async def test_lifespan_registers_hook_and_runs_loop(app, client, sign_in, scena
         r = await client.post("/api/builds", json={"idea": "a booking page for our meeting rooms"},
                               headers=e.cookie_header | e.headers)
         bid = r.json()["id"]
+        await asyncio.to_thread(loop.wait_in_flight, 15)
         [c1] = h.cards(bid)
         r = await client.post(f"/api/builds/{bid}/questions/{c1.id}/answer",
                               json={"let_code0_decide": True}, headers=e.cookie_header | e.headers)

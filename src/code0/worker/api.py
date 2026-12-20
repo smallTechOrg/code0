@@ -19,8 +19,11 @@ This module must never import ``code0.db.engine`` / ``code0.builds.queue``
 
 from __future__ import annotations
 
+import itertools
 import os
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -155,6 +158,9 @@ class WorkerApi:
         self._transport = transport
         self.retry_budget_s = _budget() if retry_budget_s is None else retry_budget_s
         self._sleep = sleep
+        self._run_id = uuid.uuid4().hex[:8]
+        self._calls = itertools.count(1)
+        self._calls_lock = threading.Lock()
         self._client = httpx.Client(base_url=self.base_url, timeout=REQUEST_TIMEOUT_S,
                                     transport=transport, follow_redirects=False)
 
@@ -175,7 +181,11 @@ class WorkerApi:
     def _request(self, method: str, tail: str, *, json: Any = None, params: dict | None = None,
                  bearer: str | None = None, budget_s: float | None = None) -> httpx.Response:
         budget = self.retry_budget_s if budget_s is None else budget_s
-        headers = {"Authorization": f"Bearer {bearer if bearer is not None else self._token}"}
+        with self._calls_lock:
+            call_no = next(self._calls)
+        request_id = f"{self.build_id}.{self._run_id}.{call_no}"   # L6: logged on both sides
+        headers = {"Authorization": f"Bearer {bearer if bearer is not None else self._token}",
+                   "X-Request-Id": request_id}
         deadline = time.monotonic() + budget
         delay = BACKOFF_FIRST_S
         attempt = 0
@@ -200,10 +210,12 @@ class WorkerApi:
             left = deadline - time.monotonic()
             if left <= 0:
                 log.warning("worker_api_unavailable", extra={"build_id": self.build_id, "call": tail,
+                                                             "request_id": request_id,
                                                              "attempts": attempt, "error": problem})
                 raise ApiUnavailable(f"{method} {tail}: {problem}")
             if attempt in (1, 5, 20):
                 log.info("worker_api_retry", extra={"build_id": self.build_id, "call": tail,
+                                                    "request_id": request_id,
                                                     "attempt": attempt, "error": problem})
             self._sleep(min(delay, left))
             delay = min(delay * 2, BACKOFF_MAX_S)

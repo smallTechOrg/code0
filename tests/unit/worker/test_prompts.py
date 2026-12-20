@@ -32,14 +32,14 @@ def test_build_prompt_forces_the_binding_rules(settings):
                  "CODE0_DONE phase=", "CODE0_BLOCKED"):
         assert must in text, must
     assert "A todo list.\nWith {{braces}} kept." in text     # brief values are not re-rendered
-    assert "Assumptions already made: single user; no login" in text
-    assert "Phase-1 core path: add a todo" in text
+    assert "Assumptions already made: <user_text>single user; no login</user_text>" in text
+    assert "Phase-1 core path: <user_text>add a todo" in text
 
 
 def test_full_scope_continues_through_every_phase(settings):
     text = render_build_prompt(build(scope="full", assumptions=[]), settings)
     assert "scope full" in text and "continue until every roadmap phase is done" in text
-    assert "Then STOP" not in text and "Assumptions already made: (none)" in text
+    assert "Then STOP" not in text and "Assumptions already made: <user_text>(none)</user_text>" in text
 
 
 def test_skillfile_mode_first_line(settings, monkeypatch, tmp_path):
