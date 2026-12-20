@@ -15,9 +15,20 @@ Phase 3 (hint & retry): the worker's final snapshot (``snapshot(final=True)``) w
 the session snapshot even before the first commit (no bundle then); ``read_state`` reads that
 ``state.json`` without requiring a bundle.
 
+Phase 5 (H5, slice 5G — spec/agent.md §4.9 "Non-blocking I/O"): while the CLI streams, a checkpoint
+runs on the worker's background uploader, never on the stdout reader. ``Checkpointer.job(state)``
+returns that job: the ``state.json`` values (``claude_session_id``, ``last_seq``, ``stage``, ``phase``,
+counters) are captured when the job is **submitted** — so they describe the commit that triggered it —
+and the job does the rest when it runs (``git bundle create`` only when the refs changed, the uploads
+with their 3 tries, then ``on_bundle(head)`` — the worker's ``POST …/checkpoint {head}`` — after a
+bundle upload). Snapshots are serialised (one lock), so the final, synchronous snapshot on the main
+thread never overlaps a job.
+
 ``load_state`` / ``has_checkpoint`` tell whether a build can resume; ``restore_repo`` rebuilds a fresh
-workspace from the bundle (HEAD ``main``, every committed phase intact, no remote) and
-``restore_session`` puts the transcript back under the new cwd's project dir.
+workspace from the bundle (HEAD ``main``, every committed phase intact, no remote; Phase 5: plus
+``refs/code0/wip`` when the bundle has it and the caller asks — ``with_wip``, the after-limit start
+only, spec/agent.md §4.10) and ``restore_session`` puts the
+transcript back under the new cwd's project dir.
 """
 
 from __future__ import annotations
@@ -25,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -35,6 +47,7 @@ from code0.db.models import utcnow
 from code0.logging import get_logger
 from code0.storage.base import Storage, StorageError, bundle_key, session_key, state_key
 from code0.worker import claude_session
+from code0.worker.wip import WIP_REF
 from code0.worker.workspace import git
 
 log = get_logger("code0.worker")
@@ -56,32 +69,48 @@ def refs_fingerprint(ws: Path) -> str | None:
 
 class Checkpointer:
     def __init__(self, ws: Path, build_id: str, storage: Storage,
-                 state: Callable[[], dict[str, Any]] | None = None, sleep=time.sleep):
+                 state: Callable[[], dict[str, Any]] | None = None, sleep=time.sleep,
+                 on_bundle: Callable[[str], None] | None = None):
         self.ws = Path(ws)
         self.build_id = build_id
         self.storage = storage
         self.state = state or (lambda: {})
         self.sleep = sleep
+        self.on_bundle = on_bundle           # 5G: register the uploaded bundle (POST …/checkpoint)
         self.last_fingerprint: str | None = None
         self.last_session: tuple | None = None
         self.session_saved = False
         self.last_at = time.monotonic()
         self.count = 0
+        self._lock = threading.Lock()        # one snapshot at a time (uploader job vs final snapshot)
 
     def due(self) -> bool:
         return time.monotonic() - self.last_at >= PERIODIC_S
 
-    def snapshot(self, force: bool = False, final: bool = False) -> bool:
+    def job(self, state: dict[str, Any], force: bool = False) -> Callable[[], bool]:
+        """The uploader job for a checkpoint (5G): ``state`` is captured now, at submit; the bundle,
+        uploads and registration happen when the job runs. Submitting restarts the periodic timer."""
+        captured = dict(state)
+        self.last_at = time.monotonic()
+        return lambda: self.snapshot(force=force, state=captured)
+
+    def snapshot(self, force: bool = False, final: bool = False,
+                 state: dict[str, Any] | None = None) -> bool:
         """True if anything was written. Raises ``StorageError`` after 3 failed bundle/state writes.
 
         ``final`` (the worker's last snapshot, Phase 3): before the first commit there is no bundle,
         but ``state.json`` and the session snapshot are still written, so a hint & retry can
-        ``--resume`` the session (spec/agent.md §4.7)."""
+        ``--resume`` the session (spec/agent.md §4.7). ``state`` (5G job form): the values captured at
+        submit; without it the ``state`` callable is asked now."""
+        with self._lock:
+            return self._snapshot(force, final, state)
+
+    def _snapshot(self, force: bool, final: bool, captured: dict[str, Any] | None) -> bool:
         self.last_at = time.monotonic()
         fp = refs_fingerprint(self.ws)
         if fp is None:
-            return self._pre_commit_snapshot() if final else False
-        state = dict(self.state())
+            return self._pre_commit_snapshot(captured) if final else False
+        state = dict(captured if captured is not None else self.state())
         sid = state.get("claude_session_id")
         sig = claude_session.signature(sid, self.ws) if sid else None
         repo_changed = force or fp != self.last_fingerprint
@@ -111,12 +140,14 @@ class Checkpointer:
         self.count += 1
         log.info("checkpoint", extra={"build_id": self.build_id, "n": self.count,
                                       "repo": repo_changed, "session": session_changed})
+        if repo_changed and head and self.on_bundle is not None:
+            self.on_bundle(head)             # the bundle is in storage: the service records it
         return True
 
-    def _pre_commit_snapshot(self) -> bool:
+    def _pre_commit_snapshot(self, captured: dict[str, Any] | None = None) -> bool:
         """No commit yet: session snapshot (if the transcript exists) + ``state.json`` (``head``
         null); no bundle, so ``has_checkpoint`` stays False (no resume after an interruption)."""
-        state = dict(self.state())
+        state = dict(captured if captured is not None else self.state())
         sid = state.get("claude_session_id")
         sig = claude_session.signature(sid, self.ws) if sid else None
         if sig is not None and sig != self.last_session:
@@ -197,8 +228,11 @@ def has_checkpoint(storage: Storage, build_id: str) -> bool:
     return storage.exists(state_key(build_id)) and storage.exists(bundle_key(build_id))
 
 
-def restore_repo(ws: Path, storage: Storage, build_id: str) -> None:
-    """Replace ``ws`` by a fresh repo from the bundle: branches restored, HEAD ``main`` checked out."""
+def restore_repo(ws: Path, storage: Storage, build_id: str, *, with_wip: bool = False) -> None:
+    """Replace ``ws`` by a fresh repo from the bundle: branches restored, HEAD ``main`` checked out.
+    ``with_wip`` (only the after-limit start, spec/agent.md §4.10): also ``refs/code0/wip`` when the
+    bundle has it (one download; ``wip.restore`` applies it). Other restores (crash resume, retry)
+    never bring the ref, so a stale wip can't ride along in later bundles."""
     tmp_dir = get_settings().data_path / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     bundle = tmp_dir / f"restore-{build_id}-{uuid.uuid4().hex[:8]}.bundle"
@@ -221,6 +255,10 @@ def restore_repo(ws: Path, storage: Storage, build_id: str) -> None:
             git(ws, "branch", "-m", first[0], "main")
         git(ws, "checkout", "-q", "-f", "main")
         git(ws, "reset", "-q", "--hard", "main")
+        if with_wip:
+            heads = git(ws, "bundle", "list-heads", str(bundle), WIP_REF, check=False, timeout=300)
+            if heads.returncode == 0 and heads.stdout.strip():
+                git(ws, "fetch", "-q", str(bundle), f"+{WIP_REF}:{WIP_REF}", timeout=300)
     finally:
         bundle.unlink(missing_ok=True)
 

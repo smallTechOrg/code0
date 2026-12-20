@@ -196,6 +196,106 @@ def test_fetch_without_the_ref_or_bundle(tmp_path, case):
     assert wip.fetch(ws, Bucket(), "b_x") is False
 
 
+def test_a_force_added_ignored_file_survives_save_and_restore(tmp_path):
+    """5G follow-up (b): the agent force-added an ignored file (``git add -f data/schema.sql``) without
+    committing it. The temporary index is seeded from a copy of the real index, so the wip tree keeps it
+    (a HEAD-seeded index + ``add -A`` would skip it as ignored)."""
+    ws = _repo(tmp_path)
+    (ws / "data").mkdir()
+    (ws / "data" / "schema.sql").write_text("create table todo (id int);\n")
+    git(ws, "add", "-f", "data/schema.sql")
+    (ws / "data" / "junk.db").write_text("ignored, never added\n")
+    index_before = (ws / ".git" / "index").read_bytes()
+    sha = wip.save(ws)
+    assert sha
+    files = _out(ws, "ls-tree", "-r", "--name-only", sha).splitlines()
+    assert "data/schema.sql" in files and "data/junk.db" not in files
+    assert (ws / ".git" / "index").read_bytes() == index_before            # real index untouched
+    fresh = _restored_from_bundle(tmp_path, ws)
+    assert wip.restore(fresh) is True
+    assert (fresh / "data" / "schema.sql").read_text() == "create table todo (id int);\n"
+    assert not (fresh / "data" / "junk.db").exists()
+
+
+def test_save_without_an_index_seeds_from_head(tmp_path):
+    """No ``.git/index`` (e.g. a fresh clone's index removed): fall back to ``read-tree HEAD``."""
+    ws = _repo(tmp_path)
+    (ws / ".git" / "index").unlink()
+    (ws / "app.py").write_text("print('v3')\n")
+    sha = wip.save(ws)
+    assert sha
+    assert set(_out(ws, "ls-tree", "-r", "--name-only", sha).splitlines()) == {".gitignore", "app.py",
+                                                                               "old.txt"}
+    assert _out(ws, "show", f"{sha}:app.py") == "print('v3')"
+
+
+class _CountingBucket:
+    def __init__(self, bundle: Path):
+        self.bundle = bundle
+        self.downloads: list[str] = []
+
+    def get_file(self, key, dest):
+        self.downloads.append(key)
+        shutil.copyfile(self.bundle, dest)
+        return True
+
+
+def _restored_from_bundle(tmp_path: Path, ws: Path, name: str = "fresh", *,
+                          with_wip: bool = True) -> Path:
+    """``checkpoint.restore_repo`` into a new workspace from a bundle of ``ws`` (one download)."""
+    from code0.worker import checkpoint
+
+    bundle = tmp_path / f"{name}.bundle"
+    git(ws, "bundle", "create", str(bundle), "--all")
+    bucket = _CountingBucket(bundle)
+    fresh = tmp_path / name
+    checkpoint.restore_repo(fresh, bucket, "b_x", with_wip=with_wip)
+    assert bucket.downloads == [bundle_key("b_x")]
+    return fresh
+
+
+def test_restore_repo_fetches_the_wip_ref_with_the_branches_in_one_download(tmp_path):
+    """5G follow-up (a): ``checkpoint.restore_repo`` brings ``refs/code0/wip`` when the bundle has it;
+    ``wip.fetch`` then finds it and downloads nothing."""
+    ws = _repo(tmp_path)
+    head = _out(ws, "rev-parse", "HEAD")
+    _dirty(ws)
+    sha = wip.save(ws)
+    fresh = _restored_from_bundle(tmp_path, ws)
+    assert _out(fresh, "rev-parse", wip.WIP_REF) == sha
+    assert _out(fresh, "rev-parse", "HEAD") == head and _out(fresh, "status", "--porcelain") == ""
+
+    class NoDownload:
+        def get_file(self, key, dest):
+            raise AssertionError("wip.fetch must not download the bundle a second time")
+
+    assert wip.fetch(fresh, NoDownload(), "b_x") is True
+    assert wip.restore(fresh) is True
+    assert (fresh / "new_module.py").read_text() == "X = 1\n"
+
+
+def test_restore_repo_leaves_the_wip_ref_out_unless_asked(tmp_path):
+    """5G audit L2: only the after-limit start applies the wip, so only it fetches the ref — a crash
+    resume / retry restore leaves it out and it can't ride along in later bundles."""
+    ws = _repo(tmp_path)
+    head = _out(ws, "rev-parse", "HEAD")
+    _dirty(ws)
+    assert wip.save(ws)
+    fresh = _restored_from_bundle(tmp_path, ws, with_wip=False)
+    assert git(fresh, "rev-parse", "--verify", "-q", wip.WIP_REF, check=False).returncode != 0
+    assert _out(fresh, "rev-parse", "HEAD") == head and _out(fresh, "status", "--porcelain") == ""
+    again = tmp_path / "again.bundle"
+    git(fresh, "bundle", "create", str(again), "--all")
+    assert wip.WIP_REF not in _out(fresh, "bundle", "list-heads", str(again))
+
+
+def test_restore_repo_from_a_bundle_without_the_wip_ref(tmp_path):
+    ws = _repo(tmp_path)
+    fresh = _restored_from_bundle(tmp_path, ws)
+    assert git(fresh, "rev-parse", "--verify", "-q", wip.WIP_REF, check=False).returncode != 0
+    assert wip.restore(fresh) is False
+
+
 def test_module_is_db_free():
     out = subprocess.run(
         [sys.executable, "-c", "import sys, code0.worker.wip; "

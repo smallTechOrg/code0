@@ -42,6 +42,7 @@ from code0.db.models import (
     TERMINAL_STATUSES,
     Build,
     BuildStatus,
+    BundleKind,
     DemoStatus,
     Event,
     EventKind,
@@ -314,6 +315,19 @@ def set_session(build: Build, session_id: Any) -> None:
     if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
         raise AppError("validation", "Invalid Claude session id.")
     build.claude_session_id = session_id
+
+
+_HEAD_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
+
+
+def register_checkpoint(build: Build, head: Any) -> None:
+    """``POST …/checkpoint {head}`` (Phase 5, H5/H2): the worker's uploader stored ``builds/<id>/
+    repo.bundle`` at ``head`` (4–64 hex) → the build's code is its own bundle (``bundle_kind = 'repo'``)."""
+    if not isinstance(head, str) or not _HEAD_RE.match(head):
+        raise AppError("validation", "head must be a commit id (4–64 hex characters).")
+    if build.bundle_kind != BundleKind.repo.value:
+        build.bundle_kind = BundleKind.repo.value
+    log.info("checkpoint_registered", extra={"build_id": build.id, "head": head[:12]})
 
 
 def _dt(value: Any, field: str, *, required: bool = False) -> datetime | None:

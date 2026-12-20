@@ -14,7 +14,8 @@ Seams (``CODE0_TEST_WORKER_HOOKS``, JSON), all optional:
   process (``req-<n>.json`` → ``resp-<n>.json``), so a test keeps its in-process ``VerifyStub`` /
   ``WaitRecorder`` / custom callables;
 - ``result``: the file ``BuildWorker.run()``'s return value is written to;
-- ``chunk_bytes`` / ``flush_s``: ``ServiceBucket`` log chunking;
+- ``chunk_bytes`` / ``flush_s``: ``ServiceBucket`` log chunking (due chunks go up on its background
+  flusher, as in production — ``append_log`` never uploads);
 - ``faults``: ``{"put_file": "oserror"}`` → every ``ServiceBucket.put_file`` raises ``OSError`` (each
   attempt appended to ``<rpc_dir>/faults.log``).
 """
@@ -111,7 +112,6 @@ def main() -> int:
                 kwargs.setdefault("chunk_bytes", int(hooks["chunk_bytes"]))
             if hooks.get("flush_s"):
                 kwargs.setdefault("flush_s", float(hooks["flush_s"]))
-            kwargs.setdefault("background_flush", False)
             original_sb_init(self, *args, **kwargs)
 
         svc.ServiceBucket.__init__ = sb_init

@@ -204,7 +204,11 @@ def test_bundle_upload_failing_three_times_is_storage_error(fake_claude, running
     assert h.run_worker(b.id, token, faults={"put_file": "oserror"}) == "failed"
     row = h.build_row(b.id)
     assert row.failure_kind == "storage_error" and row.failure_reason == "code0 couldn't save the work."
-    assert len(h.last.fault_calls) == 3 and set(h.last.fault_calls) == {f"builds/{b.id}/repo.bundle"}
+    # 5G (H5) + audit L3: the commit's checkpoint runs on the background uploader (3 tries). If its
+    # failure surfaces on a line / at the turn end, that is all (3); otherwise the success path's
+    # synchronous checkpoint after the drain is its own attempt (3 more) and raises storage_error.
+    assert set(h.last.fault_calls) == {f"builds/{b.id}/repo.bundle"}
+    assert len(h.last.fault_calls) in (3, 6), h.last.fault_calls
 
 
 def test_worker_resumes_an_existing_session(fake_claude, running_build, h):

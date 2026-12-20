@@ -7,7 +7,8 @@ one-time claim code for the per-build bridge token and then makes every state ch
 
 **Failure handling (§4.9).** Each call retries connection errors / 5xx / 429 with backoff (1 s, 2 s,
 … ≤ 30 s) for up to ``retry_budget_s`` (5 min: covers a cold start of a scaled-to-zero service), then
-raises ``ApiUnavailable``. 401/409 → ``ApiGone`` (the token was retired: the build ended server-side —
+raises ``ApiUnavailable``; a call may pass a shorter per-call ``budget_s`` (Phase 5, H5: the worker's
+background sender uses 10 s, so a stuck service never holds the stdout reader). 401/409 → ``ApiGone`` (the token was retired: the build ended server-side —
 the worker stops like a cancel). 403 → ``ApiRefused`` (claim refused / key outside the build). Other
 4xx → ``ApiRejected`` (a bug; never retried). The bearer token and claim code never appear in logs,
 exceptions or argv.
@@ -227,11 +228,13 @@ class WorkerApi:
     def heartbeat(self, *, budget_s: float | None = None) -> dict[str, Any]:
         return self._request("POST", "heartbeat", budget_s=budget_s).json()
 
-    def post_events(self, events: list[dict[str, Any]], stage: str | None = None) -> int:
+    def post_events(self, events: list[dict[str, Any]], stage: str | None = None, *,
+                    budget_s: float | None = None) -> int:
         body: dict[str, Any] = {"events": events}
         if stage:
             body["stage"] = stage
-        return int(self._request("POST", "events", json=body).json().get("last_seq") or 0)
+        return int(self._request("POST", "events", json=body, budget_s=budget_s).json()
+                   .get("last_seq") or 0)
 
     def events_since(self, since: int = 0) -> list[dict[str, Any]]:
         return list(self._request("GET", "events", params={"since": since}).json().get("events") or [])
@@ -239,14 +242,19 @@ class WorkerApi:
     def state(self) -> dict[str, Any]:
         return self._request("GET", "state").json()
 
-    def set_session(self, session_id: str) -> None:
-        self._request("POST", "session", json={"claude_session_id": session_id})
+    def set_session(self, session_id: str, *, budget_s: float | None = None) -> None:
+        self._request("POST", "session", json={"claude_session_id": session_id}, budget_s=budget_s)
 
-    def claude_status(self, payload: dict[str, Any]) -> None:
-        self._request("POST", "claude-status", json=payload)
+    def claude_status(self, payload: dict[str, Any], *, budget_s: float | None = None) -> None:
+        self._request("POST", "claude-status", json=payload, budget_s=budget_s)
 
     def transition(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "transition", json=payload).json()
 
     def grants(self, ops: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return list(self._request("POST", "storage/grants", json={"ops": ops}).json()["grants"])
+
+    def checkpoint(self, head: str, *, budget_s: float | None = None) -> None:
+        """Phase 5 (H5/H2): ``builds/<id>/repo.bundle`` at ``head`` is in storage → the service sets
+        ``bundle_kind = 'repo'`` (204)."""
+        self._request("POST", "checkpoint", json={"head": head}, budget_s=budget_s)

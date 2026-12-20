@@ -25,7 +25,8 @@ its heartbeat / liveness / active-time checks; ``cancel_requested`` → ``cancel
 paused time over ``MAX_PAUSED_S`` → ``failed usage_limit_stuck``. ``recover()`` leaves it alone. The
 liveness check races the worker's own park (snapshot → the worker parks and exits → ``is_alive`` is
 False): the interruption paths re-check ``is_parked`` on the locked row and leave a parked build
-alone. Once
+alone; likewise a build whose locked row names another ``runner_ref`` than the one found dead (another
+process re-dispatched it since the snapshot) is not requeued or failed. Once
 ``paused_until`` has passed and the tenant is not ``limited``, ``dispatch_tenant`` re-dispatches that
 build (open pause accounted, ``resumed`` "Resumed after the usage limit", ``running`` "Resuming after
 the usage limit", a fresh claim). Parking and re-dispatching never touch ``resume_attempts``.
@@ -81,6 +82,9 @@ CANCEL_GRACE_S = 15.0       # worker's own cancel path (agent.md §4: ≤2 s pol
 RETRY_DISPATCH_TITLE = "Retrying the build"
 PARKED_RESUMED_TITLE = "Resumed after the usage limit"         # the `resumed` highlight (H3)
 PARKED_RUNNING_TITLE = "Resuming after the usage limit"        # the `status` event (H3)
+
+
+_ANY_REF: Any = object()     # ``_interrupted`` without a snapshot's runner_ref: no execution check
 
 
 def _parked_due(now: datetime):
@@ -161,9 +165,10 @@ class Dispatcher:
         for bid, ref, status, parked_at in rows:
             if status == BuildStatus.paused and parked_at is not None:
                 continue
-            # ``_interrupted`` re-checks on the locked row: the worker may have parked since the snapshot
+            # ``_interrupted`` re-checks on the locked row: the worker may have parked since the snapshot,
+            # or another process may have re-dispatched the build (a new runner_ref)
             if ref is None or not self.runner.is_alive(ref):
-                if self._interrupted(bid):
+                if self._interrupted(bid, expected_ref=ref):
                     failed.append(bid)
         if failed:
             log.info("dispatch", extra={"action": "recovered", "interrupted": failed})
@@ -213,10 +218,10 @@ class Dispatcher:
             if beat is not None and (now - beat).total_seconds() > HEARTBEAT_STALE_S:
                 if b.runner_ref:
                     self.runner.stop(b.runner_ref)
-                self._interrupted(b.id)
+                self._interrupted(b.id, expected_ref=b.runner_ref)
                 continue
             if b.runner_ref and not self.runner.is_alive(b.runner_ref):
-                self._interrupted(b.id)
+                self._interrupted(b.id, expected_ref=b.runner_ref)
                 continue
             if active[b.id] > settings.build_max_hours * 3600:
                 self._stop_and_fail(b, FailureKind.timeout, timeout_sentence(settings.build_max_hours))
@@ -254,9 +259,11 @@ class Dispatcher:
             log.warning("checkpoint_lookup_failed", extra={"build_id": build_id}, exc_info=True)
             return False
 
-    def _interrupted(self, build_id: str) -> bool:
+    def _interrupted(self, build_id: str, *, expected_ref: Any = _ANY_REF) -> bool:
         """The worker is gone: re-queue to resume from the checkpoint, or fail ``interrupted``. A build
         that parked since the caller's snapshot (its worker exited on purpose, H3) is left alone: False.
+        ``expected_ref`` (the liveness paths): the ``runner_ref`` the caller found dead — a build whose
+        locked row names another execution by now was re-dispatched by another process: left alone.
         """
         with session_scope() as s:
             build = s.get(Build, build_id)
@@ -264,12 +271,13 @@ class Dispatcher:
                 return False
             attempts = build.resume_attempts if build is not None else 0
         if (attempts or 0) < MAX_RESUMES and self._can_resume(build_id):
-            if self._requeue_for_resume(build_id):
+            if self._requeue_for_resume(build_id, expected_ref=expected_ref):
                 return True
         return self._fail_if_active(build_id, FailureKind.interrupted,
-                                    SERVER_FAILURES[FailureKind.interrupted], unless_parked=True)
+                                    SERVER_FAILURES[FailureKind.interrupted], unless_parked=True,
+                                    expected_ref=expected_ref)
 
-    def _requeue_for_resume(self, build_id: str) -> bool:
+    def _requeue_for_resume(self, build_id: str, *, expected_ref: Any = _ANY_REF) -> bool:
         with session_scope() as s:
             build = lock_build(s, build_id)
             if build is None or build.status not in SLOT_STATUSES \
@@ -277,6 +285,8 @@ class Dispatcher:
                 return False
             if lifecycle.is_parked(build):   # parked since the snapshot: not an interruption (H3)
                 return False
+            if expected_ref is not _ANY_REF and build.runner_ref != expected_ref:
+                return False                 # re-dispatched since the snapshot: not this execution
             now = utcnow()
             lifecycle.account_open_pause(s, build, now)
             build.resume_attempts = (build.resume_attempts or 0) + 1
@@ -297,14 +307,17 @@ class Dispatcher:
         return True
 
     def _fail_if_active(self, build_id: str, kind: FailureKind, reason: str, *,
-                        unless_parked: bool = False) -> bool:
+                        unless_parked: bool = False, expected_ref: Any = _ANY_REF) -> bool:
         """Fail a slot-holding build. ``unless_parked`` (the interruption use): a build parked by now has
-        no worker by design — leave it (False)."""
+        no worker by design — leave it (False). ``expected_ref``: only if the locked row still names
+        that execution (else another process re-dispatched it — False)."""
         with session_scope() as s:
             build = lock_build(s, build_id)
             if build is None or build.status not in SLOT_STATUSES:
                 return False
             if unless_parked and lifecycle.is_parked(build):
+                return False
+            if expected_ref is not _ANY_REF and build.runner_ref != expected_ref:
                 return False
             return finish(s, build, BuildStatus.failed, failure_kind=kind, reason=reason)
 

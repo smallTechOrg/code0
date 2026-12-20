@@ -4,15 +4,18 @@ A paused worker checkpoints and exits; the next worker starts on a fresh workspa
 So that the agent's uncommitted edits survive the gap, they travel in the bundle as one commit under
 ``refs/code0/wip`` — never on ``main``, never in the real index:
 
-- ``save(ws)`` — with a temporary index (``GIT_INDEX_FILE``) seeded from HEAD (``git read-tree HEAD``, so
-  a path HEAD tracks stays in the tree even if ``.gitignore`` now matches it): ``git add -A``
-  (``.gitignore`` respected for untracked paths, so ``.venv/``, ``data/``, ``.code0/`` stay out),
-  ``git write-tree``, ``git commit-tree -p HEAD -m
+- ``save(ws)`` — with a temporary index (``GIT_INDEX_FILE``) seeded from a **copy of the real index**
+  (``.git/index``; no index yet → ``git read-tree HEAD``), so every path git tracks stays in the tree —
+  a path HEAD tracks even if ``.gitignore`` now matches it, and an ignored file the agent force-added
+  (``git add -f``) but has not committed. Then ``git add -A`` (``.gitignore`` respected for untracked paths,
+  so ``.venv/``, ``data/``, ``.code0/`` stay out), ``git write-tree``, ``git commit-tree -p HEAD -m
   "code0 wip"``, ``git update-ref refs/code0/wip <sha>``. A tree equal to HEAD's deletes the ref
   instead. ``main``, HEAD and the real index are untouched. Returns the wip commit (None: nothing to
   save, no commit yet, or git failed — the pause still proceeds with the committed checkpoint).
-- ``fetch(ws, storage, build_id)`` — bring ``refs/code0/wip`` from the stored bundle into a restored
-  workspace (``checkpoint.restore_repo`` fetches branches only).
+- ``fetch(ws, storage, build_id)`` — make sure ``refs/code0/wip`` is in a restored workspace. Since 5G
+  ``checkpoint.restore_repo(..., with_wip=True)`` (the after-limit start only) already fetches it with
+  the branches (one download), so the worker does not call this; when the ref is already there it returns True without touching storage, otherwise it
+  fetches the ref from the stored bundle.
 - ``restore(ws)`` — if ``refs/code0/wip`` exists: ``git read-tree -u --reset refs/code0/wip`` then
   ``git reset -q`` (work tree = the saved tree incl. deletions, index = HEAD, new files come back
   untracked), and the ref is deleted. A git failure here is logged (``wip_restore_failed``) and the
@@ -23,6 +26,7 @@ DB-free (the worker imports it).
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -62,9 +66,14 @@ def save(ws: Path) -> str | None:
         git_dir = Path(git(ws, "rev-parse", "--absolute-git-dir").stdout.strip())
         index = git_dir / f"code0-wip-index-{uuid.uuid4().hex[:8]}"
         try:
-            # Seed from HEAD: an empty index would drop tracked-but-now-ignored paths from the tree,
-            # and ``restore`` (``read-tree -u --reset``) would then delete them from the work tree.
-            _git_with_index(ws, index, "read-tree", "HEAD")
+            # Seed from a copy of the real index (else HEAD): an empty index would drop tracked paths
+            # that ``.gitignore`` matches (committed earlier, or force-added) from the tree, and
+            # ``restore`` (``read-tree -u --reset``) would then delete them from the work tree.
+            real_index = git_dir / "index"
+            if real_index.is_file():
+                shutil.copyfile(real_index, index)
+            else:
+                _git_with_index(ws, index, "read-tree", "HEAD")
             _git_with_index(ws, index, "add", "-A")
             tree = _git_with_index(ws, index, "write-tree")
         finally:
@@ -84,8 +93,15 @@ def save(ws: Path) -> str | None:
 
 
 def fetch(ws: Path, storage: Storage, build_id: str) -> bool:
-    """Fetch ``refs/code0/wip`` from the stored bundle into ``ws``; True if the ref is now there."""
+    """``refs/code0/wip`` in ``ws``: already there (``checkpoint.restore_repo`` fetched it) → True with no
+    download; else fetched from the stored bundle. True if the ref is now there."""
     ws = Path(ws)
+    try:
+        if _has_ref(ws, WIP_REF):
+            return True
+    except _GIT_ERRORS:
+        log.warning("wip_fetch_failed", extra={"build_id": build_id}, exc_info=True)
+        return False
     tmp_dir = get_settings().data_path / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     bundle = tmp_dir / f"wip-{build_id}-{uuid.uuid4().hex[:8]}.bundle"

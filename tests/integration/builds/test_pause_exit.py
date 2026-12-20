@@ -402,6 +402,126 @@ def test_interruption_steps_recheck_parked_on_the_locked_row(make_build):
     assert (row.status, row.failure_kind, row.parked_at) == ("failed", "internal", None)
 
 
+# ---- 5G follow-up (c): the liveness check races a re-dispatch by another process ------------------------
+
+
+class RedispatchedWhenProbed(FakeRunner):
+    """``is_alive(old ref)``: meanwhile another process found the worker dead, requeued the build and
+    dispatched it again — the locked row now names a new execution."""
+
+    def __init__(self, build_id):
+        super().__init__()
+        self.build_id = build_id
+
+    def is_alive(self, ref):
+        with session_scope() as s:
+            build = lifecycle.lock_build(s, self.build_id)
+            build.resume_attempts = 1
+            build.runner_ref = "local:100"
+            build.heartbeat_at = utcnow()
+        return False
+
+
+@pytest.mark.parametrize("checkpoint", [True, False], ids=["resumable", "no_checkpoint"])
+@pytest.mark.parametrize("path", ["watchdog", "recover"])
+def test_liveness_check_leaves_a_build_another_process_redispatched(make_build, checkpoint, path):
+    from code0.storage import bundle_key, get_storage, state_key
+
+    now = utcnow()
+    b = make_build(status="running", started_at=now - timedelta(minutes=5), queued_at=now,
+                   heartbeat_at=now, runner_ref="local:99", bridge_token_hash="tok-hash")
+    storage = get_storage()
+    if checkpoint:
+        storage.put_bytes(state_key(b.id), b"{}")
+        storage.put_bytes(bundle_key(b.id), b"bundle")
+    d = dispatcher_mod.Dispatcher(RedispatchedWhenProbed(b.id), storage=storage)
+    if path == "watchdog":
+        d.watchdog()
+    else:
+        assert d.recover() == []
+    row = load(b.id)
+    assert (row.status, row.runner_ref, row.resume_attempts, row.failure_kind) == \
+        ("running", "local:100", 1, None)
+    assert dispatcher_mod.RESUME_TITLE not in [t for _, t in kinds(b.id)]
+
+
+class RedispatchedWhenStopped(FakeRunner):
+    """``stop(old ref)`` on a stale heartbeat: meanwhile another process requeued the build and
+    dispatched it again — the locked row now names a new execution with a fresh heartbeat."""
+
+    def __init__(self, build_id):
+        super().__init__()
+        self.build_id = build_id
+
+    def stop(self, ref):
+        super().stop(ref)
+        with session_scope() as s:
+            build = lifecycle.lock_build(s, self.build_id)
+            build.resume_attempts = 1
+            build.runner_ref = "local:100"
+            build.heartbeat_at = utcnow()
+
+
+@pytest.mark.parametrize("checkpoint", [True, False], ids=["resumable", "no_checkpoint"])
+def test_stale_heartbeat_leaves_a_build_another_process_redispatched(make_build, checkpoint):
+    """L1: the watchdog's stale-heartbeat branch passes the snapshot's ``runner_ref`` as
+    ``expected_ref`` — it neither requeues nor fails a row that names another execution by now."""
+    from code0.storage import bundle_key, get_storage, state_key
+
+    now = utcnow()
+    stale = now - timedelta(seconds=dispatcher_mod.HEARTBEAT_STALE_S + 60)
+    b = make_build(status="running", started_at=stale, queued_at=stale, heartbeat_at=stale,
+                   runner_ref="local:99", bridge_token_hash="tok-hash")
+    storage = get_storage()
+    if checkpoint:
+        storage.put_bytes(state_key(b.id), b"{}")
+        storage.put_bytes(bundle_key(b.id), b"bundle")
+    runner = RedispatchedWhenStopped(b.id)
+    runner.alive.add("local:99")
+    d = dispatcher_mod.Dispatcher(runner, storage=storage)
+    d.watchdog()
+    assert runner.stopped == ["local:99"]
+    row = load(b.id)
+    assert (row.status, row.runner_ref, row.resume_attempts, row.failure_kind) == \
+        ("running", "local:100", 1, None)
+    assert dispatcher_mod.RESUME_TITLE not in [t for _, t in kinds(b.id)]
+
+
+def test_stale_heartbeat_with_the_same_execution_still_requeues(make_build):
+    from code0.storage import bundle_key, get_storage, state_key
+
+    now = utcnow()
+    stale = now - timedelta(seconds=dispatcher_mod.HEARTBEAT_STALE_S + 60)
+    b = make_build(status="running", started_at=stale, queued_at=stale, heartbeat_at=stale,
+                   runner_ref="local:99", bridge_token_hash="tok-hash")
+    storage = get_storage()
+    storage.put_bytes(state_key(b.id), b"{}")
+    storage.put_bytes(bundle_key(b.id), b"bundle")
+    runner = FakeRunner()
+    runner.alive.add("local:99")
+    dispatcher_mod.Dispatcher(runner, storage=storage).watchdog()
+    row = load(b.id)
+    assert runner.stopped == ["local:99"]
+    assert (row.status, row.resume_attempts) == ("queued", 1)
+
+
+def test_interruption_steps_skip_a_row_naming_another_execution(make_build):
+    """The locked-row guards themselves: with the snapshot's ``expected_ref`` they refuse a row whose
+    ``runner_ref`` changed; with the matching ref (or none given) they act as before."""
+    from code0.db.models import FailureKind
+
+    now = utcnow()
+    b = make_build(status="running", started_at=now, queued_at=now, heartbeat_at=now,
+                   runner_ref="local:100", bridge_token_hash="tok-hash")
+    d = dispatcher_mod.Dispatcher(FakeRunner())
+    assert d._requeue_for_resume(b.id, expected_ref="local:99") is False
+    assert d._fail_if_active(b.id, FailureKind.interrupted, "gone", expected_ref="local:99") is False
+    assert d._fail_if_active(b.id, FailureKind.interrupted, "gone", expected_ref=None) is False
+    assert load(b.id).status == "running"
+    assert d._requeue_for_resume(b.id, expected_ref="local:100") is True
+    assert (load(b.id).status, load(b.id).resume_attempts) == ("queued", 1)
+
+
 # ---- the whole cycle: stub worker, LocalRunner, live service, scheduler tick ---------------------------
 
 

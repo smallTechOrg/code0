@@ -4,12 +4,15 @@ chunked-log design").
 
 Lines buffer in memory per build and flush as numbered, create-only chunk objects
 ``builds/<id>/stream/<n>.jsonl`` when the buffer reaches ``chunk_bytes``, when its oldest line is
-``flush_s`` old (on the next append, or via a background flusher thread), and on ``flush_log()``. A new
-process discovers the next free chunk number once and continues after it; a create-only write that
-finds the number taken (another writer, or a retried create that already landed) moves on instead of
-overwriting. Uploads never run under the buffer lock (an appender never waits on the network; an append
-that finds an upload in flight just buffers). After a failed flush the buffer backs off (1 s, 2 s, …
-≤ 60 s) — appends keep buffering; ``flush_log()`` still tries at once. The buffer is bounded
+``flush_s`` old, and on ``flush_log()``. ``append_log`` never uploads: it only buffers, and when a chunk
+is due it wakes the background flusher thread (which also polls for age-due buffers), so an appender
+— e.g. the worker's stdout reader — never waits on the network (spec/agent.md §4.9 "Non-blocking I/O").
+With ``background_flush=False`` there is no flusher thread and lines stay buffered until ``flush_log()``
+/ ``close()``. ``flush_log()`` is synchronous. A new process discovers the next free chunk number once
+and continues after it; a create-only write that finds the number taken (another writer, or a retried
+create that already landed) moves on instead of overwriting. Uploads never run under the buffer lock.
+After a failed flush the buffer backs off (1 s, 2 s, … ≤ 60 s) — appends keep buffering, the flusher
+retries once the backoff is over; ``flush_log()`` still tries at once. The buffer is bounded
 (``max_buffer_bytes``): beyond it the oldest lines are dropped, counted and logged.
 
 Subclasses provide three hooks: ``_discover_next_chunk(build_id)``, ``_create_chunk(build_id, n,
@@ -65,6 +68,7 @@ class ChunkedLog:
         self._background = background_flush
         self._flusher: threading.Thread | None = None
         self._stop = threading.Event()
+        self._wake = threading.Event()        # set by an appender when a chunk is due
 
     # ---- hooks ------------------------------------------------------------------------------------
     def _discover_next_chunk(self, build_id: str) -> int:  # pragma: no cover - abstract
@@ -94,12 +98,9 @@ class ChunkedLog:
             buf.lines.append(data)
             buf.size += len(data)
             self._trim(build_id, buf)
-            due = (buf.size >= self.chunk_bytes or now - buf.first_at >= self.flush_s) \
-                and now >= buf.next_try
-        if due:
-            self._flush_one(build_id, buf, wait=False)   # raises StorageError if the upload failed
-        elif self._background:
-            with self._lock:
+            if self._background:
+                if self._due(buf, now):
+                    self._wake.set()           # the flusher uploads; this thread never does
                 self._ensure_flusher()
 
     def flush_log(self, build_id: str | None = None) -> None:
@@ -118,6 +119,7 @@ class ChunkedLog:
     def close(self) -> None:
         """Flush every buffer and stop the background flusher."""
         self._stop.set()
+        self._wake.set()
         t = self._flusher
         if t is not None and t is not threading.current_thread():
             t.join(timeout=5)
@@ -189,7 +191,13 @@ class ChunkedLog:
             return
         raise StorageError(f"could not allocate a stream chunk for {build_id!r}")
 
+    def _due(self, buf: _LogBuf, now: float) -> bool:
+        """Is ``buf`` ready for an upload (size or age reached, not backing off)? Caller holds ``_lock``."""
+        return bool(buf.lines) and (buf.size >= self.chunk_bytes or now - buf.first_at >= self.flush_s) \
+            and now >= buf.next_try
+
     def _ensure_flusher(self) -> None:
+        """Start the flusher thread unless it runs (caller holds ``_lock``)."""
         if self._flusher is not None and self._flusher.is_alive():
             return
         self._stop.clear()
@@ -199,11 +207,14 @@ class ChunkedLog:
 
     def _flush_loop(self) -> None:
         interval = max(self.flush_s / 2, 0.05)
-        while not self._stop.wait(interval):
+        while True:
+            self._wake.wait(interval)          # an appender's wake-up, or the age poll
+            self._wake.clear()
+            if self._stop.is_set():
+                return
             with self._lock:
                 now = time.monotonic()
-                due = [(bid, buf) for bid, buf in self._bufs.items()
-                       if buf.lines and now - buf.first_at >= self.flush_s and now >= buf.next_try]
+                due = [(bid, buf) for bid, buf in self._bufs.items() if self._due(buf, now)]
             for bid, buf in due:
                 try:
                     self._flush_one(bid, buf, wait=False)

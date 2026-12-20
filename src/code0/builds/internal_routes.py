@@ -19,8 +19,8 @@ bearer (``builds/worker_ops.claim``; refused → 403 ``forbidden``, no hint whic
 other worker endpoint takes the bridge token and acts only on the build in the path: a token for
 another build (or none) → 401 ``unauthenticated``; the build's own *retired* token (the build has
 ended) → 409 ``conflict``, except ``GET …/state`` (answers) and ``/finished`` (above). The write
-endpoints (heartbeat, events, session, claude-status, transition, storage grants) also answer 409 for
-a build not holding its slot (e.g. re-queued for resume, whose token is cleared too). Heartbeat,
+endpoints (heartbeat, events, session, claude-status, transition, storage grants, checkpoint) also
+answer 409 for a build not holding its slot (e.g. re-queued for resume, whose token is cleared too). Heartbeat,
 events (idempotent by ``idem``), session id, Claude status, transitions and storage grants are
 implemented in ``builds/worker_ops.py``; local blob URLs in ``storage/grants.py``.
 
@@ -29,6 +29,10 @@ parked by a usage-limit pause; the claim clears ``parked_at``). ``POST …/trans
 ``builds.lifecycle`` (a disallowed edge → ``{applied: false, status}``); ``{to: "paused"}`` answers
 ``exit: true`` and ``{to: "parked"}`` clears the bridge token, after which the exiting worker's token
 answers 401.
+
+**Phase 5 (5G, H5/H2).** ``POST …/checkpoint {head}`` — the worker's uploader stored
+``builds/<id>/repo.bundle`` → 204 and ``bundle_kind = 'repo'`` (``worker_ops.register_checkpoint``; a
+malformed ``head`` → 422). Slot-holding rule as the other write endpoints.
 """
 
 from __future__ import annotations
@@ -38,7 +42,7 @@ from datetime import UTC, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -280,8 +284,6 @@ def worker_events_since(build_id: str, request: Request, since: int = 0):
 async def worker_session(build_id: str, request: Request):
     payload = await _json(request)
     await run_in_threadpool(_worker_session, build_id, request, payload)
-    from fastapi.responses import Response
-
     return Response(status_code=204)
 
 
@@ -315,6 +317,20 @@ def _worker_transition(build_id: str, request: Request, payload: Any):
     with session_scope() as s:
         build = _worker_auth(s, request, build_id, slot_only=True)
         return worker_ops.transition(s, build, payload)
+
+
+@router.post("/builds/{build_id}/checkpoint", status_code=204)
+async def worker_checkpoint(build_id: str, request: Request):
+    """Phase 5 (H5/H2): the worker's uploader stored ``repo.bundle`` → ``bundle_kind = 'repo'``."""
+    payload = await _json(request)
+    await run_in_threadpool(_worker_checkpoint, build_id, request, payload)
+    return Response(status_code=204)
+
+
+def _worker_checkpoint(build_id: str, request: Request, payload: Any) -> None:
+    with session_scope() as s:
+        build = _worker_auth(s, request, build_id, slot_only=True)
+        worker_ops.register_checkpoint(build, payload.get("head") if isinstance(payload, dict) else None)
 
 
 @router.post("/builds/{build_id}/storage/grants")

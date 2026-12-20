@@ -21,6 +21,18 @@ the per-build bridge token from the claim):
 - storage → ``ServiceBucket`` (short-lived signed URLs for ``builds/<id>/`` keys only);
 - Claude credentials → ``cli.child_env(tenant, credential_env=claim.claude_env)``.
 
+**Phase 5 (H5, slice 5G — §4.9 "Non-blocking I/O"):** the CLI's stdout reader (``_on_line``) never
+waits on the network. Highlights, the session id and Claude-status signals go to ``worker/sender.py``'s
+thread (bounded buffer, latest-wins slots, 10 s per-call budget, back-off); a checkpoint (commit, or
+every 120 s) is submitted to ``worker/uploader.py``'s latest-wins thread with its ``state.json`` values
+captured at submit, and registered with ``POST …/checkpoint {head}`` after the bundle upload. A
+background checkpoint that failed 3× is raised on the next line / after the turn → ``storage_error``.
+Before every transition the main thread flushes the sender (≤ 300 s); before the final snapshot (which
+runs synchronously after the CLI has exited) it drains the uploader (≤ 600 s; ≤ 30 s on a cancel, and
+on the cancel / failure paths an upload still running after the drain is left alone and the final
+snapshot skipped). A background checkpoint that already failed does not skip the final snapshot: it
+is its own attempt.
+
 A 401/409 from any call (the build ended server-side: its token is retired) stops the worker like a
 cancel. A transition or heartbeat streak failing for longer than the API retry budget (5 min) stops
 the CLI and exits 1 without touching the build — the service's watchdog then treats it as interrupted
@@ -92,6 +104,8 @@ from code0.worker.api import (ApiError, ApiGone, ApiUnavailable, Claim, RetryInf
                               WorkerBuild, current_execution)
 from code0.worker.checkpoint import Checkpointer
 from code0.worker.highlights import Extractor, Highlight
+from code0.worker.sender import FLUSH_BUDGET_S, PENDING_EVENTS_MAX, EventSender  # noqa: F401
+from code0.worker.uploader import DRAIN_S, LatestWinsUploader
 
 log = get_logger("code0.worker")
 
@@ -101,8 +115,9 @@ PAUSE_GRACE_S = 60.0
 TRANSIENT_BASE_S = 60.0
 MAX_TRANSIENT = 3
 MAX_REPAIRS = 2
-PENDING_EVENTS_MAX = 1000
-_DROPPABLE = (EventKind.progress.value, EventKind.note.value)
+FINAL_FLUSH_S = 30.0              # what the worker still tries to deliver on its way out
+REGISTER_BUDGET_S = 60.0          # POST …/checkpoint from the uploader thread (5G)
+CANCEL_DRAIN_S = 30.0             # a cancel waits at most this long for in-flight uploads (5G)
 
 SCOPE_RULES = {
     "phase1": "Then STOP: end the session after Phase 1 is committed and its gate is green.",
@@ -285,9 +300,11 @@ class BuildWorker:
         self._parked = False               # H3: the worker parked the build and is exiting
         self._resume_attempts = 0
         self._idem_n = 0
-        self._pending: list[dict[str, Any]] = []
-        self._pending_stage: str | None = None
-        self._events_lock = threading.Lock()
+        self._stage: str | None = None     # the latest stage this run posted (state.json, 5G)
+        # Phase 5 (H5, §4.9): the stdout reader never waits on the network — events, session id and
+        # Claude status go through the sender thread, checkpoints through the uploader thread.
+        self.sender = EventSender(api, self.build_id, on_gone=self._ended.set)
+        self.uploader = LatestWinsUploader(f"uploader-{self.build_id}")
 
     # ---- public -------------------------------------------------------------------------------
     def run(self) -> str:
@@ -312,10 +329,9 @@ class BuildWorker:
         finally:
             if not (self._ended.is_set() or self._lost.is_set() or self._parked):
                 self._flush_log()
-            try:
-                self._flush_events(final=True)
-            except ApiError:
-                pass
+                self._flush_events(budget_s=FINAL_FLUSH_S)
+            self.uploader.close()
+            self.sender.close()
             self._hb_stop.set()
             if self._hb is not None:
                 self._hb.join(timeout=5)
@@ -339,7 +355,8 @@ class BuildWorker:
             # exists before the first CLI call (never overwriting one; spec/architecture.md → Deploy).
             self._ensure_onboarded()
             self.extractor.workspace = self.ws
-            self.checkpointer = Checkpointer(self.ws, self.build_id, self.storage, self._state)
+            self.checkpointer = Checkpointer(self.ws, self.build_id, self.storage, self._state,
+                                             on_bundle=self._register_checkpoint)
             return self._loop(plan)
         except _Stop:
             return self._stopped()
@@ -519,7 +536,7 @@ class BuildWorker:
                 problem = manifest.check(self.ws)
                 is_manifest, log_tail = problem is not None, ""
                 if problem is None:
-                    self._snapshot(force=True)
+                    self._final_checkpoint(force=True)
                     v = self.verify(self.build_id, self.storage)
                     if v.ok:
                         return self._succeed(summary)
@@ -567,6 +584,7 @@ class BuildWorker:
             raise _Lost
         if result.cancelled or self._should_stop():
             return Outcome("stopped", result)
+        self.uploader.raise_if_failed()      # a background checkpoint failed 3× → storage_error (5G)
         if result.cli_missing:
             return Outcome("error", result)
         ev = result.result_event
@@ -582,8 +600,10 @@ class BuildWorker:
             return Outcome("transient", result, self._transient)
         return Outcome("error", result)
 
-    # ---- per line ---------------------------------------------------------------------------------
+    # ---- per line (Phase 5, H5: never waits on the network) -------------------------------------------
     def _on_line(self, raw: str, ev: dict[str, Any] | None) -> None:
+        if self.uploader.failed and not self._should_stop():
+            self.uploader.raise_if_failed()  # surfaced here, on the main loop's next line (§4.9)
         try:
             self.storage.append_log(self.build_id, raw)
         except OSError:  # log append failure: logged, build continues (capability spec)
@@ -613,66 +633,42 @@ class BuildWorker:
         if self.checkpointer is not None and self.checkpointer.due():
             self._snapshot()
 
-    # ---- events through the API (idempotent, buffered on outage) -------------------------------------
+    # ---- events through the sender thread (idempotent, buffered on outage) ---------------------------
     def _append(self, h: Highlight) -> None:
         self._post([h])
 
     def _post(self, highlights: list[Highlight]) -> None:
-        with self._events_lock:
-            for h in highlights:
-                self._idem_n += 1
-                self._pending.append({"idem": f"{self._idem_prefix}:{self._idem_n}",
-                                      "kind": str(h.kind), "title": h.title,
-                                      "detail": dict(h.detail or {})})
-                if h.kind == EventKind.stage and (h.detail or {}).get("stage"):
-                    self._pending_stage = h.detail["stage"]
-            self._bound_pending()
-        self._flush_events()
+        """Hand the highlights to the sender (lock + append + signal; never the network)."""
+        items: list[dict[str, Any]] = []
+        stage = None
+        for h in highlights:
+            self._idem_n += 1
+            items.append({"idem": f"{self._idem_prefix}:{self._idem_n}", "kind": str(h.kind),
+                          "title": h.title, "detail": dict(h.detail or {})})
+            if h.kind == EventKind.stage and (h.detail or {}).get("stage"):
+                stage = h.detail["stage"]
+        if stage:
+            self._stage = stage
+        self.sender.enqueue(items, stage)
 
-    def _bound_pending(self) -> None:
-        """Keep at most ``PENDING_EVENTS_MAX`` undelivered highlights: drop the oldest ``progress`` /
-        ``note`` first, then the oldest of any kind (caller holds ``_events_lock``)."""
-        dropped = 0
-        while len(self._pending) > PENDING_EVENTS_MAX:
-            idx = next((i for i, e in enumerate(self._pending) if e["kind"] in _DROPPABLE), 0)
-            del self._pending[idx]
-            dropped += 1
-        if dropped:
-            log.warning("worker_events_dropped", extra={"build_id": self.build_id, "dropped": dropped})
-
-    def _flush_events(self, final: bool = False) -> None:
-        """Send the undelivered highlights (in order, same idem keys). An outage past the API's retry
-        budget keeps them buffered; 401/409 propagates (the build ended)."""
-        with self._events_lock:
-            if not self._pending and self._pending_stage is None:
-                return
-            batch, stage = list(self._pending), self._pending_stage
-            try:
-                self.api.post_events(batch, stage)
-            except ApiUnavailable:
-                log.warning("worker_events_buffered", extra={"build_id": self.build_id,
-                                                             "pending": len(batch), "final": final})
-                return
-            del self._pending[:len(batch)]
-            if self._pending_stage == stage:
-                self._pending_stage = None
+    def _flush_events(self, budget_s: float = FLUSH_BUDGET_S) -> bool:
+        """Deliver the buffered highlights now, on this thread (in order, same idem keys) — the main
+        thread before a transition. An outage past ``budget_s`` keeps them buffered (False); a 401/409
+        sets the "ended" flag (the next call then raises ``ApiGone``)."""
+        return self.sender.flush(budget_s=budget_s)
 
     def _save_session_id(self, sid: str) -> None:
-        self.session_id = sid
-        try:
-            self.api.set_session(sid)
-        except ApiUnavailable:  # state.json carries the id too; the next save retries
-            log.warning("worker_session_save_failed", extra={"build_id": self.build_id})
+        self.session_id = sid            # state.json carries it too
+        self.sender.set_session(sid)     # latest wins
 
     def _claude_status(self, sig: limits.LimitSignal) -> None:
-        try:
-            self.api.claude_status({"state": "near_limit" if sig.kind == "near_limit" else "limited",
-                                    "resets_at": _iso(sig.resets_at), "message": sig.message,
-                                    "shape": sig.shape, "rate_limit_type": sig.rate_limit_type})
-        except ApiUnavailable:
-            log.warning("worker_claude_status_failed", extra={"build_id": self.build_id})
+        self.sender.claude_status({"state": "near_limit" if sig.kind == "near_limit" else "limited",
+                                   "resets_at": _iso(sig.resets_at), "message": sig.message,
+                                   "shape": sig.shape, "rate_limit_type": sig.rate_limit_type})
 
     def _state(self) -> dict[str, Any]:
+        """``state.json`` values for a synchronous snapshot (main thread, the CLI has exited): flush the
+        events so ``last_seq`` covers them, then read the build's row."""
         self._flush_events()
         row = self.api.state()
         return {"claude_session_id": self.session_id, "last_seq": row.get("last_seq"),
@@ -680,9 +676,45 @@ class BuildWorker:
                 "resume_attempts": row.get("resume_attempts"),
                 "repairs": self._repairs, "transient_retries": self._transients}
 
-    def _snapshot(self, force: bool = False) -> bool:
+    def _captured_state(self) -> dict[str, Any]:
+        """``state.json`` values captured on the reader thread when a checkpoint job is submitted (no
+        network): ``last_seq`` is the service's seq from the sender's latest delivered batch."""
+        return {"claude_session_id": self.session_id, "last_seq": self.sender.last_seq,
+                "stage": self._stage or self.extractor.state.stage,
+                "phase": self.extractor.state.phase, "resume_attempts": self._resume_attempts,
+                "repairs": self._repairs, "transient_retries": self._transients}
+
+    def _snapshot(self, force: bool = False) -> None:
+        """While the CLI streams: a checkpoint job for the uploader (state captured now, returns at
+        once; a pending older one is replaced)."""
         assert self.checkpointer is not None
-        return self.checkpointer.snapshot(force=force)
+        self.uploader.submit("checkpoint", self.checkpointer.job(self._captured_state(), force=force))
+
+    def _final_checkpoint(self, *, force: bool = False, final: bool = False,
+                          drain_s: float = DRAIN_S, skip_if_busy: bool = False) -> bool:
+        """After the CLI has exited: drain the uploader (≤ ``drain_s``), then snapshot synchronously on
+        the main thread — also when a background checkpoint already failed 3× (the final snapshot is
+        its own attempt; the stored error was surfaced on the main loop). ``skip_if_busy``: an upload
+        still running after the drain is left to finish on its own and no snapshot is taken (False)
+        — the exit paths don't wait on it further. Raises ``StorageError`` after 3 failed writes."""
+        assert self.checkpointer is not None
+        drained = self.uploader.drain(drain_s)
+        if not drained and skip_if_busy:
+            log.warning("final_snapshot_skipped_uploader_busy",
+                        extra={"build_id": self.build_id, "drain_s": drain_s})
+            return False
+        return self.checkpointer.snapshot(force=force, final=final)
+
+    def _register_checkpoint(self, head: str) -> None:
+        """After a bundle upload: ``POST …/checkpoint {head}`` (the service sets ``bundle_kind =
+        'repo'``). Never fails the checkpoint: an outage is logged; 401/409 = the build ended."""
+        try:
+            self.api.checkpoint(head, budget_s=REGISTER_BUDGET_S)
+        except ApiGone:
+            self._ended.set()
+        except ApiError as e:
+            log.warning("checkpoint_register_failed", extra={"build_id": self.build_id,
+                                                             "error": e.__class__.__name__})
 
     # ---- transitions through the API ---------------------------------------------------------------
     def _flush_log(self) -> None:
@@ -694,7 +726,7 @@ class BuildWorker:
     def _transition(self, payload: dict[str, Any]) -> dict[str, Any]:
         if payload.get("to") in ("succeeded", "failed", "cancelled"):
             self._flush_log()   # a terminal transition retires the token: storage closes with it
-        self._flush_events()
+        self._flush_events(budget_s=FLUSH_BUDGET_S)   # every buffered event lands before the transition
         try:
             return self.api.transition(payload)
         except ApiGone:
@@ -725,9 +757,8 @@ class BuildWorker:
         if not r.get("applied") or budget <= 0 or needed > budget:
             return self._fail(FailureKind.usage_limit_stuck)   # failing from paused accounts the pause
         saved = wip.save(self.ws) if self.ws is not None else None
-        # 5G: drain the background uploader here, before the final snapshot.
-        if self.checkpointer is not None:
-            self.checkpointer.snapshot(force=True, final=True)   # bundle --all incl. refs/code0/wip
+        if self.checkpointer is not None:   # drain the uploader, then bundle --all incl. refs/code0/wip
+            self._final_checkpoint(force=True, final=True)
         if self._should_stop():
             if self._lost.is_set():
                 raise _Lost
@@ -755,8 +786,7 @@ class BuildWorker:
         bundled = state is not None
         if bundled:
             ws = workspace.workspace_dir(self.build_id, self.settings)
-            checkpoint.restore_repo(ws, self.storage, self.build_id)
-            wip.fetch(ws, self.storage, self.build_id)
+            checkpoint.restore_repo(ws, self.storage, self.build_id, with_wip=True)
             self.ws = workspace.prepare(self.build, self.token, self.settings)
         else:   # paused before the first commit: no bundle (state.json + session snapshot only)
             state = checkpoint.read_state(self.storage, self.build_id) or {}
@@ -802,7 +832,7 @@ class BuildWorker:
         """Cancel requested → ``cancelled``; build already ended by the server → leave it."""
         if self._lost.is_set():
             raise _Lost
-        self._final_snapshot()
+        self._final_snapshot(drain_s=CANCEL_DRAIN_S)   # a cancel isn't held up by a slow upload
         if self._ended.is_set():
             return self._final_status()
         r = self._transition({"to": "cancelled"})
@@ -810,11 +840,11 @@ class BuildWorker:
             log.info("worker_done", extra={"build_id": self.build_id, "status": "cancelled"})
         return str(r.get("status") or "cancelled")
 
-    def _final_snapshot(self) -> None:
+    def _final_snapshot(self, drain_s: float = DRAIN_S) -> None:
         if self.checkpointer is None:
             return
-        try:
-            self.checkpointer.snapshot(final=True)  # Phase 3: state + session even before a commit
+        try:   # Phase 3: state + session even before a commit; 5G: after draining the uploader
+            self._final_checkpoint(final=True, drain_s=drain_s, skip_if_busy=True)
         except Exception:  # noqa: BLE001 — best effort on the way out
             log.warning("final_snapshot_failed", extra={"build_id": self.build_id}, exc_info=True)
 

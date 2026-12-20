@@ -38,7 +38,7 @@ class FakeApi:
             raise wapi.ApiGone("POST heartbeat: HTTP 409")
         return {"status": self.status, "cancel_requested": False}
 
-    def post_events(self, events, stage=None):
+    def post_events(self, events, stage=None, *, budget_s=None):
         self.posts.append([e["idem"] for e in events])
         if self.fail_events:
             self.fail_events -= 1
@@ -54,11 +54,14 @@ class FakeApi:
         return {"status": self.status, "last_seq": len(self.events), "stage": None,
                 "resume_attempts": 0, "claude_session_id": None}
 
-    def set_session(self, sid):
+    def set_session(self, sid, *, budget_s=None):
         self.sessions.append(sid)
 
-    def claude_status(self, payload):
+    def claude_status(self, payload, *, budget_s=None):
         pass
+
+    def checkpoint(self, head, *, budget_s=None):
+        self.checkpoints = getattr(self, "checkpoints", []) + [head]
 
     def transition(self, payload):
         self.transitions.append(payload)
@@ -185,16 +188,17 @@ def test_service_saying_the_build_ended_stops_the_worker_without_a_transition(fa
 
 
 def test_pending_events_are_bounded_dropping_progress_and_notes_first():
-    w = wsession.BuildWorker.__new__(wsession.BuildWorker)
-    w.build_id = "b_x"
-    w._pending = ([{"idem": f"e:{i}", "kind": "stage"} for i in range(3)]
-                  + [{"idem": f"p:{i}", "kind": "progress"} for i in range(998)]
-                  + [{"idem": "n:0", "kind": "note"}, {"idem": "c:0", "kind": "commit"}])
-    w._bound_pending()
-    kinds = [e["kind"] for e in w._pending]
-    assert len(w._pending) == wsession.PENDING_EVENTS_MAX
+    """5G: the bounded buffer moved into the sender thread (``worker/sender.py``), same rule."""
+    from code0.worker.sender import bound_pending
+
+    pending = ([{"idem": f"e:{i}", "kind": "stage"} for i in range(3)]
+               + [{"idem": f"p:{i}", "kind": "progress"} for i in range(998)]
+               + [{"idem": "n:0", "kind": "note"}, {"idem": "c:0", "kind": "commit"}])
+    assert bound_pending(pending) == 3
+    kinds = [e["kind"] for e in pending]
+    assert len(pending) == wsession.PENDING_EVENTS_MAX
     assert kinds.count("stage") == 3 and kinds.count("commit") == 1   # milestones kept
-    assert w._pending[3]["idem"] == "p:3"                              # p:0–p:2 (oldest) dropped
+    assert pending[3]["idem"] == "p:3"                                 # p:0–p:2 (oldest) dropped
 
 
 def test_worker_settings_apply_the_claim_config(settings):
@@ -226,6 +230,8 @@ def test_idem_keys_differ_across_executions_even_with_a_reused_pid(bucket, setti
         api = FakeApi()
         w = wsession.BuildWorker(make_claim(), api, storage=bucket, verify=ok_verify)
         w._post([Highlight("note", "a", {}), Highlight("note", "b", {})])
+        assert w.sender.flush(budget_s=5)                  # 5G: the sender thread delivers them
+        w.sender.close()
         keys.append([e["idem"] for e in api.events])
     first, second = keys
     assert len(first) == len(second) == 2
@@ -235,3 +241,140 @@ def test_idem_keys_differ_across_executions_even_with_a_reused_pid(bucket, setti
         assert execution == "local:4242" and len(run_id) == 32 and n == "1"
         assert run[1].rsplit(":", 1)[0] == run[0].rsplit(":", 1)[0]          # one prefix per run
         assert all(len(k) <= 200 for k in run)                               # the server's idem limit
+
+
+# ---- 5G audit: the wip ref only on the after-limit start (L2); the exit-path drains (L3) ----------------
+
+
+def _checkpoint_with_wip(claim, bucket, settings):
+    """A committed workspace with uncommitted work saved as ``refs/code0/wip``, checkpointed (the
+    park's bundle) — then the local workspace is gone (a new machine)."""
+    from code0.worker import claude_session, wip, workspace
+    from code0.worker.checkpoint import Checkpointer
+
+    ws = workspace.prepare(claim.build, "tok", settings)
+    (ws / "README.md").write_text("hi\n")
+    workspace.git(ws, "add", "-A")
+    workspace.git(ws, "commit", "-q", "-m", "phase-1: first commit")
+    (ws / "draft.py").write_text("DRAFT = 1\n")
+    assert wip.save(ws)
+    assert Checkpointer(ws, claim.build.id, bucket,
+                        lambda: {"claude_session_id": None}).snapshot(force=True)
+    shutil.rmtree(ws)
+    shutil.rmtree(claude_session.config_dir() / "projects", ignore_errors=True)
+    return ws
+
+
+def test_crash_resume_restores_without_the_wip_ref(bucket, settings):
+    from code0.worker import wip, workspace
+
+    claim = make_claim(resume_attempts=1)
+    ws = _checkpoint_with_wip(claim, bucket, settings)
+    w = wsession.BuildWorker(claim, FakeApi(), storage=bucket, verify=ok_verify)
+    try:
+        assert w._restore() is not None
+    finally:
+        w.sender.close()
+    assert workspace.git(ws, "rev-parse", "--verify", "-q", wip.WIP_REF, check=False).returncode != 0
+    assert not (ws / "draft.py").exists()
+    assert workspace.git(ws, "log", "--format=%s").stdout.strip() == "phase-1: first commit"
+
+
+def test_after_limit_start_restores_and_applies_the_wip(bucket, settings):
+    from code0.worker import wip, workspace
+
+    claim = make_claim(after_limit=True)
+    ws = _checkpoint_with_wip(claim, bucket, settings)
+    w = wsession.BuildWorker(claim, FakeApi(), storage=bucket, verify=ok_verify)
+    try:
+        w._after_limit_start()
+    finally:
+        w.sender.close()
+    assert (ws / "draft.py").read_text() == "DRAFT = 1\n"          # applied …
+    assert workspace.git(ws, "rev-parse", "--verify", "-q", wip.WIP_REF, check=False).returncode != 0
+
+
+class _StuckJob:
+    """An uploader job that runs until released (a slow / hanging upload)."""
+
+    def __init__(self):
+        import threading
+
+        self.started, self.release = threading.Event(), threading.Event()
+
+    def __call__(self):
+        self.started.set()
+        assert self.release.wait(30)
+        return True
+
+
+def _worker_with_checkpointer(bucket, settings, api=None):
+    from code0.worker import workspace
+
+    claim = make_claim()
+    w = wsession.BuildWorker(claim, api or FakeApi(), storage=bucket, verify=ok_verify)
+    w.ws = workspace.prepare(claim.build, "tok", settings)
+    w.checkpointer = wsession.Checkpointer(w.ws, claim.build.id, bucket,
+                                           lambda: {"claude_session_id": None})
+    return w
+
+
+def test_cancel_drains_the_uploader_for_a_short_budget_only(bucket, settings, monkeypatch):
+    import time as _time
+
+    drains: list[float] = []
+    w = _worker_with_checkpointer(bucket, settings)
+    real_drain = w.uploader.drain
+    monkeypatch.setattr(w.uploader, "drain", lambda t: drains.append(t) or real_drain(0.2))
+    snaps: list[dict] = []
+    monkeypatch.setattr(w.checkpointer, "snapshot", lambda **kw: snaps.append(kw) or True)
+    stuck = _StuckJob()
+    w.uploader.submit("checkpoint", stuck)
+    assert stuck.started.wait(5)
+    try:
+        t0 = _time.monotonic()
+        assert w._stopped() == "cancelled"
+        assert _time.monotonic() - t0 < 5
+    finally:
+        stuck.release.set()
+        w.uploader.close()
+        w.sender.close()
+    assert drains == [wsession.CANCEL_DRAIN_S] and wsession.CANCEL_DRAIN_S <= 30
+    assert snaps == []                         # the stuck upload is left alone, no waiting on its lock
+    assert w.api.transitions[-1]["to"] == "cancelled"
+
+
+def test_fail_keeps_the_long_drain(bucket, settings, monkeypatch):
+    drains: list[float] = []
+    w = _worker_with_checkpointer(bucket, settings)
+    monkeypatch.setattr(w.uploader, "drain", lambda t: drains.append(t) or True)
+    try:
+        assert w._fail(wsession.FailureKind.internal) == "failed"
+    finally:
+        w.sender.close()
+    assert drains == [wsession.DRAIN_S]
+
+
+def test_a_failed_uploader_does_not_skip_the_final_snapshot(bucket, settings):
+    """L3: a background checkpoint that already failed 3× is not re-raised in place of the final
+    snapshot — the snapshot is its own attempt and lands."""
+    from code0.storage import StorageError, state_key
+
+    w = _worker_with_checkpointer(bucket, settings)
+
+    def broken():
+        raise StorageError("upload failed 3x")
+
+    w.uploader.submit("checkpoint", broken)
+    assert w.uploader.drain(5) and w.uploader.failed
+    try:
+        assert w._final_checkpoint(force=True, final=True) is True
+        assert bucket.exists(state_key(w.build_id))
+        calls: list[dict] = []
+        real = w.checkpointer.snapshot
+        w.checkpointer.snapshot = lambda **kw: calls.append(kw) or real(**kw)
+        assert w._fail(wsession.FailureKind.storage_error) == "failed"   # the exit path too
+        assert calls == [{"force": False, "final": True}]
+    finally:
+        w.uploader.close()
+        w.sender.close()

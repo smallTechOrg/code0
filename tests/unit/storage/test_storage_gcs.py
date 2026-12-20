@@ -15,12 +15,21 @@ def _names(fake, prefix=""):
     return sorted(n for (b, n) in fake.objects if b == BUCKET and n.startswith(prefix))
 
 
+def _wait_for(pred, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not pred() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return pred()
+
+
 def test_lines_buffer_until_chunk_size_then_land_as_numbered_chunks(gcs_bucket_factory, fake_gcs):
-    b = gcs_bucket_factory(chunk_bytes=20, flush_s=60, background_flush=False)
+    b = gcs_bucket_factory(chunk_bytes=20, flush_s=60)
     b.append_log("b1", "aaaaaaaa")              # 9 bytes buffered
+    time.sleep(0.2)
     assert _names(fake_gcs) == []
-    b.append_log("b1", "bbbbbbbbbbb")           # 21 bytes → chunk 0
-    assert _names(fake_gcs) == ["builds/b1/stream/0.jsonl"]
+    b.append_log("b1", "bbbbbbbbbbb")           # 21 bytes → the flusher writes chunk 0
+    assert _wait_for(lambda: _names(fake_gcs) == ["builds/b1/stream/0.jsonl"])
+    assert _wait_for(lambda: not b._bufs["b1"].lines)
     b.append_log("b1", "c")
     b.flush_log("b1")
     assert _names(fake_gcs) == ["builds/b1/stream/0.jsonl", "builds/b1/stream/1.jsonl"]
@@ -29,10 +38,12 @@ def test_lines_buffer_until_chunk_size_then_land_as_numbered_chunks(gcs_bucket_f
     assert len(_names(fake_gcs)) == 2
 
 
-def test_read_log_orders_chunks_numerically(gcs_bucket_factory):
-    b = gcs_bucket_factory(chunk_bytes=1, background_flush=False)   # every line is its own chunk
+def test_read_log_orders_chunks_numerically(gcs_bucket_factory, fake_gcs):
+    b = gcs_bucket_factory(chunk_bytes=1, flush_s=60)   # every line is its own chunk
     for i in range(12):
         b.append_log("b2", str(i))
+        assert _wait_for(lambda: not b._bufs["b2"].lines)   # the flusher uploaded it
+    assert len(_names(fake_gcs, "builds/b2/")) == 12
     assert b.read_log("b2").decode().split() == [str(i) for i in range(12)]   # 10, 11 after 9
 
 
@@ -166,21 +177,59 @@ def _uploads(fake):
 
 
 def test_failed_flush_backs_off_instead_of_retrying_on_every_append(gcs_bucket_factory, fake_gcs):
-    b = gcs_bucket_factory(chunk_bytes=1, background_flush=False, retry=_fast_fail_retry(),
-                           backoff_base_s=0.5)
+    b = gcs_bucket_factory(chunk_bytes=1, flush_s=60, retry=_fast_fail_retry(), backoff_base_s=0.5)
     fake_gcs.fail_next(1000, status=503)
-    with pytest.raises(StorageError):
-        b.append_log("r1", "one")                    # due → upload fails → backoff starts
+    b.append_log("r1", "one")                        # due → the flusher's upload fails → backoff
+    assert _wait_for(lambda: b._bufs["r1"].failures == 1)
     attempts = _uploads(fake_gcs)
     for i in range(20):
         b.append_log("r1", f"more-{i}")              # within the backoff: buffered, no upload
+    time.sleep(0.1)
     assert _uploads(fake_gcs) == attempts
     assert b._bufs["r1"].failures == 1 and len(b._bufs["r1"].lines) == 21
     fake_gcs._fail.clear()
     time.sleep(0.6)
     b.append_log("r1", "after")                      # backoff over → one chunk with everything
+    assert _wait_for(lambda: not b._bufs["r1"].lines)
+    assert _names(fake_gcs, "builds/r1/") == ["builds/r1/stream/0.jsonl"]
     assert b.read_log("r1").decode().split() == ["one", *[f"more-{i}" for i in range(20)], "after"]
     assert b._bufs["r1"].failures == 0
+
+
+def test_append_never_uploads_on_the_calling_thread(gcs_bucket_factory, fake_gcs):
+    """spec/agent.md §4.9: a due chunk wakes the flusher; the appender (the worker's stdout reader)
+    returns at once even while the upload hangs, and never raises the upload's error."""
+    import threading
+
+    b = gcs_bucket_factory(chunk_bytes=10, flush_s=60)
+    real_put = b.put_bytes
+    callers, release = [], threading.Event()
+
+    def hanging_put(key, data, **kw):
+        callers.append(threading.current_thread())
+        assert release.wait(10)
+        return real_put(key, data, **kw)
+
+    b.put_bytes = hanging_put
+    t0 = time.monotonic()
+    for i in range(200):
+        b.append_log("r6", f"line-{i:04d}")          # every append is past the chunk size
+    assert time.monotonic() - t0 < 1.0
+    assert _wait_for(lambda: len(callers) >= 1)
+    assert threading.current_thread() not in callers
+    release.set()
+    b.flush_log("r6")
+    b.put_bytes = real_put
+    assert b.read_log("r6").decode().split() == [f"line-{i:04d}" for i in range(200)]
+
+
+def test_without_background_flush_appends_only_buffer(gcs_bucket_factory, fake_gcs):
+    b = gcs_bucket_factory(chunk_bytes=1, background_flush=False)
+    for i in range(5):
+        b.append_log("r7", str(i))
+    assert _names(fake_gcs) == [] and b._flusher is None
+    b.flush_log("r7")
+    assert b.read_log("r7").decode().split() == [str(i) for i in range(5)]
 
 
 def test_backoff_grows_and_explicit_flush_ignores_it(gcs_bucket_factory, fake_gcs):
