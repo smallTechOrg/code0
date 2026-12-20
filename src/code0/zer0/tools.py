@@ -215,7 +215,10 @@ def absolute(settings: Settings, path: str | None) -> str | None:
 
 
 def _demo_url(settings: Settings, build: Build) -> str | None:
-    return absolute(settings, f"/apps/{build.id}/") if build.demo_status == DemoStatus.ready else None
+    """Phase 5: absolute on the demos origin (``demos.urls``)."""
+    from code0.demos import urls
+
+    return urls.demo_url(build.id, settings) if build.demo_status == DemoStatus.ready else None
 
 
 # ---- argument checks -----------------------------------------------------------------------------------

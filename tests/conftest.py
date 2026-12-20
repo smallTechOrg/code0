@@ -53,7 +53,8 @@ os.environ["CODE0_TEST_DATABASE_URL"] = TEST_DB_URL
 os.environ.setdefault("CODE0_SESSION_SECRET", "test-secret-" + "x" * 40)
 os.environ["CODE0_CLAUDE_BIN"] = FAKE_CLAUDE_BIN
 for _k in ("CODE0_DEV_LOGIN", "CODE0_ZER0_ISSUER", "CODE0_HARNESS_DIR", "CODE0_HARNESS_MODE",
-           "CODE0_STORAGE", "CODE0_DATA_DIR"):
+           "CODE0_STORAGE", "CODE0_DATA_DIR",
+           "CODE0_DEMOS_URL", "CODE0_DEMOS_PORT"):   # Phase 5: demo URLs default to 127.0.0.1:8002
     os.environ.pop(_k, None)
 
 
@@ -222,6 +223,67 @@ async def client(app):
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
         yield c
+
+
+# ---- demos app (Phase 5, 5B) ----------------------------------------------------------------------
+# Demos are served by the demos app on its own origin, never the service. ``demos_stack`` runs the demos
+# app (lifespan on: reaper) whose ``HttpDemoSource`` reaches a service app in-process:
+# ``GET /internal/demos/{id}`` through an ASGI transport with the per-process local token, the granted
+# bundle through ``SyncASGITransport`` (the bundle download is sync, in a worker thread).
+
+
+def in_process_source(service_app, base_url: str = "http://testserver"):
+    """An ``HttpDemoSource`` that reaches ``service_app`` in-process (local token)."""
+    import asyncio
+
+    import httpx
+
+    from code0.demos.source import HttpDemoSource, LocalProcessTokenProvider
+
+    class SyncASGITransport(httpx.BaseTransport):
+        """A sync httpx transport over an ASGI app (one event loop per request, run in the caller's
+        thread — the demos manager downloads bundles from a worker thread)."""
+
+        def __init__(self, app):
+            self._inner = httpx.ASGITransport(app=app)
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            async def go() -> httpx.Response:
+                body = b"".join(request.stream) if request.stream is not None else b""
+                req = httpx.Request(request.method, request.url, headers=request.headers,
+                                    content=body)
+                resp = await self._inner.handle_async_request(req)
+                content = b"".join([chunk async for chunk in resp.stream])
+                return httpx.Response(resp.status_code, headers=resp.headers, content=content)
+
+            return asyncio.run(go())
+
+    return HttpDemoSource(base_url, LocalProcessTokenProvider(),
+                          transport=httpx.ASGITransport(app=service_app),
+                          bundle_transport=SyncASGITransport(service_app))
+
+
+@pytest.fixture
+def demos_stack():
+    """``async with demos_stack(service_app=None) as (client, manager, demos_app)`` — the demos app
+    (lifespan on) wired to the service app (default: a fresh ``create_app()``); demos stopped after."""
+    from contextlib import asynccontextmanager
+
+    import httpx
+
+    @asynccontextmanager
+    async def _stack(service_app=None):
+        from code0.demos.app import create_demos_app, get_manager
+        from code0.main import create_app
+
+        service = service_app if service_app is not None else create_app()
+        demos = create_demos_app(in_process_source(service))
+        async with demos.router.lifespan_context(demos):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=demos),
+                                         base_url="http://testserver") as c:
+                yield c, get_manager(demos), demos
+
+    return _stack
 
 
 # ---- CLI ---------------------------------------------------------------------------------------

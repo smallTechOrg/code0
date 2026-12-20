@@ -11,9 +11,24 @@ lowercase base32 characters (`[a-z2-7]`), stored as `text`; user and question-ca
 whole Phase-1 schema is created by migration `0001_initial` in the scaffold.
 
 Migrations (Alembic revision ids = file names, linear): `0001_initial` (S0), `0002_resume_attempts`
-(2C), **`0003_away_mode`** (Phase 3, slice 3A), **`0004_living_projects`** (Phase 4, slice 4A). Every
-field below marked "(0003)" or "(0004)" is added by that migration; each migration has a working
-`downgrade()`. No build applies a migration to the dev database (spec/roadmap.md → Phases preamble).
+(2C), **`0003_away_mode`** (Phase 3, slice 3A), **`0004_living_projects`** (Phase 4, slice 4A),
+**`0005_hardening`** (Phase 5, slice 5A). Every field below marked "(0003)", "(0004)" or "(0005)" is added
+by that migration; each migration has a working `downgrade()`. No build applies a migration to the dev
+database (spec/roadmap.md → Phases preamble). From `0005` on every migration is **expand-only** in its
+release (spec/architecture.md → Conventions → "Migrations (expand/contract)").
+
+**`0005_hardening`** (all expand; the Phase 4 image keeps working on it while `migrate` runs before the
+service deploy):
+- `builds.bundle_kind` text, nullable, no default — check constraint `bundle_kind IN ('repo','base','none')`
+  (NULL allowed).
+- `builds.intake_lease_until` timestamptz, nullable.
+- `builds.parked_at` timestamptz, nullable.
+- index `ix_web_sessions_expires_at` on `web_sessions (expires_at)` (hourly pruning).
+- function + trigger `builds_root_default` (`BEFORE INSERT ON builds FOR EACH ROW`: `NEW.root_build_id :=
+  COALESCE(NEW.root_build_id, NEW.id)`, plpgsql, Postgres 14-compatible) — an insert that omits
+  `root_build_id` (a Phase 3 image) works again (M9).
+- `downgrade()`: drops the trigger, function, index, constraint and the three columns.
+No data backfill: a NULL `bundle_kind` is resolved lazily (below).
 
 ## Entities
 
@@ -40,7 +55,7 @@ surface gets a row from the verified identity claims (`linked: true` only — sp
 | user_id | uuid | → users |
 | role | text | `viewer` \| `editor` \| `admin` (from the ID token / dev form at sign-in) |
 | csrf_token | text | random, compared in constant time |
-| created_at, expires_at | timestamptz | 7-day lifetime |
+| created_at, expires_at | timestamptz | 7-day lifetime; Phase 5 (M4): **12 h** for new sessions (existing rows keep theirs). Rows expired more than 24 h ago are deleted by the tick's hourly pruning |
 
 ### builds
 | Field | Type | Notes |
@@ -85,7 +100,10 @@ surface gets a row from the verified identity claims (`linked: true` only — sp
 | origin | text, default `web` | (0004) `web` \| `mcp` (started by Zer0 for a Slack user) |
 | claim_hash | text, nullable | (0004) SHA-256 of the one-time worker claim code issued at dispatch (spec/architecture.md → "Worker isolation (B3)"); cleared when claimed |
 | claim_expires_at | timestamptz, nullable | (0004) dispatch + 15 min |
-Index (`tenant`, `status`, `queued_at`). (0004) Unique (`root_build_id`, `revision`); index (`parent_build_id`).
+| bundle_kind | text, nullable | (0005, H2/M7) which stored bundle is this build's code: `repo` (its own `repo.bundle`), `base` (a revision with no commit of its own yet: its `base.bundle`), `none` (a terminal build without code). Set to `base` by `create_revision`, to `repo` by the worker's checkpoint registration and by the `succeeded` transition. NULL = not known (pre-0005 rows): resolved by one storage lookup (`repo.bundle`, then `base.bundle`) and persisted only once the build is terminal (spec/architecture.md → "A revision's code") |
+| intake_lease_until | timestamptz, nullable | (0005, M1) while an intake round runs: now + 420 s; cleared when the round ends. A lease in the past is free |
+| parked_at | timestamptz, nullable | (0005, H3) set when the worker exited on a usage-limit pause (status stays `paused`); cleared by the next worker's claim. While set the build has no worker, no runner_ref, no bridge token |
+Index (`tenant`, `status`, `queued_at`). (0004) Unique (`root_build_id`, `revision`); index (`parent_build_id`). (0005) trigger `builds_root_default`.
 
 ### question_cards — the intake conversation and in-build questions
 | Field | Type | Notes |
@@ -203,6 +221,28 @@ status `queued` directly (no intake: the change request is the brief's addendum)
 modified. Only the lineage's highest revision can be iterated, and only while no other revision of the
 lineage is non-terminal. See spec/agent.md §4.8.
 
+Phase 5 (H3) — **parked**: a usage-limit pause no longer keeps a worker alive. `running` ──limit──►
+`paused` (worker still alive, checkpointing) ──worker exits──► `paused` with `parked_at` set (no worker,
+slot still held) ──dispatcher, after `paused_until`, tenant not limited──► `running` (a new worker; open
+pause accounted, `resumed` event "Resumed after the usage limit"). Parking never changes `resume_attempts`.
+A parked build can be cancelled at once and fails `usage_limit_stuck` past 24 h of total pause.
+
+**Allowed edges (Phase 5, M8 — `builds.lifecycle.ALLOWED`; every status change goes through
+`lifecycle.transition`, which refuses any other edge and writes nothing):**
+
+| From | To |
+|---|---|
+| `intake` | `queued` (brief), `cancelled` (person, or idle > `CODE0_INTAKE_IDLE_DAYS`), `failed` (internal) |
+| `queued` | `running` (dispatch — a parked `paused` build goes `paused → running` instead), `cancelled`, `failed` (any server-side failure before dispatch; a runner or claim failure happens after dispatch: `running → failed`) |
+| `running` | `waiting`, `paused`, `queued` (interrupted → resume), `succeeded`, `failed`, `cancelled` |
+| `waiting` | `running`, `paused`, `queued` (interrupted), `succeeded` (pending cards cancelled), `failed`, `cancelled` |
+| `paused` | `running` (resume, or re-dispatch of a parked build), `queued` (interrupted, not parked), `failed`, `cancelled` |
+| `failed` | `queued` (hint & retry) |
+| `succeeded`, `cancelled` | — (terminal) |
+
+`paused → paused` is not an edge (a second pause report while paused is `applied: false`); parking is a
+field change inside `paused`, not a status edge.
+
 **Partial demo (Phase 3).** Not stored: `demos.partial.last_gated_commit(events)` walks the build's
 events in `seq` order (`gate_pass` → ok; `gate_fail` → not ok; `commit` with a valid `detail.sha` while
 ok → that commit is gated, then ok resets; a `commit` whose `detail.sha` is missing or not 4–40 hex
@@ -216,10 +256,10 @@ serves (main or a sha); a partial demo extracts to `demos/<id>@<sha>/`.
 | Key | Content | Written |
 |---|---|---|
 | `builds/<id>/stream/<n>.jsonl` | raw stream-json lines, verbatim, as numbered chunks (local and cloud; each writer appends to its own chunk, `read_log` concatenates them in numeric order) | worker, every line |
-| `builds/<id>/repo.bundle` | `git bundle create --all` of the workspace | worker, after each commit + at the end |
+| `builds/<id>/repo.bundle` | `git bundle create --all` of the workspace (Phase 5: on a usage-limit pause it also holds `refs/code0/wip`, the uncommitted work — spec/agent.md §4.10; `main` is never touched by it) | worker, after each commit + at the end (Phase 5: by the background uploader, latest wins) |
 | `builds/<id>/state.json` | checkpoint: `{claude_session_id, last_seq, stage, phase, resume_attempts, repairs, transient_retries, head, session_snapshot, cwd, updated_at}` | with each bundle / session snapshot |
 | `builds/<id>/claude-session.tar.gz` | the Claude session transcript only: `<session_id>.jsonl` + `<session_id>/…` (sub-agent transcripts, tool results) from `~/.claude/projects/<encoded cwd>/` — never credentials, settings, memory or other sessions | worker, with a checkpoint whenever the transcript changed (slice 2C); Phase 3: also on a failure before the first commit (so a retry can `--resume`) |
-| `builds/<id>/base.bundle` | (Phase 4) a copy of the parent revision's `repo.bundle`, the starting point of an iterate revision | service, when the revision is created (the worker may only touch its own prefix) |
+| `builds/<id>/base.bundle` | (Phase 4) a copy of the parent revision's code (its `repo.bundle`, or — Phase 5 — its own `base.bundle` when it has none), the starting point of an iterate revision and (Phase 5, H2) the revision's code until its first `repo.bundle` | service, when the revision is created (the worker may only touch its own prefix) |
 
 From Phase 4 (B3) the worker reaches these keys only through short-lived signed URLs the service
 issues for keys under its own `builds/<id>/` prefix; `LocalBucket` stores the log as numbered chunks
@@ -235,6 +275,13 @@ Claude token is the latest enabled version of secret `code0-claude-token-<tenant
 database (locally: `{CODE0_DATA_DIR}/credentials.key`, mode 0600).
 
 ## Retention
-Kept indefinitely. Demo SQLite data is ephemeral (lost when the demo stops). Notifications rows are
-kept (small; they are the delivery audit). Removing a tenant's Claude login disables every version of
-its secret / nulls the ciphertext.
+Demo SQLite data is ephemeral (lost when the demo stops). Removing a tenant's Claude login disables
+every version of its secret / nulls the ciphertext. Phase 5 (L6) — per store:
+
+| Data | Kept | How |
+|---|---|---|
+| `builds`, `events`, `question_cards`, `exports`, `tenant_settings`, `users` | indefinitely | the product's history (a few KB per build) |
+| `web_sessions` | until 24 h after `expires_at` | hourly pruning in the tick (`DELETE … WHERE expires_at < now() - 24 h`) |
+| `notifications` | 90 days after `created_at` for `sent` / `skipped` / `failed` rows; `pending` rows always | hourly pruning in the tick |
+| storage `builds/<id>/stream/*` (raw logs), bundles, session snapshots | indefinitely by code0 | > **Assumed:** a GCS lifecycle rule (e.g. delete `stream/` chunks after 180 days) is the owner's call — documented in deploy/README.md, not applied by `deploy.sh` (PENDING-HUMAN) |
+| Cloud Logging | the `_Default` bucket's 30 days | platform default |

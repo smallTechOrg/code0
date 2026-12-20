@@ -43,9 +43,15 @@ def _event(conn, build_id: str, seq: int, idem: str | None) -> None:
 # ---- schema ------------------------------------------------------------------------------------
 
 
-def test_head_is_0004_living_projects():
+def test_0004_is_directly_beneath_head():
+    """Head moved on to 0005_hardening (Phase 5, 5A); 0004 stays directly beneath it."""
+    from alembic.script import ScriptDirectory
+
+    root = Path(__file__).resolve().parents[3] / "src" / "code0" / "db" / "migrations"
+    script = ScriptDirectory(str(root))
+    assert script.get_revision("0005_hardening").down_revision == "0004_living_projects"
     with get_engine().connect() as conn:
-        assert MigrationContext.configure(conn).get_current_revision() == "0004_living_projects"
+        assert MigrationContext.configure(conn).get_current_revision() == script.get_current_head()
 
 
 def test_build_columns_types_nullability_and_defaults():
@@ -192,4 +198,4 @@ def test_backfill_and_downgrade_round_trip(make_user):
         ("b_bbbbbbbbbb", "b_bbbbbbbbbb", 1, "web", None, None, None),
     ]
     with get_engine().connect() as conn:
-        assert MigrationContext.configure(conn).get_current_revision() == "0004_living_projects"
+        assert MigrationContext.configure(conn).get_current_revision() == "0005_hardening"

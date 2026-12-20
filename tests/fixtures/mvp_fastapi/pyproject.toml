@@ -3,4 +3,4 @@ name = "mvp-fastapi"
 version = "0.1.0"
 description = "code0 test fixture: a tiny FastAPI + SQLite MVP served under a base path"
 requires-python = ">=3.12"
-dependencies = ["fastapi>=0.115"]
+dependencies = ["fastapi>=0.115", "uvicorn>=0.30"]

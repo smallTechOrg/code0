@@ -750,9 +750,10 @@
       var summary = (build.result_summary || "").split("\n")
         .filter(function (ln) { return !/^\s*CODE0_[A-Z_]+/.test(ln); }).join("\n").trim();
       if (summary) panel.appendChild(el("p", { class: "brief-text", testid: "result-summary", text: summary }));
-      var demo = c.safeAppUrl(build.demo_url);
+      // Phase 5: demo_url is the absolute demos-origin URL (a relative /apps/ path still works: the service redirects)
+      var demo = c.safeHref(build.demo_url);
       if (demo) {
-        var cl = copyLink(window.location.origin + demo);
+        var cl = copyLink(/^https?:\/\//i.test(demo) ? demo : window.location.origin + demo);
         panel.appendChild(el("div", { class: "row" }, [
           el("a", { href: demo, target: "_blank", rel: "noopener", class: "btn btn-primary btn-big",
                     testid: "demo-link", text: "Open demo" }),
@@ -825,7 +826,7 @@
   function partialDemo() {
     var pd = build.partial_demo;
     if (!pd || !pd.url) return null;
-    var url = /^\/apps\/[A-Za-z0-9_-]+\/$/.test(pd.url) ? pd.url : "/apps/" + encodeURIComponent(buildId) + "/";
+    var url = new RegExp("^https?://[^/]+/apps/" + buildId.replace(/[^A-Za-z0-9_-]/g, "\\$&") + "/$").test(pd.url) ? pd.url : "/apps/" + encodeURIComponent(buildId) + "/";
     var sha = String(pd.sha || "").slice(0, 7);
     return el("div", { class: "partial-demo", testid: "partial-demo" }, [
       el("p", { text: "The last version that passed its checks is still available." }),
@@ -1199,8 +1200,7 @@
                    text: c.fmtAgo(ev.created_at) }),
     ]);
     if (ev.kind === "demo_ready") {
-      var url = ev.detail && typeof ev.detail.url === "string" && /^\/apps\/[A-Za-z0-9_-]+\/$/.test(ev.detail.url)
-        ? ev.detail.url : "/apps/" + encodeURIComponent(buildId) + "/";
+      var url = build && build.demo_url ? build.demo_url : "/apps/" + encodeURIComponent(buildId) + "/";
       row.querySelector(".t-body").appendChild(
         el("a", { href: url, target: "_blank", rel: "noopener", class: "btn btn-small", testid: "timeline-demo-link",
                   text: "Open demo" }));

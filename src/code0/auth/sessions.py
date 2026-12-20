@@ -98,6 +98,17 @@ def delete_session(db, cookie_value: str | None) -> None:
         db.execute(delete(WebSession).where(WebSession.id_hash == hash_token(cookie_value)))
 
 
+SESSION_PRUNE_AFTER = timedelta(hours=24)
+
+
+def prune_expired(now=None) -> int:
+    """Phase 5 (L6/M4; spec/data.md → Retention): delete sessions that expired more than 24 h ago
+    (``DELETE … WHERE expires_at < now() - 24 h``); run hourly by the tick. Returns the count."""
+    cutoff = (now or utcnow()) - SESSION_PRUNE_AFTER
+    with session_scope() as db:
+        return db.execute(delete(WebSession).where(WebSession.expires_at < cutoff)).rowcount or 0
+
+
 def set_session_cookie(response: Response, value: str, settings: Settings | None = None) -> None:
     settings = settings or get_settings()
     response.set_cookie(COOKIE_NAME, value, max_age=int(SESSION_LIFETIME.total_seconds()),

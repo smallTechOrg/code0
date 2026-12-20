@@ -1,5 +1,5 @@
 """ORM models for every table (spec/data.md; Phase 3 fields from ``0003_away_mode``, Phase 4 fields and
-tables from ``0004_living_projects``) + shared enums.
+tables from ``0004_living_projects``, Phase 5 fields from ``0005_hardening``) + shared enums.
 
 Enums are ``StrEnum``s stored as plain text columns. Time comes only from ``utcnow()``
 (monkeypatchable).
@@ -16,6 +16,7 @@ from typing import Any
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     Double,
     ForeignKey,
@@ -160,6 +161,13 @@ class ExportStatus(StrEnum):
 ACTIVE_EXPORT_STATUSES = frozenset({ExportStatus.pending, ExportStatus.running})
 
 
+class BundleKind(StrEnum):
+    """(0005) which stored bundle is a build's code (spec/data.md → builds.bundle_kind)."""
+    repo = "repo"    # its own builds/<id>/repo.bundle
+    base = "base"    # a revision with no commit of its own yet: its base.bundle
+    none = "none"    # a terminal build without code
+
+
 class FailureKind(StrEnum):
     cli_missing = "cli_missing"
     auth = "auth"
@@ -203,6 +211,8 @@ class User(Base):
 
 class WebSession(Base):
     __tablename__ = "web_sessions"
+    # Phase 5 (0005): the hourly pruning deletes expired rows
+    __table_args__ = (Index("ix_web_sessions_expires_at", "expires_at"),)
 
     id_hash: Mapped[str] = mapped_column(Text, primary_key=True)
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -221,6 +231,8 @@ class Build(Base):
         # Phase 4 (0004): one row per (lineage, revision); children of a revision
         UniqueConstraint("root_build_id", "revision", name="uq_builds_root_build_id_revision"),
         Index("ix_builds_parent_build_id", "parent_build_id"),
+        # Phase 5 (0005): NULL = not known yet (pre-0005 rows), resolved lazily
+        CheckConstraint("bundle_kind IN ('repo', 'base', 'none')", name="ck_builds_bundle_kind"),
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True, default=new_build_id)
@@ -291,6 +303,13 @@ class Build(Base):
     # B3: SHA-256 of the one-time worker claim code issued at dispatch; cleared when claimed
     claim_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     claim_expires_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    # ---- Phase 5 (0005_hardening) ----
+    # H2/M7: which stored bundle is this build's code (BundleKind); None = not known yet
+    bundle_kind: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # M1: while an intake round runs, now + 420 s; cleared when it ends (a past lease is free)
+    intake_lease_until: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    # H3: the worker exited on a usage-limit pause (status stays paused); cleared by the next claim
+    parked_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
 
 
 @event.listens_for(Build, "before_insert")

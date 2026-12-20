@@ -11,11 +11,13 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from code0 import __version__
+from code0.builds.tick import NudgeMiddleware
 from code0.claude.cli import claude_available
 from code0.config import get_settings
 from code0.db.engine import ping
 from code0.errors import envelope, install_error_handlers
 from code0.logging import RequestLoggingMiddleware, get_logger, setup_logging
+from code0.origin_guard import OriginGuardMiddleware
 
 log = get_logger("code0.main")
 
@@ -30,6 +32,8 @@ SLICE_MODULES = (
     "code0.export.routes",     # Phase 4 (4A stub → 4E): GitHub export + download.zip
     "code0.tenants.routes",    # Phase 4 (4A stub → 4C): /api/tenant/claude (admin)
     "code0.demos.routes",
+    "code0.demos.internal_routes",  # Phase 5 (5A stub → 5B): GET /internal/demos/{id}
+    "code0.builds.tick",            # Phase 5 (5A stub → 5E): POST /internal/tick
     "code0.web.routes",
 )
 
@@ -154,7 +158,11 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="code0", version=__version__, lifespan=lifespan, docs_url=None,
                   redoc_url=None, openapi_url=None)
+    # Outermost last. Request log → origin guard → nudge → body cap → app: the request log records
+    # the guard's 403s and the cap's 413s; a refused cross-site request never nudges the tick.
     app.add_middleware(BodySizeLimitMiddleware)    # inner: the request log records its 413s
+    app.add_middleware(NudgeMiddleware)            # Phase 5 (5A stub → 5E)
+    app.add_middleware(OriginGuardMiddleware)      # Phase 5 (5A stub → 5B)
     app.add_middleware(RequestLoggingMiddleware)
     install_error_handlers(app)
     if settings.session_secret_ephemeral:

@@ -44,7 +44,7 @@ def test_two_builds_back_to_back(start_server, stub_worker, queued_build, sign_i
     h.wait_for(lambda: status_of(second.id) == "succeeded")
     with h.http(live, v) as c:
         detail = c.get(f"/api/builds/{first.id}").json()
-    assert detail["demo_url"] == f"/apps/{first.id}/"
+    assert detail["demo_url"] == f"http://127.0.0.1:8002/apps/{first.id}/"   # Phase 5: demos origin
     assert detail["timers"]["total_s"] >= 1
     assert [s["stage"] for s in detail["timers"]["stages"]] == ["queued"]
 

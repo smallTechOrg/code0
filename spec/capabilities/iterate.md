@@ -7,7 +7,7 @@ Turns a finished build into a living project: an editor describes a change in a 
 | Input | Type | Source | Required |
 |---|---|---|---|
 | Change request | text, 3–4000 chars | "Iterate on this build" chat box (`editor`+) | yes |
-| The latest revision's code | git bundle | storage `builds/<parent>/repo.bundle` | yes |
+| The latest revision's code | git bundle | storage `builds/<parent>/repo.bundle` — (Phase 5) or, for a revision that never committed (cancelled while queued, failed before its first commit), its `base.bundle` | yes |
 | Project memory | parent brief, earlier change requests of the lineage, the repo's spec/ and HANDOFF.md | `builds`, the repo | yes |
 
 ## Outputs
@@ -27,6 +27,7 @@ Turns a finished build into a living project: an editor describes a change in a 
 - Only from a terminal build that has code; only on the lineage's latest revision; one unfinished revision per lineage at a time (the same rule refuses a hint & retry of a revision while another revision of its lineage is unfinished). Refusals are 409s, checked in the order: no Claude login, not finished, not the latest revision, another revision running, no code.
 - A revision keeps the parent's brief (or the parent's idea when it has none) and takes the requester's "Notify me in Slack" default without changing it.
 - The parent and its demo are never changed.
+- (Phase 5) A revision that was cancelled before it started, or failed before its first commit, still has code: the code it started from. So the project never gets stuck — the next change request (or a download) works on it. Only the latest revision can be retried.
 - No intake rounds: the change request is final; the agent may still ask a blocking question.
 - Works on any repo with a `main` branch and a `code0.json`, built by code0 or not; a repo without `spec/` first gets a short spec of the app as it is. Importing an outside repo is out of scope in Phase 4.
 

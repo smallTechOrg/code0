@@ -131,7 +131,8 @@ def test_demo_ref_and_describe_table(monkeypatch, b, gated, ref):
     assert partial.demo_ref(NoSession(), b) == ref
     described = partial.describe(NoSession(), b)
     if isinstance(ref, str):
-        assert described == {"url": "/apps/b_aaaaaaaaaa/", "sha": A, "subject": "phase-1: MVP"}
+        assert described == {"url": "http://127.0.0.1:8002/apps/b_aaaaaaaaaa/", "sha": A,  # Phase 5: demos origin
+                             "subject": "phase-1: MVP"}
     else:
         assert described is None
     eligible = partial.partial_eligible(b)
@@ -236,7 +237,7 @@ class FakeLauncher:
         dest.mkdir(parents=True, exist_ok=True)
         return Manifest(version=1, kind="asgi", app="a:b")
 
-    def start(self, build_id, dir, manifest, port):
+    def start(self, build_id, dir, manifest, port, legacy=None):
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                              start_new_session=True)
         return launcher.DemoProcess(build_id, port, p, dir, manifest.kind)

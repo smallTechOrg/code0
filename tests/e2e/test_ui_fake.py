@@ -46,6 +46,7 @@ from e2e_support import (
     prepare_database,
     read_events,
     read_worker_probe,
+    seed_iterate_parent,
     start_fake_github,
     start_server,
     stop_server,
@@ -276,7 +277,7 @@ def test_editor_walk_idea_to_demo(server, context):
     page.get_by_test_id("copy-demo-link").click()
     expect(page.get_by_test_id("copy-demo-link")).to_have_text("Copy link")
     fallback = page.get_by_test_id("copy-demo-url")
-    expect(fallback).to_have_value(f"{base}/apps/{build_id}/")
+    expect(fallback).to_have_value(f"{server.demos_url}/apps/{build_id}/")  # Phase 5: the absolute demos URL
     expect(fallback).to_be_focused()
     expect(page.get_by_test_id("copy-demo-fallback")).to_contain_text("Copy it from here")
     assert fallback.evaluate("n => n.readOnly && n.selectionEnd - n.selectionStart === n.value.length")
@@ -305,7 +306,7 @@ def test_editor_walk_idea_to_demo(server, context):
     assert STUB_CHIP not in page.content()
 
     link = page.get_by_test_id("demo-link")
-    expect(link).to_have_attribute("href", f"/apps/{build_id}/")
+    expect(link).to_have_attribute("href", f"{server.demos_url}/apps/{build_id}/")  # Phase 5: demos origin
     with context.expect_page() as popup:
         link.click()
     demo = popup.value
@@ -316,7 +317,7 @@ def test_editor_walk_idea_to_demo(server, context):
     row = page.locator(f'[data-testid="build-row"][data-id="{build_id}"]')
     expect(row.get_by_test_id("build-row-status")).to_have_text("Demo ready")
     expect(row).to_contain_text("RoomBook")
-    expect(row.get_by_test_id("row-demo-link")).to_have_attribute("href", f"/apps/{build_id}/")
+    expect(row.get_by_test_id("row-demo-link")).to_have_attribute("href", f"{server.demos_url}/apps/{build_id}/")
 
 
 # ---- viewer ----------------------------------------------------------------------------------------
@@ -1123,6 +1124,62 @@ def test_home_patches_rows_in_place_and_announces_changes(server, browser, polly
         page.context.close()
 
 
+# ---- Phase 5 (5B, B1 regression): a demo page can never act with the visitor's code0 session --------
+
+
+def test_spy_demo_cannot_use_the_code0_session(server, context, api_factory, tmp_path):
+    """A signed-in visitor opens the ``mvp_spy`` demo through its BuildSummary ``demo_url``: the page
+    runs on the demos origin, its credentialed fetch of code0's ``/api/me`` fails (the origin guard
+    refuses it, and CORS hides the answer), its same-origin ``/api/me`` is the demos app's 404, and the
+    document carries the sandbox CSP."""
+    from urllib.parse import urlsplit
+
+    email = "spy-visitor@smalltech.in"
+    page = context.new_page()
+    dev_login(page, server.url, "editor", email, "Visitor")
+    seeded = seed_iterate_parent(db_url(DB_NAME), server.data_dir, email, tmp_path / "spy",
+                                 fixture="mvp_spy", title="Spy MVP", idea="a page that spies")
+    build_id = seeded["build_id"]
+    api = api_factory(server.url, email, "editor", "Visitor")
+    demo_url = api.get(f"/api/builds/{build_id}").json()["demo_url"]
+    assert demo_url == f"{server.demos_url}/apps/{build_id}/"
+    code0_origin = server.url
+    assert urlsplit(demo_url).netloc != urlsplit(code0_origin).netloc
+
+    # the build page's "Open demo" points at the demos origin
+    page.goto(f"{server.url}/b/{build_id}")
+    expect(page.get_by_test_id("demo-link")).to_have_attribute("href", demo_url)
+
+    # open the demo (same browser context: the code0 session cookie is in the jar)
+    assert any(c["name"] == "code0_session" for c in context.cookies())
+    demo = context.new_page()
+    target = f"{demo_url}?code0={code0_origin}"
+    # navigate ONCE: the first answer may be the "Starting demo…" page, which refreshes itself
+    # (Refresh header + meta refresh) until the MVP is up — a second goto would collide with that
+    # refresh ("navigation interrupted by another navigation"). Wait for the MVP, then reload it to
+    # read the MVP response's own headers.
+    demo.goto(target)
+    expect(demo.get_by_text("Spy MVP")).to_be_visible(timeout=180_000)
+    response = demo.reload()
+    assert response is not None and response.status == 200, demo.content()[:500]
+    assert urlsplit(demo.url).netloc == urlsplit(server.demos_url).netloc, demo.url
+    csp = response.headers.get("content-security-policy", "")
+    assert "sandbox" in csp and "allow-scripts" in csp, csp
+
+    expect(demo.get_by_test_id("spy-origin")).to_have_text(server.demos_url)
+    assert demo.evaluate("location.origin") != code0_origin
+    expect(demo.get_by_test_id("spy-cross")).not_to_have_text("pending", timeout=30_000)
+    expect(demo.get_by_test_id("spy-same")).not_to_have_text("pending", timeout=30_000)
+    cross = demo.get_by_test_id("spy-cross").inner_text()
+    assert cross.startswith("failed:"), cross              # no readable answer at all
+    assert "csrf_token" not in demo.content() and api.me["csrf_token"] not in demo.content()
+    expect(demo.get_by_test_id("spy-same")).to_have_text("status 404")
+    # the request did reach code0 and the origin guard refused it
+    wait_for(lambda: "origin_refused" in server.log_text(), timeout=10, what="origin_refused log line")
+    demo.close()
+    page.close()
+
+
 # ---- Phase 3 gate step 3: away mode + recovery (own server: CODE0_NOTIFIER=zer0 → fake endpoint) ------
 
 PORT_P3 = 8014
@@ -1251,7 +1308,7 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
         f"Saved version {sha[:7]} — grocery list MVP. Later work is missing from it.")
     link = partial.get_by_test_id("partial-demo-link")
     expect(link).to_have_text("Open partial demo")
-    expect(link).to_have_attribute("href", f"/apps/{b2}/")
+    expect(link).to_have_attribute("href", f"{server3.demos_url}/apps/{b2}/")
     with context.expect_page() as popup:
         link.click()
     demo = popup.value
@@ -1273,7 +1330,7 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
     home = context.new_page()
     home.goto(base + "/")
     row = home.locator(f'[data-testid="build-row"][data-id="{b2}"]')
-    expect(row.get_by_test_id("row-partial-demo")).to_have_attribute("href", f"/apps/{b2}/")
+    expect(row.get_by_test_id("row-partial-demo")).to_have_attribute("href", f"{server3.demos_url}/apps/{b2}/")
     home.close()
 
     # ---- a viewer: sees the failure + partial demo, no retry / notify / answer controls --------
@@ -1330,7 +1387,7 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
 
     final = api.get(f"/api/builds/{b2}").json()
     assert final["status"] == "succeeded" and final["retry_count"] == 1 and final["can_retry"] is False
-    assert final["partial_demo"] is None and final["demo_url"] == f"/apps/{b2}/"
+    assert final["partial_demo"] is None and final["demo_url"] == f"{server3.demos_url}/apps/{b2}/"
     link = page.get_by_test_id("demo-link")
     with context.expect_page() as popup:
         link.click()
@@ -1482,7 +1539,7 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     expect(timeline_item(page, "demo_ready", "Demo ready")).to_be_attached(timeout=240_000)
     expect(page.get_by_test_id("build-status")).to_have_text("Demo ready", timeout=30_000)
     demo_link = page.get_by_test_id("demo-link")
-    expect(demo_link).to_have_attribute("href", f"/apps/{rev2}/")
+    expect(demo_link).to_have_attribute("href", f"{server4.demos_url}/apps/{rev2}/")
     with context.expect_page() as popup:
         demo_link.click()
     expect(popup.value.get_by_text("Fixture FastAPI MVP says hello")).to_be_visible(timeout=120_000)

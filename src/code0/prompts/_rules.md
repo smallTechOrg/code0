@@ -21,5 +21,7 @@ SERVED UNDER A BASE PATH (mandatory)
 RUN MANIFEST (mandatory) — commit `code0.json` at the repo root:
   {"version": 1, "kind": "asgi" | "wsgi", "app": "<module>:<attribute>", "health_path": "/"}
   code0 runs `uv sync --frozen` then starts the app itself; do not rely on any other start script.
+  uvicorn (asgi) or gunicorn (wsgi) must be a regular dependency in pyproject.toml/uv.lock — code0 starts
+  it with `uv run --frozen --no-sync`.
   health_path is relative to the base path and must return HTTP 200 without login.
   No other keys in code0.json. pyproject.toml and uv.lock must be regular committed files (no symlinks).

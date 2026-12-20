@@ -35,7 +35,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, exists, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from code0 import events, prompts, questions
@@ -646,13 +646,86 @@ def expire_overdue(now: datetime | None = None) -> list[str]:
     return done
 
 
-def builds_needing_round(now: datetime | None = None) -> list[str]:
+def actionable_query(now: datetime, limit: int | None = 20):
+    """Phase 5 (M2): the builds in ``intake`` that need a round, as ONE ``SELECT`` — the SQL form of
+    ``next_action(...) == "round"`` (which stays the reference; tests/unit/intake/test_actionable_sql.py
+    checks they agree), plus the M1 lease: a build whose ``intake_lease_until`` is still in the future
+    has a round running somewhere. Builds waiting on a person or showing an error card cost nothing."""
+    qc = QuestionCard
+    intake_card = and_(qc.build_id == Build.id, qc.source == CardSource.intake.value)
+    pending = exists().where(intake_card, qc.status == CardStatus.pending.value)
+    any_error = exists().where(intake_card, qc.status == CardStatus.error.value)
+    # ``is_limit_card``: the marker's part before the first ':' is exactly ``usage_limit``
+    limit_due = exists().where(
+        intake_card, qc.status == CardStatus.error.value,
+        or_(qc.context == LIMIT_MARKER, qc.context.startswith(LIMIT_MARKER + ":", autoescape=True)),
+        qc.deadline_at <= now)
+    any_card = exists().where(intake_card)
+    unconsumed = exists().where(
+        intake_card, qc.status.in_([CardStatus.answered.value, CardStatus.assumed.value]),
+        qc.consumed_at.is_(None))
+    stmt = (select(Build.id).where(
+        Build.status == BuildStatus.intake.value,
+        or_(Build.intake_lease_until.is_(None), Build.intake_lease_until < now),
+        ~pending,
+        or_(limit_due, and_(~any_error, or_(~any_card, unconsumed))),
+    ).order_by(Build.created_at, Build.id))
+    return stmt.limit(limit) if limit is not None else stmt
+
+
+def builds_needing_round(now: datetime | None = None, limit: int = 20) -> list[str]:
+    """Ids of the builds in ``intake`` that need their next round now (oldest first, at most
+    ``limit``) — one statement however many builds wait on people (Phase 5, M2)."""
     now = now or utcnow()
     with session_scope() as s:
-        builds = list(s.execute(select(Build.id).where(
-            Build.status == BuildStatus.intake.value).order_by(Build.created_at)).scalars())
-        out = []
-        for bid in builds:
-            if next_action(intake_cards(s, bid), now) == "round":
-                out.append(bid)
-        return out
+        return list(s.execute(actionable_query(now, limit)).scalars())
+
+
+# ---- idle intakes (Phase 5, M2) -------------------------------------------------------------------------
+
+
+def idle_title(days: float) -> str:
+    n = int(days) if float(days).is_integer() else days
+    return f"Cancelled — nobody continued the intake for {n} day{'' if n == 1 else 's'}"
+
+
+def _idle_query(cutoff: datetime):
+    """Builds in ``intake`` whose last activity — the latest of ``builds.updated_at`` and their intake
+    cards' ``created_at`` / ``answered_at`` — is older than ``cutoff``."""
+    qc = QuestionCard
+    recent_card = exists().where(
+        qc.build_id == Build.id, qc.source == CardSource.intake.value,
+        or_(qc.created_at >= cutoff, and_(qc.answered_at.is_not(None), qc.answered_at >= cutoff)))
+    return select(Build.id).where(Build.status == BuildStatus.intake.value,
+                                  Build.updated_at < cutoff, ~recent_card)
+
+
+def cancel_idle(now: datetime | None = None) -> list[str]:
+    """Cancel every intake untouched for ``CODE0_INTAKE_IDLE_DAYS`` (status ``cancelled``, title
+    "Cancelled — nobody continued the intake for N days", pending cards cancelled). Error-card intakes
+    leave this way too. Each build is re-checked under its row lock (an answer racing the cancel wins).
+    Returns the cancelled ids."""
+    now = now or utcnow()
+    days = get_settings().intake_idle_days
+    cutoff = now - timedelta(days=days)
+    with session_scope() as s:
+        ids = list(s.execute(_idle_query(cutoff).order_by(Build.created_at)).scalars())
+    done: list[str] = []
+    title = idle_title(days)
+    for build_id in ids:
+        with session_scope() as s:
+            build = queue.lock_build(s, build_id)
+            if build is None or build.status != BuildStatus.intake:
+                continue
+            if s.execute(_idle_query(cutoff).where(Build.id == build_id)).first() is None:
+                continue   # touched since the first read
+            build.finished_at = now
+            queue.retire_token(build)
+            questions.cancel_pending(s, build_id)
+            queue.set_status(s, build, BuildStatus.cancelled, title, reason="idle",
+                             idle_days=days)
+            events.append(s, build_id, EventKind.cancelled, title, {"by": None, "reason": "idle"})
+            done.append(build_id)
+    if done:
+        log.info("intake_idle_cancelled", extra={"count": len(done), "idle_days": days})
+    return done

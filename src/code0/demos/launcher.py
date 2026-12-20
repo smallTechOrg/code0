@@ -6,6 +6,12 @@ the user's git config disabled and object fsck on, rejects symlinks that escape 
 ``code0.json`` and runs ``uv sync --frozen`` into ``dest/.venv`` (the shared uv cache keeps repeat
 installs fast). ``start`` launches the MVP in its own process group with a scrubbed env.
 
+Phase 5 (M6): the server (uvicorn for asgi, gunicorn for wsgi) comes from the MVP's own lockfile —
+``uv run --frozen --no-sync <server> …``, nothing fetched from PyPI at start. ``server_in_lock`` decides;
+an MVP built before Phase 5 without it (only those: the worker's manifest check refuses new ones) gets
+the pinned ``--with uvicorn==LEGACY_UVICORN`` / ``gunicorn==LEGACY_GUNICORN`` fallback and a
+``demo action=legacy_server`` log line.
+
 Path handling (verified by the fixture tests, see spec/architecture.md): uvicorn ``--root-path``
 prefixes the root path onto every request path itself, so ASGI upstreams receive the path WITHOUT
 ``/apps/<id>``; gunicorn with ``SCRIPT_NAME`` requires the FULL path. ``upstream_path`` is the one
@@ -25,6 +31,7 @@ import signal
 import socket
 import subprocess
 import time
+import tomllib
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +49,13 @@ log = get_logger("code0.demos")
 BUILD_ID_RE = re.compile(r"^b_[a-z2-7]{10}$")
 INSTALL_TIMEOUT_S = 600
 GIT_TIMEOUT_S = 120
+# Pinned servers for pre-Phase-5 MVPs whose uv.lock has none (M6). Exact versions, never a range:
+# uvicorn = the version in code0's own uv.lock at 5C; gunicorn (not a code0 dependency) = the version the
+# old ``gunicorn>=22`` launch resolved to at 5C (the one tests/fixtures/mvp_flask now locks).
+LEGACY_UVICORN = "0.55.0"
+LEGACY_GUNICORN = "27.0.1"
+SERVER_FOR_KIND = {"asgi": "uvicorn", "wsgi": "gunicorn"}
+LOCK_MAX_BYTES = 4 * 1024 * 1024   # a bigger uv.lock counts as "no server in the lock" (never parsed)
 _ABS_URL_RE = re.compile(r"""(?:href|src|action)\s*=\s*["'](/[^"'/][^"']*|/)["']""", re.I)
 
 
@@ -185,13 +199,93 @@ def demo_env(build_id: str, dir: Path, port: int, kind: str) -> dict[str, str]:
     return env
 
 
-def launch_argv(build_id: str, manifest: Manifest, port: int) -> list[str]:
-    uv = uv_argv()
+def _dep_entries(value) -> list[dict]:
+    return [d for d in value if isinstance(d, dict) and isinstance(d.get("name"), str)] \
+        if isinstance(value, list) else []
+
+
+def _default_closure(packages: list) -> set[str]:
+    """Names of every package ``uv sync --frozen`` installs by default: walked from the root project
+    (``source = { editable|virtual = "." }``) through ``dependencies`` only — never the root's
+    ``optional-dependencies`` (extras) or ``dev-dependencies`` (groups). A dependency entry that asks
+    for extras (``{ name = "x", extra = ["standard"] }``) also pulls in x's
+    ``optional-dependencies`` of those extras (uv installs them)."""
+    by_name: dict[str, list[dict]] = {}
+    roots: list[dict] = []
+    for p in packages:
+        if not isinstance(p, dict) or not isinstance(p.get("name"), str):
+            continue
+        by_name.setdefault(p["name"], []).append(p)
+        src = p.get("source")
+        if isinstance(src, dict) and (src.get("editable") == "." or src.get("virtual") == "."):
+            roots.append(p)
+    seen: set[str] = set()
+    seen_extras: set[tuple[str, str]] = set()
+    todo: list[dict] = []
+    for root in roots:
+        seen.add(root["name"])
+        todo += _dep_entries(root.get("dependencies"))
+    while todo:
+        dep = todo.pop()
+        name = dep["name"]
+        extras = dep.get("extra") if isinstance(dep.get("extra"), list) else []
+        if name not in seen:
+            seen.add(name)
+            for p in by_name.get(name, []):
+                todo += _dep_entries(p.get("dependencies"))
+        for extra in extras:
+            if not isinstance(extra, str) or (name, extra) in seen_extras:
+                continue
+            seen_extras.add((name, extra))
+            for p in by_name.get(name, []):
+                optional = p.get("optional-dependencies")
+                if isinstance(optional, dict):
+                    todo += _dep_entries(optional.get(extra))
+    return seen
+
+
+def server_in_lock(dir: Path, kind: str) -> bool:
+    """True when ``dir/uv.lock`` installs uvicorn (asgi) / gunicorn (wsgi) by default: the server is
+    reachable from the root project's regular ``dependencies`` (directly or transitively), not only
+    through an extra or a dependency group, which ``uv sync --frozen`` would leave out. A missing,
+    symlinked, unreadable or malformed lock, one without a root project, or one over
+    ``LOCK_MAX_BYTES`` (not parsed at all) → False.
+
+    Blocking (file read + TOML parse): call it from a worker thread — the demo manager runs it on its
+    own executor, never on the event loop."""
+    server = SERVER_FOR_KIND.get(kind)
+    lock = Path(dir) / "uv.lock"
+    if server is None or lock.is_symlink() or not lock.is_file():
+        return False
+    try:
+        with open(lock, "rb") as f:
+            raw = f.read(LOCK_MAX_BYTES + 1)
+        if len(raw) > LOCK_MAX_BYTES:
+            return False
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+    packages = data.get("package")
+    if not isinstance(packages, list):
+        return False
+    return server in _default_closure(packages)
+
+
+def legacy_server(kind: str) -> str:
+    """The pinned requirement a legacy MVP is started with (``uvicorn==…`` / ``gunicorn==…``)."""
+    return f"uvicorn=={LEGACY_UVICORN}" if kind == "asgi" else f"gunicorn=={LEGACY_GUNICORN}"
+
+
+def launch_argv(build_id: str, manifest: Manifest, port: int, legacy: bool = False) -> list[str]:
+    """``uv run --frozen --no-sync <server> …`` with the server from the MVP's lock; ``legacy`` (no
+    server in the lock, pre-Phase-5 MVPs only) adds ``--with <server>==<pinned>``."""
+    run = uv_argv() + ["run", "--frozen", "--no-sync"]
+    if legacy:
+        run += ["--with", legacy_server(manifest.kind)]
     if manifest.kind == "asgi":
-        return uv + ["run", "--frozen", "--with", "uvicorn>=0.30", "uvicorn", manifest.app,
-                     "--host", "127.0.0.1", "--port", str(port), "--root-path", base_path(build_id)]
-    return uv + ["run", "--frozen", "--with", "gunicorn>=22", "gunicorn", manifest.app,
-                 "--bind", f"127.0.0.1:{port}", "--access-logfile", "-"]
+        return run + ["uvicorn", manifest.app, "--host", "127.0.0.1", "--port", str(port),
+                      "--root-path", base_path(build_id)]
+    return run + ["gunicorn", manifest.app, "--bind", f"127.0.0.1:{port}", "--access-logfile", "-"]
 
 
 def _tail_text(text: str, lines: int = 20) -> str:
@@ -329,10 +423,21 @@ def prepare(build_id: str, storage: Storage, dest: Path, ref: str | None = None)
 # ---- process lifecycle --------------------------------------------------------------------------
 
 
-def start(build_id: str, dir: Path, manifest: Manifest, port: int) -> DemoProcess:
+def start(build_id: str, dir: Path, manifest: Manifest, port: int,
+          legacy: bool | None = None) -> DemoProcess:
+    """Spawn the MVP. ``legacy`` = no server in the lock (``not server_in_lock(dir, kind)``): the demo
+    manager decides it off the event loop and passes it in; ``None`` (the worker's ``verify_snapshot``,
+    already in a thread) decides it here — the same rule, so verified = served."""
     dir = Path(dir)
     (dir / "data").mkdir(parents=True, exist_ok=True)
-    argv = launch_argv(build_id, manifest, port)
+    if legacy is None:
+        legacy = not server_in_lock(dir, manifest.kind)
+    if legacy:
+        log.info("demo", extra={"build_id": build_id, "action": "legacy_server", "port": port, "ms": 0,
+                                "server": legacy_server(manifest.kind)})
+        argv = launch_argv(build_id, manifest, port, True)
+    else:
+        argv = launch_argv(build_id, manifest, port)
     with open(log_path(dir), "ab") as logf:
         logf.write(f"$ {shlex.join(argv)}\n".encode())
         logf.flush()

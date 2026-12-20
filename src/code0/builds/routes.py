@@ -51,6 +51,7 @@ from code0.db.models import (
     utcnow,
 )
 from code0.demos import partial
+from code0.demos import urls as demo_urls
 from code0.errors import AppError
 from code0.logging import get_logger
 from code0.storage import StorageError, bundle_key, get_storage
@@ -121,7 +122,8 @@ def summary_dict(build: Build, creator: User | None, position: int | None,
         "started_at": _iso(build.started_at), "finished_at": _iso(build.finished_at),
         "paused_seconds": build.paused_seconds or 0, "paused_until": _iso(build.paused_until),
         "queue_position": position, "needs_you": needs_you,
-        "demo_url": f"/apps/{build.id}/" if build.demo_status == DemoStatus.ready else None,
+        # Phase 5: absolute on the demos origin (demos/urls.py)
+        "demo_url": demo_urls.demo_url(build.id) if build.demo_status == DemoStatus.ready else None,
         # Phase 3
         "notify": bool(build.notify), "retry_count": build.retry_count or 0,
         "partial_demo_url": (partial_demo or {}).get("url"),
