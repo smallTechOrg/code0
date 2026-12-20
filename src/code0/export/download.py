@@ -32,11 +32,12 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from code0.builds import code
 from code0.config import Settings, get_settings
 from code0.db.models import Build
 from code0.errors import AppError
 from code0.logging import get_logger
-from code0.storage import StorageError, bundle_key
+from code0.storage import StorageError
 
 from .service import git_env, run_git, slugify
 
@@ -135,7 +136,9 @@ def prepare(build: Build, storage, settings: Settings | None = None) -> Prepared
         work.mkdir(parents=True)
         bundle = work / "repo.bundle"
         try:
-            found = build.status != "intake" and storage.get_file(bundle_key(build.id), bundle)
+            # 5H (H2): the build's code key — its repo.bundle, else a revision's base.bundle
+            key = None if build.status == "intake" else code.code_key(None, build, storage)
+            found = key is not None and storage.get_file(key, bundle)
         except (StorageError, OSError):
             log.error("download_bundle_fetch_failed", extra={"build_id": build.id}, exc_info=True)
             raise AppError("unavailable", STORAGE_DOWN, status=503) from None

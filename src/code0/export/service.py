@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
+from code0.builds import code
 from code0.config import Settings, get_settings
 from code0.db.engine import session_scope
 from code0.db.models import (
@@ -57,7 +58,7 @@ from code0.db.models import (
 )
 from code0.errors import AppError
 from code0.logging import get_logger
-from code0.storage import StorageError, bundle_key, get_storage
+from code0.storage import StorageError, get_storage
 
 from .github import GitHubClient, GitHubError, HttpGitHubClient, git_config_env, git_config_pairs
 
@@ -181,7 +182,7 @@ def start_export(session: Session, build: Build, user_id: Any, settings: Setting
                        detail={"reason": "newer_pushed", "pushed_revision": newest})
     storage = storage or get_storage()
     try:
-        has_code = storage.exists(bundle_key(build.id))
+        has_code = code.code_key(session, build, storage) is not None   # 5H (H2)
     except (StorageError, OSError):
         log.error("export_bundle_check_failed", extra={"build_id": build.id}, exc_info=True)
         raise AppError("unavailable", STORAGE_DOWN, status=503) from None
@@ -316,7 +317,9 @@ def _export(job: _Job, client: GitHubClient | None, settings: Settings) -> tuple
     try:
         bundle = work / "repo.bundle"
         try:
-            found = get_storage().get_file(bundle_key(job.build_id), bundle)
+            storage = get_storage()
+            key = code.code_key_by_id(job.build_id, storage)   # 5H (H2)
+            found = key is not None and storage.get_file(key, bundle)
         except (StorageError, OSError):
             log.error("export_bundle_fetch_failed", extra={"build_id": job.build_id}, exc_info=True)
             raise ExportFailed(STORAGE_DOWN) from None

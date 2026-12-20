@@ -13,7 +13,9 @@ when the build is not ``failed`` or has used ``CODE0_MAX_RETRIES`` retries, or t
 Claude login (``tenants.service.require_claude_login``, checked before the transition), or (Phase 4)
 another revision of the same lineage (same ``root_build_id``) is not terminal yet ("Another revision of
 this build is still running: <id>" — the same rule and lock as iterate's, so a lineage never has two
-revisions running at once). A raw hint longer than
+revisions running at once), or (Phase 5, L2) the build is not its lineage's latest revision ("Retry the
+latest revision: <id>", ``detail.reason = "not_latest"``; checked under the lineage lock, after "only a
+failed build" and before the retry budget). A raw hint longer than
 ``4 × 2000`` characters is rejected with the same 422 before any cleaning or locking.
 """
 
@@ -29,7 +31,7 @@ from sqlalchemy import func, select
 from code0.auth.routes import require_editor
 from code0.auth.sessions import CurrentUser
 from code0.db.engine import session_scope
-from code0.db.models import TERMINAL_STATUSES, Build
+from code0.db.models import TERMINAL_STATUSES, Build, BuildStatus, BundleKind
 from code0.errors import AppError
 from code0.tenants.service import require_claude_login
 
@@ -40,7 +42,9 @@ router = APIRouter()
 
 def _lineage_busy_conflict(s, build: Build) -> None:
     """409 when another revision of ``build``'s lineage is non-terminal. Takes iterate's lineage
-    advisory lock (``builds.iterate._lock_lineage``) so a concurrent iterate and retry serialise."""
+    advisory lock (``builds.iterate._lock_lineage``) so a concurrent iterate and retry serialise.
+    Phase 5 (L2): then a failed build that is not the lineage's latest revision → 409 ``not_latest``
+    (a non-failed build is left to ``queue.retry``'s "Only a failed build" answer)."""
     root = build.root_build_id or build.id
     s.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"code0.lineage:{root}"))))
     busy = s.execute(
@@ -51,6 +55,13 @@ def _lineage_busy_conflict(s, build: Build) -> None:
     if busy is not None:
         raise AppError("conflict", f"Another revision of this build is still running: {busy}",
                        detail={"reason": "lineage_busy", "running_revision_id": busy})
+    if build.status == BuildStatus.failed:
+        latest = s.execute(
+            select(Build.id).where(Build.root_build_id == root, Build.tenant == build.tenant)
+            .order_by(Build.revision.desc(), Build.created_at.desc()).limit(1)).scalar()
+        if latest is not None and latest != build.id:
+            raise AppError("conflict", f"Retry the latest revision: {latest}",
+                           detail={"reason": "not_latest", "latest_revision_id": latest})
 
 
 class RetryBody(BaseModel):
@@ -73,6 +84,8 @@ def retry_build(build_id: str, body: RetryBody, user: CurrentUser = Depends(requ
         require_claude_login(build.tenant)   # 4C: 409 "No Claude login…" before the transition
         _lineage_busy_conflict(s, build)     # 4E (spec gap from 4D): one running revision per lineage
         queue.retry(s, build, body.hint, user_id=user.user_id, user_name=user.name or user.email)
+        if build.bundle_kind == BundleKind.none:
+            build.bundle_kind = None   # 5H: "no code" was a terminal answer; the retry may make some
         s.flush()
         out = detail_dict(s, build)
     return JSONResponse(out, status_code=202)

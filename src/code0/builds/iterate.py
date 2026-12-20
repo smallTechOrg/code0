@@ -8,7 +8,8 @@ status ``queued`` (no intake: the change request is final). ``create_revision`` 
 - the parent is terminal (``succeeded``/``failed``/``cancelled``) — 409 otherwise;
 - only the lineage's latest revision ("Iterate on the latest revision: <id>") — 409;
 - one non-terminal revision per lineage ("Another revision of this build is still running: <id>") — 409;
-- the parent has a ``repo.bundle`` ("This build has no code to change yet") — 409.
+- the parent has code (``builds.code.code_key``: its ``repo.bundle``, else — Phase 5, H2 — its
+  ``base.bundle``) ("This build has no code to change yet") — 409.
 
 Concurrency: the route locks the parent row (``FOR UPDATE``) and ``create_revision`` takes a
 transaction-scoped advisory lock on the lineage, so concurrent requests are serialised and the loser
@@ -18,8 +19,8 @@ constraint backstops anything that slips past (→ the same 409).
 The new row: ``parent_build_id`` = the parent, ``root_build_id`` set explicitly to the parent's root,
 ``revision`` = parent's + 1, ``change_request`` = ``idea`` = the cleaned request, ``title``/``brief``/
 ``phase1_path``/``assumptions``/``scope``/``answer_timeout_min`` copied from the parent. Then the
-service copies ``builds/<parent>/repo.bundle`` → ``builds/<child>/base.bundle`` (server-side) before
-answering; a failed copy → 503 ``internal`` and the transaction rolls back (no revision row left).
+service copies the parent's code key → ``builds/<child>/base.bundle`` (server-side) before
+answering and sets the child's ``bundle_kind = 'base'``; a failed copy → 503 ``internal`` and the transaction rolls back (no revision row left).
 The dispatcher starts the revision like any queued build; the worker sees ``parent_build_id`` and
 takes the iterate path (``worker/iterate.py``).
 
@@ -47,6 +48,7 @@ from code0.db.models import (
     TERMINAL_STATUSES,
     Build,
     BuildStatus,
+    BundleKind,
     EventKind,
     Origin,
     Stage,
@@ -56,10 +58,10 @@ from code0.db.models import (
 from code0.errors import AppError
 from code0.logging import get_logger
 from code0.storage import StorageError, get_storage
-from code0.storage.base import base_bundle_key, bundle_key
+from code0.storage.base import base_bundle_key
 from code0.worker.iterate import REQUEST_MAX, REQUEST_MIN, REQUEST_RAW_MAX, clean_change_request
 
-from . import queue
+from . import code, queue
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -150,11 +152,11 @@ def create_revision(session: Session, parent: Build, user: User | CurrentUser, r
         raise AppError("conflict", f"Another revision of this build is still running: {busy.id}",
                        detail={"reason": "lineage_busy", "running_revision_id": busy.id})
     try:
-        has_code = storage.exists(bundle_key(parent.id))
+        source_key = code.code_key(session, parent, storage)
     except (StorageError, OSError):
         log.error("iterate_bundle_check_failed", extra={"build_id": parent.id}, exc_info=True)
         raise AppError("internal", COPY_FAILED, status=503) from None
-    if not has_code:
+    if source_key is None:
         raise AppError("conflict", NO_CODE, detail={"reason": "no_code"})
 
     now = utcnow()
@@ -169,7 +171,7 @@ def create_revision(session: Session, parent: Build, user: User | CurrentUser, r
         updated_at=now, answer_timeout_min=parent.answer_timeout_min,
         notify=bool(creator.notify_default) if creator is not None else False,
         parent_build_id=parent.id, root_build_id=root, revision=revision, change_request=request,
-        origin=origin)
+        origin=origin, bundle_kind=BundleKind.base.value)
     try:
         with session.begin_nested():   # (begin_nested flushes pending objects first: add inside it)
             session.add(child)
@@ -184,7 +186,7 @@ def create_revision(session: Session, parent: Build, user: User | CurrentUser, r
                    "revision": revision, "parent_build_id": parent.id})
     child.notify_cursor = child.last_seq or 0
     try:
-        copied = copy_bundle(storage, bundle_key(parent.id), base_bundle_key(child.id))
+        copied = copy_bundle(storage, source_key, base_bundle_key(child.id))
     except (StorageError, OSError):
         log.error("iterate_copy_failed", extra={"build_id": child.id, "parent": parent.id},
                   exc_info=True)

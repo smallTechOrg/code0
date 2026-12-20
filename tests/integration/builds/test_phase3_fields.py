@@ -119,7 +119,11 @@ async def test_partial_demo_fields_come_from_demos_partial_describe(client, sign
         seen.append(build.id)
         return {"url": f"/apps/{build.id}/", "sha": "abc1234", "subject": "phase 1 list page"}
 
+    def fake_describe_from(build: Build, gated):   # 5H (M7): GET /api/builds batches gated commits
+        return fake_describe(None, build)
+
     monkeypatch.setattr(partial, "describe", fake_describe)
+    monkeypatch.setattr(partial, "describe_from", fake_describe_from)
     d = await _detail(client, v, b.id)
     assert d["partial_demo"] == {"url": f"/apps/{b.id}/", "sha": "abc1234",
                                  "subject": "phase 1 list page"}

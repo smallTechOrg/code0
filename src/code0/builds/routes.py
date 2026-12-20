@@ -54,9 +54,9 @@ from code0.demos import partial
 from code0.demos import urls as demo_urls
 from code0.errors import AppError
 from code0.logging import get_logger
-from code0.storage import StorageError, bundle_key, get_storage
+from code0.storage import StorageError, get_storage
 
-from . import internal_routes, queue, timers
+from . import code, internal_routes, queue, timers
 from .runner import get_runner
 
 log = get_logger("code0.builds")
@@ -162,13 +162,14 @@ def export_dict(row: Export) -> dict[str, Any]:
             "created_at": _iso(row.created_at)}
 
 
-def has_bundle(build: Build) -> bool:
-    """The build has a ``repo.bundle`` (code to download / iterate on). A storage error reads as no
-    bundle (logged): the detail page must still render."""
+def has_bundle(build: Build, s=None) -> bool:
+    """The build has code to download / iterate on (Phase 5, H2: ``builds.code.code_key`` — its
+    ``repo.bundle``, else a revision's ``base.bundle``; no storage call once ``bundle_kind`` is known).
+    A storage error reads as no code (logged): the detail page must still render."""
     if build.status == BuildStatus.intake:
         return False  # no worker has run yet
     try:
-        return get_storage().exists(bundle_key(build.id))
+        return code.code_key(s, build, get_storage()) is not None
     except (StorageError, OSError):
         log.warning("bundle_check_failed", extra={"build_id": build.id}, exc_info=True)
         return False
@@ -177,7 +178,7 @@ def has_bundle(build: Build) -> bool:
 def phase4_detail(s, build: Build, settings: Settings | None = None) -> dict[str, Any]:
     """The BuildDetail fields Phase 4 adds (spec/api.md → Builds → "Phase 4 additions").
 
-    ``can_iterate`` covers the build-state rules of spec/agent.md §4.8 (terminal, a ``repo.bundle``,
+    ``can_iterate`` covers the build-state rules of spec/agent.md §4.8 (terminal, code (``code_key``),
     the lineage's latest revision, no other revision of the lineage still running); the role and the
     tenant's Claude login are checked by ``POST /api/builds/{id}/iterate`` itself (4C/4D)."""
     settings = settings or get_settings()
@@ -194,7 +195,7 @@ def phase4_detail(s, build: Build, settings: Settings | None = None) -> dict[str
                         "created_at": _iso(build.created_at), "created_by": {"name": ""}})
     latest_id = lineage[-1]["id"]
     lineage_busy = any(b.status not in TERMINAL_STATUSES for b, _ in rows if b.id != build.id)
-    bundle = has_bundle(build)
+    bundle = has_bundle(build, s)
     exports = s.execute(select(Export).where(Export.root_build_id == root)
                         .order_by(Export.created_at.desc(), Export.id.desc())
                         .limit(EXPORTS_IN_DETAIL)).scalars()
@@ -275,8 +276,10 @@ def list_builds(status: str | None = None, limit: int = Query(50, ge=1, le=200),
             QuestionCard.build_id.in_(ids), QuestionCard.status == CardStatus.pending.value)
         ).scalars()) if ids else set()
         positions = queue.queue_positions(s, user.tenant)
+        # 5H (M7): one events query for every partial-eligible row (not one per row)
+        gated = partial.gated_commits(s, [b.id for b, _ in rows if partial.partial_eligible(b)])
         return {"builds": [summary_dict(b, u, positions.get(b.id), b.id in pending,
-                                        partial.describe(s, b))
+                                        partial.describe_from(b, gated.get(b.id)))
                            for b, u in rows]}
 
 

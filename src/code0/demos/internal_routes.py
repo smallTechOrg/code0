@@ -87,9 +87,14 @@ def db_demo_ref(build_id: str) -> Ref:
         return False if build is None else partial.demo_ref(s, build)
 
 
-def code_key(build_id: str) -> str:
-    """The storage key of the build's code (for any demoable build: ``repo.bundle``)."""
-    return bundle_key(build_id)
+def code_key(build_id: str, storage=None) -> str:
+    """The storage key of the build's code (5H: ``builds.code.code_key`` — no storage call once
+    ``bundle_kind`` is known). A demoable build has a commit, so this is its ``repo.bundle``; an
+    unknown answer falls back to that key (the grant then just finds nothing)."""
+    from code0.builds import code
+    from code0.storage import get_storage
+
+    return code.code_key_by_id(build_id, storage or get_storage()) or bundle_key(build_id)
 
 
 def _grant(build_id: str, base_url: str) -> dict:
@@ -99,7 +104,7 @@ def _grant(build_id: str, base_url: str) -> dict:
     from code0.storage.local import LocalBucket
 
     storage = get_storage()
-    key = code_key(build_id)
+    key = code_key(build_id, storage)
     if isinstance(storage, LocalBucket):
         g = storage.grant(key, "GET", ttl_s=BUNDLE_TTL_S, base_url=base_url)
     else:

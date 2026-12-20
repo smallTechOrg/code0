@@ -11,9 +11,13 @@ made while the checks were passing ("gated commit") at ``/apps/<id>/``.
   ``(build_id, seq)``): a commit is gated iff the previous relevant event (``gate_pass``/``gate_fail``/
   ``commit`` with a sha) is a ``gate_pass``. ``tests/integration/demos/test_partial_demo.py`` checks the
   query against the pure walk on the whole rule table.
-- ``describe()`` is called for every row of ``GET /api/builds`` and inside the notify outbox's
-  transaction, so it runs no query at all unless the build is in a partial-demo status, and then
-  exactly one. No bundle reads, no git: whether the commit really is in the bundle and boots is proven
+- ``gated_commits(session, build_ids)`` (Phase 5, M7) reads the relevant events of all the given
+  builds in ONE query (``build_id IN (…)``, ordered by ``build_id, seq``) and runs the pure walk per
+  build. ``GET /api/builds`` calls it once for the page's partial-eligible builds and serialises each
+  row with ``describe_from``.
+- ``describe()`` is called inside the notify outbox's transaction and by BuildDetail, so it runs no
+  query at all unless the build is in a partial-demo status, and then exactly one (a one-build
+  ``gated_commits``). No bundle reads, no git: whether the commit really is in the bundle and boots is proven
   on demand by ``launcher.prepare(ref=…)`` (spec: "No eager verification").
 - ``demo_ref()`` is asked by the demo manager before (re)starting a demo and to notice a ref change.
 """
@@ -106,6 +110,38 @@ def gated_commit(session: Session, build_id: str) -> GatedCommit | None:
     return GatedCommit(sha=row.sha, subject=subject_of(row.title, row.subject), seq=row.seq)
 
 
+def gated_commits(session: Session, build_ids: Sequence[str]) -> dict[str, GatedCommit | None]:
+    """``last_gated_commit`` of each build in ``build_ids`` — one query for all of them."""
+    ids = list(dict.fromkeys(build_ids))
+    out: dict[str, GatedCommit | None] = dict.fromkeys(ids)
+    if not ids:
+        return out
+    if len(ids) == 1:   # one build (``describe``): the same rule as its indexed single-build query
+        return {ids[0]: gated_commit(session, ids[0])}
+    rows = session.execute(
+        select(Event.build_id, Event.seq, Event.kind, Event.title,
+               Event.detail["sha"].label("sha"), Event.detail["subject"].label("subject"))
+        .where(Event.build_id.in_(ids),
+               Event.kind.in_([EventKind.gate_pass.value, EventKind.gate_fail.value,
+                               EventKind.commit.value]))
+        .order_by(Event.build_id, Event.seq)).all()
+    per_build: dict[str, list[_Ev]] = {}
+    for r in rows:
+        per_build.setdefault(r.build_id, []).append(
+            _Ev(seq=r.seq, kind=r.kind, title=r.title, detail={"sha": r.sha, "subject": r.subject}))
+    for bid, evs in per_build.items():
+        out[bid] = last_gated_commit(evs)
+    return out
+
+
+@dataclass(frozen=True)
+class _Ev:
+    seq: int
+    kind: str
+    title: str | None
+    detail: dict
+
+
 def partial_eligible(build: Build) -> bool:
     """A partial demo may be served: ``failed``, or retrying (``retry_count`` > 0, not terminal),
     and ``demo_status`` ≠ ``ready``."""
@@ -128,8 +164,12 @@ def describe(session: Session, build: Build) -> dict | None:
     unless ``partial_eligible``, then one indexed query."""
     if not partial_eligible(build):
         return None
-    gated = gated_commit(session, build.id)
-    if gated is None:
+    return describe_from(build, gated_commits(session, [build.id]).get(build.id))
+
+
+def describe_from(build: Build, gated: GatedCommit | None) -> dict | None:
+    """``describe`` given the build's gated commit (from a batched ``gated_commits``)."""
+    if gated is None or not partial_eligible(build):
         return None
     return {"url": demo_url(build.id), "sha": gated.sha, "subject": gated.subject}
 
