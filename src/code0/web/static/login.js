@@ -1,4 +1,4 @@
-// Sign-in page: show the Zer0 button / "not configured" text and the dev box from server flags.
+// Landing / sign-in page: show the Zer0 button / "not configured" text and the dev box from server flags.
 (function () {
   "use strict";
   var body = document.body;
@@ -7,8 +7,14 @@
   if (next.charAt(0) !== "/" || next.charAt(1) === "/") next = "/";
   var zer0 = document.getElementById("signin-zer0");
   if (body.dataset.zer0 === "1") {
-    zer0.href = "/auth/zer0/start?next=" + encodeURIComponent(next);
+    // the home page ("/") needs no ?next=; any other safe path rides along
+    var href = next === "/" ? "/auth/zer0/start" : "/auth/zer0/start?next=" + encodeURIComponent(next).replace(/%2F/g, "/");
+    zer0.href = href;
     zer0.hidden = false;
+    document.getElementById("signin-hint").hidden = false;
+    var head = document.getElementById("header-signin");
+    head.href = href;
+    head.hidden = false;
   } else {
     document.getElementById("signin-not-configured").hidden = false;
   }

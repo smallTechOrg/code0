@@ -40,7 +40,11 @@ This starts **two servers in one process**: the UI/API on http://127.0.0.1:8001 
 http://127.0.0.1:8002 (`CODE0_DEMOS_PORT`; `0` = no local demos server). Demo links point at the demos
 origin, never at the UI origin.
 
-Open http://127.0.0.1:8001/ → **Dev sign-in** (pick a role; `editor` can start builds) → type an idea →
+Open http://127.0.0.1:8001/ — signed out you get the public **landing page** (what code0 does, how it
+works, **Sign in with Zer0**; `/login` serves the same page, and deep links such as `/b/<id>` send you to
+`/login?next=…`). The whole app uses one dark theme (no light variant, no theme switch, no web-font
+download). With dev login on, the landing page also shows the **Dev sign-in** box (pick a role; `editor`
+can start builds) → type an idea →
 answer the question cards → watch the build timeline → open the demo at `http://127.0.0.1:8002/apps/<build_id>/`
 (`http://127.0.0.1:8001/apps/<build_id>/` redirects there).
 Health check: http://127.0.0.1:8001/healthz → `{"ok": true, "db": "ok", "claude_bin": true}`.

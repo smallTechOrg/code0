@@ -7,7 +7,7 @@ attributes on ``<body>``: ``/login`` gets two booleans (Zer0 configured, dev log
 gets the server's default answer timeout in minutes (Phase 3: the idea form's "If I'm away, decide for
 me after" select labels that choice "(default)").
 
-Signed-out requests to ``/``, ``/b/{id}`` and ``/settings`` get a 302 to ``/login?next=<path>``.
+Signed-out ``/`` answers the landing page (200, Round 2 R1-L, same page as ``/login``); signed-out ``/b/{id}`` and ``/settings`` get a 302 to ``/login?next=<path>``.
 
 Phase 4 (slice 4G): ``/settings`` (tenant settings: the team's Claude login) is admin-only — a signed-in
 viewer/editor gets a plain 403 HTML page "Only code0 admins can change settings".
@@ -93,7 +93,7 @@ def render_login() -> str:
     settings = get_settings()
     flags = (f'data-zer0="{1 if is_configured(settings) else 0}" '
              f'data-dev="{1 if settings.dev_login_enabled else 0}"')
-    return _page("login.html").replace('data-zer0="0" data-dev="0"', flags, 1)
+    return _page("landing.html").replace('data-zer0="0" data-dev="0"', flags, 1)
 
 
 def answer_timeout_default_label(minutes: float) -> str:
@@ -122,7 +122,7 @@ async def login_page():
 @router.get("/", response_class=HTMLResponse)
 async def home_page(request: Request):
     if not await _signed_in(request):
-        return _to_login("/")
+        return HTMLResponse(render_login(), headers=NO_STORE)    # Round 2 R1: the public landing, no redirect
     return HTMLResponse(render_home(), headers=NO_STORE)
 
 

@@ -27,15 +27,15 @@ def test_asset_version_changes_when_a_static_file_changes(tmp_path, monkeypatch)
     assert pages.asset_version() != first
 
 
-@pytest.mark.parametrize("name", ["index.html", "build.html", "settings.html", "login.html", "forbidden.html",
+@pytest.mark.parametrize("name", ["index.html", "build.html", "settings.html", "landing.html", "forbidden.html",
                                   "notfound.html"])
 def test_every_page_links_versioned_assets_and_has_the_head_basics(name):
     html = pages.render(name)
     links = re.findall(r'(?:src|href)="(/static/[^"]+)"', html)
     assert links, name
     assert all("?v=" + pages.asset_version() in link for link in links), links
-    assert '<meta name="theme-color" content="#3b5bdb">' in html
-    assert '<meta name="color-scheme" content="light">' in html
+    assert '<meta name="theme-color" content="#1c1b18">' in html
+    assert '<meta name="color-scheme" content="dark">' in html
     assert 'rel="icon"' in html
 
 
@@ -50,6 +50,7 @@ def test_error_page_escapes_the_message():
     body = r.body.decode()
     assert r.status_code == 403 and "<img src=x" not in body and "&lt;img src=x" in body
     assert 'data-testid="error-page"' in body
+    assert 'name="color-scheme" content="dark"' in body and 'content="#1c1b18"' in body
 
 
 async def test_static_cache_control_versioned_vs_plain(client):
@@ -87,7 +88,7 @@ async def test_login_page_is_served_with_versioned_assets(client):
     r = await client.get("/login")
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
     assert VERSIONED.search(r.text)
-    assert 'data-testid="skip-link"' in r.text
+    assert 'data-testid="skip-link"' in r.text and 'data-testid="landing"' in r.text
 
 
 async def test_unknown_html_page_is_the_styled_404(client):

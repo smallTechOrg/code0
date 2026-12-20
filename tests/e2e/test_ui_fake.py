@@ -115,7 +115,8 @@ def context(browser):
 
 def dev_login(page: Page, base: str, role: str, email: str, name: str) -> None:
     page.goto(base + "/")
-    expect(page).to_have_url(re.compile(r"/login\?next=%2F|/login\?next=/"))
+    expect(page).to_have_url(base + "/")                       # Round 2 R1: signed-out "/" is the landing
+    expect(page.get_by_test_id("landing")).to_be_visible()
     form = page.get_by_test_id("dev-login-form")
     expect(form).to_be_visible()
     page.get_by_test_id("dev-email").fill(email)
@@ -510,7 +511,8 @@ def test_pages_and_static_over_http(server, api_factory):
 
     with httpx.Client(base_url=server.url, follow_redirects=False) as anon:
         r = anon.get("/")
-        assert r.status_code == 302 and r.headers["location"] == "/login?next=/"
+        assert r.status_code == 200 and 'data-testid="landing"' in r.text   # R1-L: no redirect
+        assert 'data-testid="idea-form"' not in r.text and r.headers["cache-control"] == "no-store"
         assert anon.get("/b/b_x").headers["location"] == "/login?next=/b/b_x"
         login = anon.get("/login")
         assert login.status_code == 200 and 'data-dev="1"' in login.text and 'data-zer0="0"' in login.text
@@ -1035,7 +1037,8 @@ def test_not_found_html_page(server, context, api_factory):
     expect(page.get_by_test_id("not-found-page")).to_contain_text("This page doesn't exist")
     expect(page).to_have_title("Page not found — code0")
     page.get_by_test_id("not-found-home").click()
-    expect(page).to_have_url(re.compile(r"/login\?next="))   # signed out → home sends you to sign in
+    expect(page).to_have_url(server.url + "/")               # signed out → home is the landing page
+    expect(page.get_by_test_id("landing-hero")).to_be_visible()
     api = api_factory(server.url, "nf@smalltech.in", "viewer", "NF")
     r = api.get("/api/nope", headers={"Accept": "text/html"})
     assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
@@ -1070,7 +1073,8 @@ def test_contrast_tokens_and_focus_ring(server, browser, polly):
         ring = page.evaluate("() => { const s = getComputedStyle(document.activeElement); "
                              "return [s.outlineStyle, s.outlineWidth, s.outlineColor, s.outlineOffset]; }")
         assert ring[0] == "solid" and ring[1] == "2px" and ring[3] == "2px", ring
-        assert page.evaluate(_contrast_js(), [ring[2], "rgb(255, 255, 255)"]) >= 3.0, ring
+        page_bg = page.evaluate("() => getComputedStyle(document.documentElement).backgroundColor")
+        assert page.evaluate(_contrast_js(), [ring[2], page_bg]) >= 3.0, (ring, page_bg)
         page.goto(f"{server.url}/b/{run}")
         current = page.locator('[data-testid="stage-phase"]')
         expect(current).to_have_attribute("data-state", "current")

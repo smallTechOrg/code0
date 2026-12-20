@@ -1,27 +1,27 @@
-/* code0 — calm light theme, one accent colour (spec/ui.md → Design system).
+/* code0 — calm dark theme, one accent colour (spec/ui.md → Design system).
    Order: tokens → base → layout → components (button, badge, pill, card, chip, form, disclosure,
    banner) → pages (sign-in, home, build, settings, message pages). Every colour is a token below. */
 
 /* ==== tokens ================================================================================== */
 :root {
-  color-scheme: light;
-  --bg: #f7f7f5; --card: #fff; --ink: #1f2328; --muted: #5c636b; --line: #e3e4e0; --field-line: #8c9196;
-  --soft: #fbfbfa; --white: #fff;
-  --accent: #3b5bdb; --accent-ink: #fff; --accent-bg: #e8edff;
-  --green: #17733f; --green-bg: #e6f4ea;
-  --amber: #8a4f00; --amber-dot: #c27400; --amber-bg: #fff4e0; --amber-line: #f1c57a; --amber-soft: #fffdf7;
-  --red: #b3261e; --red-bg: #fdecea; --red-line: #f0c4bf; --red-soft: #fffafa;
-  --purple: #6b2fa3; --purple-bg: #f3e8fd;
-  --grey-bg: #eef0f2;
-  --tail-bg: #1f2328; --tail-ink: #e6e6e6;
-  --shadow: 0 6px 24px rgba(31, 35, 40, .12);
+  color-scheme: dark;
+  --bg: #1c1b18; --card: #262520; --ink: #f5f1ee; --muted: #b5b3af; --line: #4f4d4a; --field-line: #8f8d89;
+  --soft: #2e2d28; --white: #262520;
+  --accent: #d68a2e; --accent-hover: #e09a45; --accent-ink: #1c1b18; --accent-bg: #3a2e1e;
+  --green: #7bc47f; --green-bg: #1e3324;
+  --amber: #f2b24c; --amber-dot: #e8a33a; --amber-bg: #3a2c14; --amber-line: #7a5a24; --amber-soft: #2a2418;
+  --red: #f28b82; --red-bg: #3b1f1c; --red-line: #7a3a33; --red-soft: #2a1d1b;
+  --purple: #c9a3f0; --purple-bg: #2e2240;
+  --grey-bg: #34332e;
+  --tail-bg: #121110; --tail-ink: #e6e6e6;
+  --shadow: 0 6px 24px rgba(0, 0, 0, .45);
 
   --fs-xs: .75rem; --fs-sm: .875rem; --fs-md: 1rem; --fs-lg: 1.15rem; --fs-xl: 1.5rem;
   --s1: .25rem; --s2: .5rem; --s3: .75rem; --s4: 1rem; --s5: 1.5rem; --s6: 2rem;
   --radius: 10px; --radius-sm: 8px; --radius-pill: 999px;
   --tap: 44px;
 
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: "Montserrat", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-size: var(--fs-md); color: var(--ink); background: var(--bg); line-height: 1.5;
 }
 
@@ -71,7 +71,8 @@ code { font-size: .9em; background: var(--grey-bg); padding: 0 var(--s1); border
   border-radius: var(--radius-sm); border: 1px solid var(--field-line); background: var(--card); color: var(--ink);
   font: inherit; cursor: pointer; text-decoration: none; min-height: var(--tap); white-space: nowrap; }
 .btn:hover:not(:disabled) { border-color: var(--accent); }
-.btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 .btn-danger { color: var(--red); border-color: var(--red-line); }
 .btn-danger:hover:not(:disabled) { border-color: var(--red); }
 .btn-link { border: 0; background: none; color: var(--accent); padding: 0 var(--s2); min-height: var(--tap); }
@@ -174,18 +175,54 @@ fieldset { border: 0; padding: 0; margin: var(--s3) 0; min-width: 0; }
 .filter input:checked + span { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }
 .filter input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-/* ==== page: sign-in =========================================================================== */
-.login-page { display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: var(--s4); }
-.login-card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: var(--s6); width: 100%;
-  max-width: 420px; display: grid; gap: var(--s4); }
-.login-card .logo { font-size: 2rem; margin: 0; }
-.tagline { margin: 0; color: var(--muted); }
+/* ==== page: landing + sign-in (signed-out / and /login) ====================================== */
+.landing { min-height: 100vh; }
+.wrap { max-width: 1200px; margin: 0 auto; padding: 0 max(16px, 4%); }
+.landing-header { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding-top: var(--s3);
+  padding-bottom: var(--s3); }
+.wordmark { display: inline-flex; align-items: center; min-height: var(--tap); font-weight: 700; font-size: 1.5rem;
+  letter-spacing: -.02em; color: var(--ink); text-decoration: none; }
+.wordmark .zero { color: var(--accent); }
+.header-signin { display: inline-flex; align-items: center; min-height: var(--tap); padding: 0 var(--s3); font-weight: 600;
+  color: var(--ink); text-decoration: none; border-radius: 6px; }
+.header-signin:hover { color: var(--accent); }
+.landing h1 { font-size: 40px; font-weight: 700; line-height: 1.1; letter-spacing: -.02em; margin: 0 0 var(--s4); }
+.landing h2 { font-size: 28px; font-weight: 700; line-height: 1.15; letter-spacing: -.02em; margin: 0 0 var(--s5); }
+.landing h3 { font-size: var(--fs-lg); font-weight: 700; margin: 0 0 var(--s2); }
+.eyebrow { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .18em; color: var(--muted);
+  margin: 0 0 var(--s3); }
+.landing-hero { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s6) 48px; padding-block: 24px 40px; align-items: start; }
+.landing-lead { font-size: 17px; line-height: 1.6; color: var(--muted); max-width: 36rem; margin: 0 0 var(--s5); }
+.signin { display: grid; gap: var(--s3); max-width: 26rem; }
+.signin .btn-primary { min-height: 52px; font-size: var(--fs-md); border-radius: 6px; }
+.signin p { margin: 0; }
+.landing-example { background: var(--bg); border: 1px solid var(--line); border-radius: 16px; padding: var(--s5); min-width: 0; }
+.landing-example .eyebrow { margin-bottom: var(--s4); }
+.example-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s3); }
+.example-rows li { display: flex; gap: var(--s3); align-items: baseline; font-size: 15px; line-height: 1.45; font-weight: 500; }
+.example-rows .dot { flex: none; width: .6rem; height: .6rem; border-radius: 50%; background: var(--green); transform: translateY(-1px); }
+.example-rows li:last-child .dot { background: var(--accent); }
+.landing-section { padding-block: 40px; }
+.how-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s4); counter-reset: step; }
+.how-step { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: var(--s5); counter-increment: step; min-width: 0; }
+.how-step::before { content: counter(step); display: block; font-size: 13px; font-weight: 700; letter-spacing: .1em; color: var(--accent); margin-bottom: var(--s2); }
+.how-step p { margin: 0; color: var(--muted); font-size: 15px; line-height: 1.55; }
+.coming-next { border: 1px dashed var(--field-line); border-radius: 16px; padding: var(--s5); max-width: 44rem; }
+.coming-next p { margin: 0; color: var(--muted); line-height: 1.6; }
+.landing-footer { padding-bottom: var(--s6); color: var(--muted); font-size: var(--fs-sm); }
+.landing-footer p { margin: 0; border-top: 1px solid var(--line); padding-top: var(--s5); }
 .dev-box { border: 2px dashed var(--amber); border-radius: var(--radius); padding: var(--s4); display: grid; gap: var(--s2);
   background: var(--amber-soft); }
-.dev-box h2 { color: var(--amber); font-size: var(--fs-sm); letter-spacing: .04em; margin: 0; }
+.landing .dev-box h2 { color: var(--amber); font-size: var(--fs-sm); letter-spacing: .04em; margin: 0; }
 .dev-box label { display: grid; gap: var(--s1); font-size: var(--fs-sm); }
 .error-banner { background: var(--red-bg); color: var(--red); padding: var(--s2) var(--s3); border-radius: var(--radius-sm); margin: 0; }
-@media (max-width: 600px) { .login-card { padding: var(--s5) var(--s4); } }
+@media (min-width: 960px) {
+  .landing h1 { font-size: 56px; }
+  .landing h2 { font-size: 36px; }
+  .landing-hero { grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); padding-block: 56px 64px; }
+  .landing-section { padding-block: 32px; }
+  .how-steps { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 
 /* ==== page: home ============================================================================== */
 .needs-strip { border: 2px solid var(--amber-line); background: var(--amber-soft); }
