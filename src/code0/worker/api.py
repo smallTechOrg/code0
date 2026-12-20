@@ -88,6 +88,7 @@ class WorkerBuild:
     change_request: str | None = None
     lineage_requests: list[dict[str, Any]] = field(default_factory=list)
     answer_timeout_min: float | None = None   # the effective value travels in ClaimConfig
+    after_limit: bool = False   # Phase 5 (H3): this start resumes a build parked by a usage-limit pause
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> WorkerBuild:
@@ -106,7 +107,8 @@ class WorkerBuild:
             if isinstance(retry, dict) else None,
             revision=int(d.get("revision") or 1), parent_build_id=d.get("parent_build_id"),
             change_request=d.get("change_request"),
-            lineage_requests=list(d.get("lineage_requests") or []))
+            lineage_requests=list(d.get("lineage_requests") or []),
+            after_limit=d.get("after_limit") is True)
 
 
 @dataclass

@@ -7,7 +7,7 @@ read its own state — now happens here, in the service, behind ``builds/interna
 are the Phase 1–3 worker's, unchanged in effect.
 
 All functions take an open session and leave the commit to the caller's ``session_scope()``. The build
-passed in is already locked (``queue.lock_build``) by the route for writes.
+passed in is already locked (``lifecycle.lock_build``) by the route for writes.
 
 **Claim (one-time code → bridge token).** ``issue_claim(build)`` at dispatch stores only the SHA-256
 of a fresh 32-byte code (+ 15-min expiry). ``claim(s, build_id, code, execution)`` is valid only while
@@ -34,7 +34,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from code0 import events
+from code0 import events, questions
 from code0.claude import limits
 from code0.config import effective_answer_timeout_min, get_settings
 from code0.db.models import (
@@ -52,7 +52,7 @@ from code0.db.models import (
 from code0.errors import AppError
 from code0.logging import get_logger
 
-from . import queue
+from . import lifecycle
 
 log = get_logger("code0.worker_ops")
 
@@ -126,7 +126,7 @@ def claim_matches(build_claim_hash: str | None, code: str) -> bool:
 
 def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any]:
     """Redeem the one-time claim (see module doc). Raises ``ClaimRefused``."""
-    build = queue.lock_build(s, build_id)
+    build = lifecycle.lock_build(s, build_id)
     if build is None or not claim_matches(build.claim_hash, code):
         raise ClaimRefused("bad claim")
     reason = None
@@ -145,10 +145,13 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
                                                    else None})
         raise ClaimRefused(reason)
     claude_env = _claude_env_or_refuse(s, build, execution)
-    token = queue.new_bridge_token()
-    build.bridge_token_hash = queue.hash_token(token)
+    token = lifecycle.new_bridge_token()
+    build.bridge_token_hash = lifecycle.hash_token(token)
     clear_claim(build)
     build.heartbeat_at = now
+    # H3: this start resumes a build parked by a usage-limit pause; the claim clears the marker
+    after_limit = build.parked_at is not None
+    build.parked_at = None
     retry = None
     if build.retry_pending:
         entries = [h for h in build.hints or [] if isinstance(h, dict)]
@@ -161,7 +164,7 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
     settings = get_settings()
     payload = {
         "token": token,
-        "build": worker_build(s, build, retry),
+        "build": worker_build(s, build, retry, after_limit=after_limit),
         "claude_env": claude_env,
         "config": {
             "answer_timeout_min": effective_answer_timeout_min(build.answer_timeout_min, settings),
@@ -173,7 +176,7 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
         },
     }
     log.info("worker_claimed", extra={"build_id": build_id, "execution": execution,
-                                      "retry": retry is not None,
+                                      "retry": retry is not None, "after_limit": after_limit,
                                       "claude_env": sorted(claude_env)})  # names only, never values
     return payload
 
@@ -199,8 +202,8 @@ def _claude_env_or_refuse(s: Session, build: Build, execution: str) -> dict[str,
     try:
         provider = get_credential_provider()
         if provider.source(build.tenant) == "none":
-            queue.finish(s, build, BuildStatus.failed, failure_kind=FailureKind.auth,
-                         reason=NO_LOGIN_FAILURE)
+            lifecycle.finish(s, build, BuildStatus.failed, failure_kind=FailureKind.auth,
+                             reason=NO_LOGIN_FAILURE)
             s.commit()
             log.warning("worker_claim_refused", extra={"build_id": build.id, "reason": "no_claude_login",
                                                        "tenant": build.tenant, "execution": execution})
@@ -213,8 +216,10 @@ def _claude_env_or_refuse(s: Session, build: Build, execution: str) -> dict[str,
                        status=503, detail={"reason": e.code}) from None
 
 
-def worker_build(s: Session, build: Build, retry: dict[str, Any] | None) -> dict[str, Any]:
-    """``WorkerBuild`` (spec/api.md): what the worker needs to drive this build."""
+def worker_build(s: Session, build: Build, retry: dict[str, Any] | None, *,
+                 after_limit: bool = False) -> dict[str, Any]:
+    """``WorkerBuild`` (spec/api.md): what the worker needs to drive this build. ``after_limit``
+    (Phase 5, H3): this start resumes a build parked by a usage-limit pause."""
     lineage = []
     if build.parent_build_id:
         rows = s.execute(
@@ -231,6 +236,7 @@ def worker_build(s: Session, build: Build, retry: dict[str, Any] | None) -> dict
         "paused_seconds": build.paused_seconds or 0, "retry": retry,
         "revision": build.revision or 1, "parent_build_id": build.parent_build_id,
         "change_request": build.change_request, "lineage_requests": lineage,
+        "after_limit": bool(after_limit),
     }
 
 
@@ -364,12 +370,20 @@ def resume_label(paused_until: datetime, tz: str | None) -> str:
 
 
 def transition(s: Session, build: Build, payload: Any) -> dict[str, Any]:
-    """``POST …/transition`` (spec/api.md). ``build`` is locked and non-terminal."""
+    """``POST …/transition`` (spec/api.md). ``build`` is locked and holds its slot.
+
+    Phase 5 (M8): every ``to`` goes through ``lifecycle.transition`` — a disallowed edge answers
+    ``{applied: false, status}`` and writes nothing. ``paused`` (only from ``running`` / ``waiting``)
+    answers ``exit: true`` (H3: the worker checkpoints and exits); ``parked`` (only from ``paused``)
+    records that the worker is leaving; ``running`` (previous-image workers) only from a paused build
+    that is not parked; ``succeeded`` only from ``running`` / ``waiting``."""
     if not isinstance(payload, dict):
         raise AppError("validation", "Send {to: …}.")
     to = payload.get("to")
     if to == "paused":
         return _pause(s, build, payload)
+    if to == "parked":
+        return _park(build)
     if to == "running":
         return _resume(s, build, payload)
     if to == "succeeded":
@@ -378,7 +392,11 @@ def transition(s: Session, build: Build, payload: Any) -> dict[str, Any]:
         return _fail(s, build, payload)
     if to == "cancelled":
         return _cancelled(s, build)
-    raise AppError("validation", "to must be paused, running, succeeded, failed or cancelled.")
+    raise AppError("validation", "to must be paused, parked, running, succeeded, failed or cancelled.")
+
+
+def _refused(build: Build, **extra: Any) -> dict[str, Any]:
+    return {"applied": False, "status": build.status, **extra}
 
 
 def _pause(s: Session, build: Build, payload: dict[str, Any]) -> dict[str, Any]:
@@ -390,12 +408,14 @@ def _pause(s: Session, build: Build, payload: dict[str, Any]) -> dict[str, Any]:
     assert paused_until is not None
     shape = int(payload.get("shape") or 0)
     rate_limit_type = _str(payload.get("rate_limit_type"), 60) or None
+    if not lifecycle.allowed(build.status, BuildStatus.paused):   # e.g. paused → paused
+        return _refused(build, paused_budget_s=0)
     budget = MAX_PAUSED_S - (build.paused_seconds or 0)
     if budget <= 0:
-        return {"applied": False, "status": build.status, "paused_budget_s": 0}
+        return _refused(build, paused_budget_s=0)
     settings = get_settings()
     build.paused_until = paused_until
-    queue.set_status(s, build, BuildStatus.paused, resets_at=resets_at.isoformat())
+    lifecycle.transition(s, build, BuildStatus.paused, resets_at=resets_at.isoformat())
     events.append(s, build.id, EventKind.paused,
                   PAUSE_TITLE.format(label=resume_label(paused_until, settings.tz)),
                   {"resets_at": resets_at.isoformat(), "paused_until": paused_until.isoformat(),
@@ -403,32 +423,57 @@ def _pause(s: Session, build: Build, payload: dict[str, Any]) -> dict[str, Any]:
     limits.apply_signal(s, build.tenant, limits.LimitSignal("limit", shape, resets_at, rate_limit_type,
                                                             _str(payload.get("message"), 300)),
                         settings.tz)
-    return {"applied": True, "status": build.status, "paused_budget_s": int(budget)}
+    return {"applied": True, "status": build.status, "paused_budget_s": int(budget), "exit": True}
+
+
+def _park(build: Build) -> dict[str, Any]:
+    """``{to: "parked"}`` (H3): the paused worker has checkpointed and is exiting. Not a status edge:
+    ``parked_at = now``; the execution, heartbeat, bridge token (NULL — the build is not terminal) and
+    any claim are cleared; no event (the ``paused`` highlight already says when it resumes)."""
+    if build.status != BuildStatus.paused or build.parked_at is not None:
+        return _refused(build)
+    build.parked_at = utcnow()
+    build.runner_ref = None
+    build.heartbeat_at = None
+    build.bridge_token_hash = None
+    clear_claim(build)
+    log.info("worker_parked", extra={"build_id": build.id,
+                                     "paused_until": build.paused_until.isoformat()
+                                     if build.paused_until else None})
+    return {"applied": True, "status": build.status}
 
 
 def _resume(s: Session, build: Build, payload: dict[str, Any]) -> dict[str, Any]:
+    """``{to: "running", paused_seconds}`` — a previous-image worker that paused in-process (only from a
+    paused build that is not parked)."""
     try:
         elapsed = max(0, int(payload.get("paused_seconds") or 0))
     except (TypeError, ValueError):
         raise AppError("validation", "paused_seconds must be a number.") from None
-    if build.status != BuildStatus.paused:
-        return {"applied": False, "status": build.status}
+    if build.status != BuildStatus.paused or build.parked_at is not None:
+        return _refused(build)
     build.paused_seconds = (build.paused_seconds or 0) + min(elapsed, MAX_PAUSED_S)
     build.paused_until = None
-    queue.set_status(s, build, BuildStatus.running, RESUME_TITLE)
+    lifecycle.transition(s, build, BuildStatus.running, title=RESUME_TITLE)
     return {"applied": True, "status": build.status}
 
 
 def _succeed(s: Session, build: Build, payload: dict[str, Any]) -> dict[str, Any]:
+    """Only from ``running`` / ``waiting`` (M8). Pending cards are cancelled — an ask-bridge give-up
+    can no longer leave a "Needs you" card on a finished build."""
+    if not lifecycle.allowed(build.status, BuildStatus.succeeded):
+        return _refused(build)
     summary = payload.get("result_summary")
     build.demo_status = DemoStatus.ready.value
     build.finished_at = utcnow()
     build.result_summary = _str(summary, SUMMARY_MAX) or None
     build.stage = Stage.done.value
-    queue.retire_token(build)
+    build.bundle_kind = "repo"    # the worker's final snapshot put its repo.bundle in storage
+    lifecycle.retire_token(build)
+    questions.cancel_pending(s, build.id)
     url = f"/apps/{build.id}/"
     events.append(s, build.id, EventKind.demo_ready, "Demo ready", {"url": url})
-    queue.set_status(s, build, BuildStatus.succeeded)
+    lifecycle.transition(s, build, BuildStatus.succeeded)
     events.append(s, build.id, EventKind.done, "Done", {"stage": Stage.done.value, "url": url})
     log.info("worker_done", extra={"build_id": build.id, "status": "succeeded"})
     return {"applied": True, "status": build.status}
@@ -447,8 +492,10 @@ def _fail(s: Session, build: Build, payload: dict[str, Any]) -> dict[str, Any]:
     except ValueError:
         raise AppError("validation", "Unknown failure_kind.") from None
     reason = " ".join(_str(payload.get("reason"), REASON_MAX).split()) or None
+    if not lifecycle.allowed(build.status, BuildStatus.failed):
+        return _refused(build)
     build.output_tail = _clip_tail(payload.get("output_tail"))
-    queue.finish(s, build, BuildStatus.failed, failure_kind=kind, reason=reason)
+    lifecycle.finish(s, build, BuildStatus.failed, failure_kind=kind, reason=reason)
     log.info("worker_done", extra={"build_id": build.id, "status": "failed",
                                    "failure_kind": kind.value})
     return {"applied": True, "status": build.status}
@@ -457,7 +504,9 @@ def _fail(s: Session, build: Build, payload: dict[str, Any]) -> dict[str, Any]:
 def _cancelled(s: Session, build: Build) -> dict[str, Any]:
     if not build.cancel_requested:
         return {"applied": False, "status": build.status}
-    queue.finish(s, build, BuildStatus.cancelled, by_name=queue._cancel_requested_by(s, build.id))
+    if not lifecycle.finish(s, build, BuildStatus.cancelled,
+                            by_name=lifecycle.cancel_requested_by(s, build.id)):
+        return _refused(build)
     log.info("worker_done", extra={"build_id": build.id, "status": "cancelled"})
     return {"applied": True, "status": build.status}
 

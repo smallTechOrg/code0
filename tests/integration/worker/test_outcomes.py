@@ -33,24 +33,19 @@ def _claude_status(tenant="smalltech"):
     ("build_limit_text.jsonl", 3),
     ("build_limit_notime.jsonl", 4),
 ])
-def test_usage_limit_pauses_then_resumes_the_same_session(fake_claude, running_build, h, stream, shape,
-                                                           monkeypatch):
+def test_usage_limit_pauses_checkpoints_and_parks(fake_claude, running_build, h, stream, shape):
+    """Phase 5 (H3, spec/agent.md §4.10): the worker no longer sleeps through the pause — it pauses,
+    checkpoints, parks the build and exits 0; a new worker resumes it after the reset
+    (tests/integration/worker/test_pause_exit_worker.py)."""
     from code0.db.models import utcnow
 
     fake_claude.use(h.STREAMS / stream, resume=h.STREAMS / "build_resume_ok.jsonl")
     b, token = running_build()
     wait = h.WaitRecorder()
-    statuses_during_wait = []
-    real_wait = wait.__call__
-
-    def recording_wait(seconds):
-        statuses_during_wait.append((h.build_row(b.id).status, _claude_status()))
-        return real_wait(seconds)
-
     before = utcnow()
-    status = h.run_worker(b.id, token, verify=h.VerifyStub([(True, None, "")]), wait=recording_wait)
+    status = h.run_worker(b.id, token, verify=h.VerifyStub([(True, None, "")]), wait=wait)
 
-    assert status == "succeeded"
+    assert status == "parked" and h.last.returncode == 0
     (paused,) = [e for e in h.build_events(b.id) if e["kind"] == "paused"]
     assert paused["title"].startswith("Paused: Claude usage limit, resumes ~")
     assert paused["detail"]["shape"] == shape
@@ -74,21 +69,18 @@ def test_usage_limit_pauses_then_resumes_the_same_session(fake_claude, running_b
         assert timedelta(0) < resets_at - before <= timedelta(days=1)
     else:
         assert timedelta(minutes=29) < resets_at - before <= timedelta(minutes=31)
-    # while waiting: build paused, tenant Claude status limited with the reset time
-    (st, cs), = statuses_during_wait
-    assert st == "paused" and cs[0] == "limited" and cs[1] == resets_at
-    assert len(wait.calls) == 1
-    assert wait.calls[0] == pytest.approx(max(0.0, (paused_until - before).total_seconds()), abs=5)
-    # resumed with --resume <session_id> and the resume prompt; status back to running
-    calls = fake_claude.calls()
-    assert len(calls) == 2
-    assert calls[1]["argv"][calls[1]["argv"].index("--resume") + 1] == "fake-session-0001"
-    assert calls[1]["stdin"] == RESUME_PROMPT
-    assert _statuses(h, b.id) == ["paused", "running", "succeeded"]
-    kinds = [e["kind"] for e in h.build_events(b.id)]
-    assert "resumed" in kinds and kinds.index("paused") < kinds.index("resumed")
+    # parked: still paused (slot held), no worker, no token; tenant Claude status limited
     row = h.build_row(b.id)
-    assert row.paused_until is None and row.claude_session_id == "fake-session-0001"
+    assert row.status == "paused" and row.parked_at is not None and row.paused_until == paused_until
+    assert (row.runner_ref, row.heartbeat_at, row.bridge_token_hash) == (None, None, None)
+    assert row.resume_attempts == 0 and row.claude_session_id == "fake-session-0001"
+    cs = _claude_status()
+    assert cs[0] == "limited" and cs[1] == resets_at
+    # no in-process wait, no second CLI call, no resume yet
+    assert wait.calls == []
+    assert len(fake_claude.calls()) == 1
+    assert _statuses(h, b.id) == ["paused"]
+    assert "resumed" not in [e["kind"] for e in h.build_events(b.id)]
 
 
 def test_limit_paused_past_a_day_fails_usage_limit_stuck(fake_claude, running_build, h):

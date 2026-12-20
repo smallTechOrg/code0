@@ -47,9 +47,14 @@ and resumes it from the checkpoint (§4.6).
    ``retry_with_hint.md`` for a session-level failure kind with a usable transcript, else a fresh
    session with the build prompt followed by ``retry_with_hint.md``;
 3. acts on the outcome:
-   - usage limit → transition ``paused`` (server: status, ``paused`` highlight, tenant Claude status
-     limited); waits until the reset + 60 s (cancel checked); transition ``running``; ``--resume``
-     with ``resume_after_limit.md``. More than 24 h paused in total → ``usage_limit_stuck``;
+   - usage limit → ``pause_and_exit`` (Phase 5, §4.10): transition ``paused`` (server: status,
+     ``paused`` highlight, tenant Claude status limited; answer ``exit: true``), save the uncommitted
+     work as ``refs/code0/wip`` (``worker/wip.py``), final checkpoint (bundle incl. the wip ref,
+     session snapshot, ``state.json``), flush the log and events, transition ``parked`` and return
+     ``"parked"`` — the process exits 0 without ``/finished``. More than 24 h paused in total (the
+     answer's budget can't cover the pause) → ``usage_limit_stuck``. The dispatcher later starts a
+     new worker whose claim says ``after_limit``: the §4.6 restore, ``wip.restore``, then
+     ``--resume`` with ``resume_after_limit.md`` (no transcript: build prompt + it);
    - transient (overloaded/5xx) → up to 3 retries after 2, 4, 8 min, then ``transient_exhausted``;
    - success → ``manifest.check`` → snapshot → ``demos.launcher.verify_snapshot`` (reading the bundle
      back through the grants); on a problem up to 2 repair resumes with ``repair_demo.md``, then
@@ -81,7 +86,7 @@ from code0.demos import manifest
 from code0.logging import get_logger
 from code0.storage import Storage, StorageError, get_storage
 from code0.usertext import HINT_MAX, clean_hint, strip_user_tags
-from code0.worker import checkpoint, claude_session, failures, workspace
+from code0.worker import checkpoint, claude_session, failures, wip, workspace
 from code0.worker import iterate as worker_iterate
 from code0.worker.api import (ApiError, ApiGone, ApiUnavailable, Claim, RetryInfo, WorkerApi,
                               WorkerBuild, current_execution)
@@ -201,6 +206,24 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.astimezone(UTC).isoformat() if dt is not None else None
 
 
+def _count(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _trailing_untimed_pauses(seen: list[dict[str, Any]]) -> int:
+    """Usage-limit pauses without a parsable reset (§7 shape 4) in a row at the end of the build's
+    ``paused`` events — the next such pause waits 30 min doubled that many times (≤ 5 h)."""
+    n = 0
+    for e in reversed([e for e in seen if e.get("kind") == EventKind.paused.value]):
+        if (e.get("detail") or {}).get("shape") != 4:
+            break
+        n += 1
+    return n
+
+
 def worker_settings(settings: Settings, claim: Claim) -> Settings:
     """The worker's settings with the service's per-build config from the claim applied (the build's
     effective needs-you timeout, model, harness mode, active-time cap, the bridge's API URL)."""
@@ -258,6 +281,8 @@ class BuildWorker:
         self._log_failures = 0
         self._repairs = 0
         self._transients = 0
+        self._limit_fallbacks = 0          # shape-4 limits in a row (seeded on an after_limit start)
+        self._parked = False               # H3: the worker parked the build and is exiting
         self._resume_attempts = 0
         self._idem_n = 0
         self._pending: list[dict[str, Any]] = []
@@ -285,7 +310,7 @@ class BuildWorker:
             except _Ended:
                 return self._final_status()
         finally:
-            if not (self._ended.is_set() or self._lost.is_set()):
+            if not (self._ended.is_set() or self._lost.is_set() or self._parked):
                 self._flush_log()
             try:
                 self._flush_events(final=True)
@@ -303,6 +328,8 @@ class BuildWorker:
                 return self._fail(FailureKind.internal)
             if b.retry is not None:
                 plan = self._retry_start(b.retry)
+            elif b.after_limit:
+                plan = self._after_limit_start()
             else:
                 resume = self._restore()
                 if resume is None:
@@ -361,12 +388,13 @@ class BuildWorker:
             return worker_iterate.render_prompt(self.build, self.settings)
         return render_build_prompt(self.build, self.settings)
 
-    def _seed_extractor(self) -> None:
+    def _seed_extractor(self) -> list[dict[str, Any]]:
         seen = self.api.events_since(0)
         self.extractor = Extractor(resuming=True, workspace=self.ws)
         self.extractor.seed(seen)
         self.extractor.quiet_next_init = True
         self.extractor.resume_reason = "Resumed"
+        return seen
 
     # ---- resume from checkpoint (spec/agent.md §4.6) ------------------------------------------------
     def _restore(self) -> Resume | None:
@@ -452,7 +480,7 @@ class BuildWorker:
     def _loop(self, plan: Plan) -> str:
         prompt, kind, resume_id, initial = plan.prompt, plan.kind, plan.resume_id, plan.initial
         fresh_fallback = plan.fresh_fallback
-        repairs = transient = fallbacks = 0
+        repairs, transient, fallbacks = self._repairs, self._transients, self._limit_fallbacks
         while True:
             out = self._session(prompt, resume_id, kind)
             if fresh_fallback:
@@ -471,13 +499,7 @@ class BuildWorker:
                 return self._stopped()
             if out.kind == "usage_limit":
                 assert out.signal is not None
-                if not self._pause(out.signal, fallbacks):
-                    return self._fail(FailureKind.usage_limit_stuck)
-                if out.signal.resets_at is None:
-                    fallbacks += 1
-                self.extractor.resume_reason = "Resumed after the usage limit"
-                prompt, kind = self._resume_or_restart(resume_id, initial)
-                continue
+                return self.pause_and_exit(out.signal, fallbacks)
             if out.kind == "transient":
                 if transient >= MAX_TRANSIENT:
                     return self._fail(FailureKind.transient_exhausted)
@@ -687,29 +709,77 @@ class BuildWorker:
         except ApiError:
             return "ended"
 
-    # ---- usage-limit pause (spec/agent.md §7) ----------------------------------------------------------
-    def _pause(self, sig: limits.LimitSignal, attempt: int) -> bool:
-        """Pause until the reset; False when the 24 h paused budget is used up (→ usage_limit_stuck)."""
+    # ---- usage-limit pause = checkpoint and exit (spec/agent.md §4.10, Phase 5 — H3) -----------------
+    def pause_and_exit(self, sig: limits.LimitSignal, attempt: int) -> str:
+        """Pause, save the uncommitted work, checkpoint, park and leave (returns ``"parked"``; the
+        process exits 0 without ``/finished``). The 24 h paused budget can't cover the pause (or the
+        server refused it) → ``usage_limit_stuck``."""
         now = utcnow()
         resets_at = sig.resets_at or now + limits.fallback_delay(attempt)
         paused_until = resets_at + timedelta(seconds=PAUSE_GRACE_S)
         r = self._transition({"to": "paused", "resets_at": _iso(resets_at),
                               "paused_until": _iso(paused_until), "shape": sig.shape,
-                              "rate_limit_type": sig.rate_limit_type, "message": sig.message,
-                              "title": f"Paused: Claude usage limit, resumes ~"
-                                       f"{resume_label(paused_until, self.settings.tz)}"})
+                              "rate_limit_type": sig.rate_limit_type, "message": sig.message})
         budget = float(r.get("paused_budget_s") or 0)
-        if not r.get("applied") or budget <= 0:
-            return False
         needed = max(0.0, (paused_until - now).total_seconds())
-        started = time.monotonic()
-        if self.wait(min(needed, budget)):
-            raise _Stop
-        if needed > budget:
-            return False  # the failed transition accounts the open pause (queue.finish)
-        elapsed = int(round(time.monotonic() - started))
-        self._transition({"to": "running", "paused_seconds": elapsed})
-        return True
+        if not r.get("applied") or budget <= 0 or needed > budget:
+            return self._fail(FailureKind.usage_limit_stuck)   # failing from paused accounts the pause
+        saved = wip.save(self.ws) if self.ws is not None else None
+        # 5G: drain the background uploader here, before the final snapshot.
+        if self.checkpointer is not None:
+            self.checkpointer.snapshot(force=True, final=True)   # bundle --all incl. refs/code0/wip
+        if self._should_stop():
+            if self._lost.is_set():
+                raise _Lost
+            return self._stopped()           # a cancel arrived while checkpointing: cancel from paused
+        self._flush_log()                    # the parked transition clears the token: storage with it
+        r = self._transition({"to": "parked"})
+        if not r.get("applied"):
+            log.warning("worker_park_refused", extra={"build_id": self.build_id,
+                                                      "status": r.get("status")})
+            return str(r.get("status") or "paused")
+        self._parked = True
+        self._hb_stop.set()                  # the token is gone: no more heartbeats
+        log.info("worker_parked", extra={"build_id": self.build_id, "wip": bool(saved),
+                                         "paused_until": _iso(paused_until)})
+        return "parked"
+
+    # ---- after a usage-limit pause: the new worker (spec/agent.md §4.10 step 5) ------------------------
+    def _after_limit_start(self) -> Plan:
+        """The claim says ``after_limit``: the §4.6 restore (fresh workspace from the bundle, session
+        snapshot, extractor seeding), then ``wip.restore``; ``--resume <session_id>`` with
+        ``resume_after_limit.md`` (no usable transcript: the fresh-session form, build prompt + it).
+        The server already wrote the ``resumed`` highlight at the re-dispatch, so none here; repair /
+        transient counters come from ``state.json``."""
+        state = checkpoint.load_state(self.storage, self.build_id)
+        bundled = state is not None
+        if bundled:
+            ws = workspace.workspace_dir(self.build_id, self.settings)
+            checkpoint.restore_repo(ws, self.storage, self.build_id)
+            wip.fetch(ws, self.storage, self.build_id)
+            self.ws = workspace.prepare(self.build, self.token, self.settings)
+        else:   # paused before the first commit: no bundle (state.json + session snapshot only)
+            state = checkpoint.read_state(self.storage, self.build_id) or {}
+            self.ws = self._fresh_workspace()
+        sid = state.get("claude_session_id") or self.build.claude_session_id
+        session_ok = checkpoint.restore_session(self.ws, self.storage, self.build_id, sid) or (
+            claude_session.valid_session_id(sid)
+            and claude_session.find_transcript(sid, self.ws) is not None)
+        restored = wip.restore(self.ws)
+        seen = self._seed_extractor()
+        self.extractor.resume_reason = "Resumed after the usage limit"
+        self._repairs = _count(state.get("repairs"))
+        self._transients = _count(state.get("transient_retries"))
+        self._limit_fallbacks = _trailing_untimed_pauses(seen)
+        log.info("worker_after_limit", extra={"build_id": self.build_id, "session": session_ok,
+                                              "bundle": bundled, "wip": restored})
+        after = prompts.render("resume_after_limit")
+        initial = f"{self._initial_prompt()}\n\n{after}"
+        kind = self._fresh_kind
+        if session_ok:
+            return Plan(after, "resume", sid, initial, fresh_fallback=True, fallback_kind=kind,
+                        fallback_from="after_limit")
+        return Plan(initial, kind, None, initial, fallback_kind=kind, fallback_from="after_limit")
 
     # ---- terminal transitions ---------------------------------------------------------------------
     def _succeed(self, summary: str | None) -> str:

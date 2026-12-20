@@ -360,7 +360,9 @@ async def test_pause_resume_and_the_24h_budget(client, claimed):
         "to": "paused", "resets_at": resets.isoformat(),
         "paused_until": (resets + timedelta(seconds=60)).isoformat(), "shape": 1,
         "rate_limit_type": "five_hour"})
-    assert r.json() == {"applied": True, "status": "paused", "paused_budget_s": 24 * 3600 - 100}
+    # Phase 5 (H3): the answer tells the worker to checkpoint and exit
+    assert r.json() == {"applied": True, "status": "paused", "paused_budget_s": 24 * 3600 - 100,
+                        "exit": True}
     row = load(b.id)
     assert row.status == "paused" and row.paused_until is not None
     r = await client.post(f"/internal/builds/{b.id}/transition", headers=bearer(token),

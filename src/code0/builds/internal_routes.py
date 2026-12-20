@@ -23,6 +23,12 @@ endpoints (heartbeat, events, session, claude-status, transition, storage grants
 a build not holding its slot (e.g. re-queued for resume, whose token is cleared too). Heartbeat,
 events (idempotent by ``idem``), session id, Claude status, transitions and storage grants are
 implemented in ``builds/worker_ops.py``; local blob URLs in ``storage/grants.py``.
+
+**Phase 5 (5F, H3 + M8).** The claim's ``build`` carries ``after_limit`` (this start resumes a build
+parked by a usage-limit pause; the claim clears ``parked_at``). ``POST …/transition`` goes through
+``builds.lifecycle`` (a disallowed edge → ``{applied: false, status}``); ``{to: "paused"}`` answers
+``exit: true`` and ``{to: "parked"}`` clears the bridge token, after which the exiting worker's token
+answers 401.
 """
 
 from __future__ import annotations

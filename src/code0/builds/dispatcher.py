@@ -1,0 +1,416 @@
+"""The dispatcher: one build at a time per tenant, the worker watchdog, recovery after a restart, and
+(Phase 5, H3) the re-dispatch of builds parked by a usage-limit pause — moved out of
+``builds/queue.py`` in slice 5F (M10 split; ``queue.Dispatcher`` still works).
+
+``Dispatcher(runner)`` — ``recover()`` once at startup, then ``tick()`` every ``DISPATCH_INTERVAL_S``
+(locally; in production the scheduler tick / nudge call the same steps): persist expired usage limits
+as ``ok``, watchdog (cancel backstop, stale heartbeat / dead worker → ``interrupted`` or a resume from
+the checkpoint, active-time cap → ``timeout``), then per tenant: re-dispatch its parked slot holder
+when the pause is over, else start its oldest ``queued`` build when the slot (``running`` /
+``waiting`` / ``paused``) is free and the tenant's Claude status is not ``limited``.
+
+Phase 4 (slice 4B, B3): dispatch issues a **one-time claim code** (``worker_ops.issue_claim``: only its
+SHA-256 + a 15-min expiry are stored) and starts the runner with ``CODE0_BUILD_CLAIM``,
+``CODE0_STORAGE=service`` and ``CODE0_INTERNAL_URL`` — nothing secret.
+
+**Resume after an interruption (Phase 2, spec/agent.md §4.6):** a build whose worker is gone (dead
+execution / stale heartbeat) with a checkpoint (``state.json`` + ``repo.bundle``) and
+``resume_attempts < MAX_RESUMES`` goes back to ``queued`` (its original ``queued_at``) with "Interrupted
+— resuming from the last checkpoint", ``resume_attempts`` + 1, pending build cards cancelled and an open
+pause accounted. No checkpoint, or attempts used up → ``failed interrupted``.
+
+**Parked builds (Phase 5, H3; spec/architecture.md → "Usage-limit pause = checkpoint and exit"):** a
+``paused`` build with ``parked_at`` set has no worker and keeps its tenant's slot. The watchdog skips
+its heartbeat / liveness / active-time checks; ``cancel_requested`` → ``cancelled`` at once; total
+paused time over ``MAX_PAUSED_S`` → ``failed usage_limit_stuck``. ``recover()`` leaves it alone. The
+liveness check races the worker's own park (snapshot → the worker parks and exits → ``is_alive`` is
+False): the interruption paths re-check ``is_parked`` on the locked row and leave a parked build
+alone. Once
+``paused_until`` has passed and the tenant is not ``limited``, ``dispatch_tenant`` re-dispatches that
+build (open pause accounted, ``resumed`` "Resumed after the usage limit", ``running`` "Resuming after
+the usage limit", a fresh claim). Parking and re-dispatching never touch ``resume_attempts``.
+``parked_at`` stays set until the claim — also across an interruption requeue of the re-dispatched
+build (its worker died before claiming), so the next dispatch's claim still says ``after_limit`` and
+the new worker restores the wip.
+
+**Hint & retry (Phase 3):** the retry's dispatch sets ``attempt_started_at`` and titles it "Retrying the
+build"; the watchdog's active-time cap counts from ``attempt_started_at``.
+
+``Dispatcher.dispatch_next()`` is what ``POST /internal/builds/<id>/finished`` calls.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.orm import Session
+
+from code0 import events, questions
+from code0.claude import limits
+from code0.config import get_settings
+from code0.db.engine import session_scope
+from code0.db.models import (
+    SLOT_STATUSES,
+    Build,
+    BuildStatus,
+    ClaudeState,
+    ClaudeStatus,
+    EventKind,
+    FailureKind,
+    utcnow,
+)
+from code0.logging import get_logger
+
+from . import lifecycle, timers, worker_ops
+from .lifecycle import (SERVER_FAILURES, cancel_requested_by, finish, lock_build, pause_events,
+                        timeout_sentence)
+from .runner import BuildRunner, RunnerError
+
+log = get_logger("code0.queue")
+
+DISPATCH_INTERVAL_S = 2.0
+MAX_RESUMES = 2             # resume-from-checkpoint attempts per build (spec/agent.md §4.6)
+RESUME_TITLE = "Interrupted — resuming from the last checkpoint"
+HEARTBEAT_STALE_S = 180.0   # spec/agent.md §8 `interrupted`: heartbeat older than 3 min
+CANCEL_GRACE_S = 15.0       # worker's own cancel path (agent.md §4: ≤2 s poll + 5 s CLI grace)
+                            # must finish first; module-level so tests monkeypatch it down
+RETRY_DISPATCH_TITLE = "Retrying the build"
+PARKED_RESUMED_TITLE = "Resumed after the usage limit"         # the `resumed` highlight (H3)
+PARKED_RUNNING_TITLE = "Resuming after the usage limit"        # the `status` event (H3)
+
+
+def _parked_due(now: datetime):
+    """SQL: a parked build whose pause is over (``paused_until`` passed; NULL never blocks it)."""
+    return and_(Build.status == BuildStatus.paused.value, Build.parked_at.is_not(None),
+                or_(Build.paused_until.is_(None), Build.paused_until <= now))
+
+
+def total_paused_seconds(session: Session, build: Build, now: datetime) -> float:
+    """``paused_seconds`` + the open pause (the 24 h ``MAX_PAUSED_S`` budget's measure)."""
+    return float(build.paused_seconds or 0) + timers.open_pause_seconds(
+        pause_events(session, build.id), now)
+
+
+class Dispatcher:
+    """One build at a time per tenant; worker watchdog; recovery after a server restart."""
+
+    def __init__(self, runner: BuildRunner, storage: Any = None):
+        self.runner = runner
+        self._storage = storage
+        self._cancel_seen: dict[str, float] = {}
+        self._task: asyncio.Task | None = None
+        self._stopping: asyncio.Event | None = None  # created in start() (inside the loop)
+
+    @property
+    def storage(self):
+        if self._storage is None:
+            from code0.storage import get_storage
+
+            self._storage = get_storage()
+        return self._storage
+
+    # -- loop -----------------------------------------------------------------------------------
+    async def start(self) -> None:
+        self._stopping = asyncio.Event()
+        await asyncio.to_thread(self.recover)
+        self._task = asyncio.create_task(self._loop(), name="code0-dispatcher")
+
+    async def stop(self) -> None:
+        if self._stopping is not None:
+            self._stopping.set()
+        if self._task is not None:
+            try:
+                await asyncio.wait_for(self._task, timeout=15)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                self._task.cancel()
+            self._task = None
+
+    async def _loop(self) -> None:
+        assert self._stopping is not None
+        while not self._stopping.is_set():
+            try:
+                await asyncio.to_thread(self.tick)
+            except Exception:  # noqa: BLE001 — the loop must survive a bad tick
+                log.error("dispatch_tick_failed", exc_info=True)
+            try:
+                await asyncio.wait_for(self._stopping.wait(), timeout=DISPATCH_INTERVAL_S)
+            except asyncio.TimeoutError:
+                pass
+
+    def tick(self) -> list[str]:
+        self.reset_expired_limits()
+        self.watchdog()
+        return self.dispatch()
+
+    # -- recovery -------------------------------------------------------------------------------
+    def recover(self) -> list[str]:
+        """At startup: builds holding a slot whose worker is gone → resumed from their checkpoint
+        (re-queued) when possible, else failed ``interrupted``. Returns the ids it acted on.
+
+        A worker that survived the restart (own process group) keeps its build; the heartbeat
+        watchdog still covers it. A parked build (H3) has no worker by design and is left alone.
+        """
+        with session_scope() as s:
+            rows = s.execute(select(Build.id, Build.runner_ref, Build.status, Build.parked_at).where(
+                Build.status.in_([st.value for st in SLOT_STATUSES]))).all()
+        failed = []
+        for bid, ref, status, parked_at in rows:
+            if status == BuildStatus.paused and parked_at is not None:
+                continue
+            # ``_interrupted`` re-checks on the locked row: the worker may have parked since the snapshot
+            if ref is None or not self.runner.is_alive(ref):
+                if self._interrupted(bid):
+                    failed.append(bid)
+        if failed:
+            log.info("dispatch", extra={"action": "recovered", "interrupted": failed})
+        return failed
+
+    # -- watchdog -------------------------------------------------------------------------------
+    def reset_expired_limits(self) -> None:
+        now = utcnow()
+        with session_scope() as s:
+            s.execute(update(ClaudeStatus).where(
+                ClaudeStatus.state != ClaudeState.ok.value, ClaudeStatus.resets_at.is_not(None),
+                ClaudeStatus.resets_at <= now,
+            ).values(state=ClaudeState.ok.value, resets_at=None, message="", updated_at=now))
+
+    def watchdog(self) -> None:
+        now = utcnow()
+        settings = get_settings()
+        with session_scope() as s:
+            builds = list(s.execute(select(Build).where(
+                Build.status.in_([st.value for st in SLOT_STATUSES]))).scalars())
+            # per-attempt cap: counts from the current attempt's dispatch (hint & retry, Phase 3)
+            active = {b.id: timers.active_seconds(b, pause_events(s, b.id), now,
+                                                  since=b.attempt_started_at)
+                      for b in builds}
+            paused_total = {b.id: total_paused_seconds(s, b, now) for b in builds
+                            if lifecycle.is_parked(b)}
+            for b in builds:
+                s.expunge(b)
+        seen_ids = set()
+        for b in builds:
+            seen_ids.add(b.id)
+            if lifecycle.is_parked(b):
+                self._watch_parked(b, paused_total[b.id])
+                continue
+            if b.cancel_requested:
+                first = self._cancel_seen.setdefault(b.id, time.monotonic())
+                if time.monotonic() - first >= CANCEL_GRACE_S:
+                    if b.runner_ref:
+                        self.runner.stop(b.runner_ref)
+                    with session_scope() as s:
+                        build = lock_build(s, b.id)
+                        if build is not None and build.status in SLOT_STATUSES:
+                            finish(s, build, BuildStatus.cancelled,
+                                   by_name=cancel_requested_by(s, b.id))
+                continue
+            beat = b.heartbeat_at or b.started_at
+            if beat is not None and (now - beat).total_seconds() > HEARTBEAT_STALE_S:
+                if b.runner_ref:
+                    self.runner.stop(b.runner_ref)
+                self._interrupted(b.id)
+                continue
+            if b.runner_ref and not self.runner.is_alive(b.runner_ref):
+                self._interrupted(b.id)
+                continue
+            if active[b.id] > settings.build_max_hours * 3600:
+                self._stop_and_fail(b, FailureKind.timeout, timeout_sentence(settings.build_max_hours))
+        for bid in list(self._cancel_seen):
+            if bid not in seen_ids:
+                del self._cancel_seen[bid]
+
+    def _watch_parked(self, b: Build, paused_total: float) -> None:
+        """A parked build (no worker): no heartbeat / liveness / active-time check. A cancel ends it at
+        once (no worker to stop, no grace); past the 24 h pause budget it fails ``usage_limit_stuck``."""
+        if b.cancel_requested:
+            with session_scope() as s:
+                build = lock_build(s, b.id)
+                if build is not None and lifecycle.is_parked(build):
+                    finish(s, build, BuildStatus.cancelled, by_name=cancel_requested_by(s, b.id))
+            return
+        if paused_total > worker_ops.MAX_PAUSED_S:
+            with session_scope() as s:
+                build = lock_build(s, b.id)
+                if build is not None and lifecycle.is_parked(build):
+                    finish(s, build, BuildStatus.failed, failure_kind=FailureKind.usage_limit_stuck,
+                           reason=SERVER_FAILURES[FailureKind.usage_limit_stuck])
+
+    def _stop_and_fail(self, b: Build, kind: FailureKind, reason: str) -> None:
+        if b.runner_ref:
+            self.runner.stop(b.runner_ref)
+        self._fail_if_active(b.id, kind, reason)
+
+    def _can_resume(self, build_id: str) -> bool:
+        from code0.worker.checkpoint import has_checkpoint
+
+        try:
+            return has_checkpoint(self.storage, build_id)
+        except OSError:  # StorageError included: can't see the checkpoint → don't loop on it
+            log.warning("checkpoint_lookup_failed", extra={"build_id": build_id}, exc_info=True)
+            return False
+
+    def _interrupted(self, build_id: str) -> bool:
+        """The worker is gone: re-queue to resume from the checkpoint, or fail ``interrupted``. A build
+        that parked since the caller's snapshot (its worker exited on purpose, H3) is left alone: False.
+        """
+        with session_scope() as s:
+            build = s.get(Build, build_id)
+            if build is not None and lifecycle.is_parked(build):
+                return False
+            attempts = build.resume_attempts if build is not None else 0
+        if (attempts or 0) < MAX_RESUMES and self._can_resume(build_id):
+            if self._requeue_for_resume(build_id):
+                return True
+        return self._fail_if_active(build_id, FailureKind.interrupted,
+                                    SERVER_FAILURES[FailureKind.interrupted], unless_parked=True)
+
+    def _requeue_for_resume(self, build_id: str) -> bool:
+        with session_scope() as s:
+            build = lock_build(s, build_id)
+            if build is None or build.status not in SLOT_STATUSES \
+                    or (build.resume_attempts or 0) >= MAX_RESUMES:
+                return False
+            if lifecycle.is_parked(build):   # parked since the snapshot: not an interruption (H3)
+                return False
+            now = utcnow()
+            lifecycle.account_open_pause(s, build, now)
+            build.resume_attempts = (build.resume_attempts or 0) + 1
+            build.queued_at = build.queued_at or now
+            build.heartbeat_at = None
+            build.claim_hash = None          # the next dispatch issues a fresh claim (4B)
+            build.claim_expires_at = None
+            # …and the lingering execution's bridge token dies with it (a zombie can't write).
+            build.bridge_token_hash = None
+            # ``parked_at`` is NOT cleared (H3: it stays set until the claim): a re-dispatched parked
+            # build whose worker died before claiming resumes after_limit, with its wip, next time.
+            questions.cancel_pending(s, build.id)
+            lifecycle.transition(s, build, BuildStatus.queued, title=RESUME_TITLE,   # slot → queued
+                                 reason="interrupted", resume_attempt=build.resume_attempts)
+            attempt = build.resume_attempts
+        log.info("dispatch", extra={"build_id": build_id, "action": "resume_queued",
+                                    "attempt": attempt})
+        return True
+
+    def _fail_if_active(self, build_id: str, kind: FailureKind, reason: str, *,
+                        unless_parked: bool = False) -> bool:
+        """Fail a slot-holding build. ``unless_parked`` (the interruption use): a build parked by now has
+        no worker by design — leave it (False)."""
+        with session_scope() as s:
+            build = lock_build(s, build_id)
+            if build is None or build.status not in SLOT_STATUSES:
+                return False
+            if unless_parked and lifecycle.is_parked(build):
+                return False
+            return finish(s, build, BuildStatus.failed, failure_kind=kind, reason=reason)
+
+    # -- dispatch -------------------------------------------------------------------------------
+    def dispatch_next(self) -> list[str]:
+        """A worker finished: start the next queued build(s) now (safe alongside the tick loop —
+        ``dispatch_tenant`` serialises per tenant with an advisory lock)."""
+        self.reset_expired_limits()
+        return self.dispatch()
+
+    def dispatch(self) -> list[str]:
+        """Per tenant with a queued build or a parked build whose pause is over: one dispatch."""
+        now = utcnow()
+        with session_scope() as s:
+            tenants = s.execute(select(Build.tenant).where(or_(
+                Build.status == BuildStatus.queued.value, _parked_due(now))).distinct()).scalars().all()
+        started = []
+        for tenant in tenants:
+            bid = self.dispatch_tenant(tenant)
+            if bid:
+                started.append(bid)
+        return started
+
+    def dispatch_tenant(self, tenant: str) -> str | None:
+        with session_scope() as s:
+            # One dispatcher at a time per tenant, across processes.
+            s.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"code0.dispatch:{tenant}"))))
+            holder = s.execute(select(Build).where(
+                Build.tenant == tenant, Build.status.in_([st.value for st in SLOT_STATUSES])
+            ).limit(1)).scalar_one_or_none()
+            if holder is not None:
+                # The slot is held. Only a parked holder whose pause is over is (re)started (H3);
+                # any other holder's row is never locked here.
+                if not lifecycle.is_parked(holder):
+                    return None
+                started = self._redispatch_parked(s, holder.id, tenant)
+                if started is None:
+                    return None
+                build_id, claim = started
+            else:
+                if limits.read_status(s, tenant)["state"] == ClaudeState.limited:
+                    return None
+                build = s.execute(
+                    select(Build).where(Build.tenant == tenant, Build.status == BuildStatus.queued.value)
+                    .order_by(Build.queued_at, Build.created_at, Build.id).limit(1)
+                    .with_for_update(skip_locked=True)
+                ).scalar_one_or_none()
+                if build is None:
+                    return None
+                now = utcnow()
+                resuming = (build.resume_attempts or 0) > 0
+                if build.retry_pending:
+                    # A retry's attempt starts at its dispatch (``retry`` cleared the field; a
+                    # re-dispatch of the same attempt keeps it). Before any retry it stays null → the
+                    # cap counts from ``started_at`` (= the first dispatch).
+                    build.attempt_started_at = build.attempt_started_at or now
+                    title = RETRY_DISPATCH_TITLE
+                else:
+                    title = "Resuming the build" if resuming else "Build starting"
+                lifecycle.transition(s, build, BuildStatus.running, title=title)   # queued → running
+                claim = self._prepare_start(build, now)
+                build_id = build.id
+        return self._start(build_id, claim)
+
+    def _prepare_start(self, build: Build, now: datetime) -> str:
+        # The token is minted at the claim; until then no bridge token is valid for this build.
+        build.bridge_token_hash = None
+        claim = worker_ops.issue_claim(build, now)
+        build.started_at = build.started_at or now
+        build.heartbeat_at = now
+        build.runner_ref = None
+        return claim
+
+    def _redispatch_parked(self, s: Session, build_id: str, tenant: str) -> tuple[str, str] | None:
+        """The slot holder is parked, its pause is over and the tenant is not limited → that build goes
+        ``paused → running`` with a fresh claim (``parked_at`` stays until the claim, which then says
+        ``after_limit: true``). None when it isn't due."""
+        now = utcnow()
+        build = lock_build(s, build_id)
+        if build is None or not lifecycle.is_parked(build):
+            return None
+        if build.paused_until is not None and build.paused_until > now:
+            return None
+        if limits.read_status(s, tenant)["state"] == ClaudeState.limited:
+            return None
+        lifecycle.account_open_pause(s, build, now)
+        events.append(s, build.id, EventKind.resumed, PARKED_RESUMED_TITLE, {"from": "usage_limit"})
+        lifecycle.transition(s, build, BuildStatus.running, title=PARKED_RUNNING_TITLE,  # paused → running
+                             reason="usage_limit")
+        claim = self._prepare_start(build, now)
+        log.info("dispatch", extra={"build_id": build.id, "action": "parked_redispatch"})
+        return build.id, claim
+
+    def _start(self, build_id: str, claim: str) -> str | None:
+        env = {"CODE0_BUILD_CLAIM": claim, "CODE0_STORAGE": "service",
+               "CODE0_INTERNAL_URL": get_settings().effective_internal_url}
+        try:
+            ref = self.runner.start(build_id, env)
+        except (RunnerError, OSError) as e:
+            log.error("dispatch_failed", extra={"build_id": build_id, "error": str(e)})
+            self._fail_if_active(build_id, FailureKind.internal, SERVER_FAILURES[FailureKind.internal])
+            return None
+        # Record the execution right away (the claim is redeemed only for an unset or matching
+        # runner_ref — builds/worker_ops.claim).
+        with session_scope() as s:
+            s.execute(update(Build).where(Build.id == build_id, Build.runner_ref.is_(None))
+                      .values(runner_ref=ref))
+        log.info("dispatch", extra={"build_id": build_id, "action": "started", "runner_ref": ref})
+        return build_id

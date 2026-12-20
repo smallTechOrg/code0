@@ -22,6 +22,10 @@ Env:
   * ``ask``: posts one ``ask_user`` call to ``/internal/builds/<id>/questions`` with the bearer
     token, polls until answered/assumed (calling ``/assume`` after the deadline), records the
     answers, then behaves like ``hold``.
+  * ``park`` (Phase 5, H3): a usage-limit pause = checkpoint and exit — transition ``paused``
+    (``resets_at`` = now + ``STUB_WORKER_PARK_RESET_S``, default 1 s), records the answer
+    (``pause``), transition ``parked`` and exits 0 (no ``/finished``). A start whose claim says
+    ``after_limit`` (the re-dispatch) records ``after_limit: true`` and behaves like ``hold``.
 - ``STUB_WORKER_NOTIFY=1``: after finishing (succeeded/cancelled) calls the real
   ``code0.worker.token.notify_finished`` → ``POST /internal/builds/<id>/finished``.
 """
@@ -118,12 +122,26 @@ def main() -> int:
 
     api = WorkerApi(get_settings().effective_internal_url, build_id, retry_budget_s=10)
     try:
-        token = api.claim(claim).token
+        claimed = api.claim(claim)
     except ApiError as e:
         _record(rec, **facts, claimed=False, claim_error=e.__class__.__name__)
         return 1
+    token = claimed.token
     # one write: a test that sees the pid also sees the claimed token's hash
-    _record(rec, **facts, claimed=True, token_sha256=hashlib.sha256(token.encode()).hexdigest())
+    _record(rec, **facts, claimed=True, token_sha256=hashlib.sha256(token.encode()).hexdigest(),
+            after_limit=claimed.build.after_limit)
+    if mode == "park" and not claimed.build.after_limit:
+        from datetime import UTC, datetime, timedelta
+
+        ahead = float(os.environ.get("STUB_WORKER_PARK_RESET_S", "1"))
+        resets = datetime.now(UTC) + timedelta(seconds=ahead)
+        pause = api.transition({"to": "paused", "resets_at": resets.isoformat(),
+                                "paused_until": resets.isoformat(), "shape": 1,
+                                "rate_limit_type": "five_hour", "message": "limit (stub)"})
+        _record(rec, pause=pause)
+        parked = api.transition({"to": "parked"})
+        _record(rec, parked=parked)
+        return 0
     if mode == "ignore_term":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         child = subprocess.Popen(["sleep", "300"])
