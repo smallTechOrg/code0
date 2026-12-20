@@ -3,9 +3,10 @@
 smallTech's build agent (Zer0 product line). A teammate signs in, types an idea, answers a short
 Q&A, and walks away; code0 drives the `claude` CLI headless (the tenant owner's Claude Pro login,
 guided by the zero-shot-harness doctrine) to build a working MVP, then serves it at
-`/apps/<build_id>/`. Spec: [`spec/`](spec/roadmap.md).
+`/apps/<build_id>/` on the demos origin. Spec: [`spec/`](spec/roadmap.md).
 
-**Status:** Phase 4 (iterate, export, integrate) — sign-in, intake, autonomous builds, demos, Cloud Run
+**Status:** Phase 5 (hardening) — Phases 1–4 below, plus demos on their own origin, a scheduler tick,
+pause = checkpoint and exit, and the other hardening fixes (see "Hardening (Phase 5)"). Built so far: sign-in, intake, autonomous builds, demos, Cloud Run
 deploy, Slack notifications through Zer0, away mode and recovery, plus: change a finished build by chat
 (each change is a new revision with its own demo), Download repo (zip), Export to GitHub, builds from
 Slack through Zer0 (MCP), per-team Claude logins (Settings, admins), and a build worker that holds no
@@ -25,7 +26,7 @@ database credentials or secrets (B3). No labelled stubs remain.
 uv sync
 createdb code0; createdb code0_test        # once
 uv run alembic upgrade head
-uv run alembic current                       # → 0004_living_projects (head)
+uv run alembic current                       # → 0005_hardening (head)
 cp .env.example .env                         # optional; every variable has a local default
 ```
 
@@ -35,8 +36,13 @@ cp .env.example .env                         # optional; every variable has a lo
 CODE0_DEV_LOGIN=1 uv run python -m code0
 ```
 
+This starts **two servers in one process**: the UI/API on http://127.0.0.1:8001 and the demos on
+http://127.0.0.1:8002 (`CODE0_DEMOS_PORT`; `0` = no local demos server). Demo links point at the demos
+origin, never at the UI origin.
+
 Open http://127.0.0.1:8001/ → **Dev sign-in** (pick a role; `editor` can start builds) → type an idea →
-answer the question cards → watch the build timeline → open the demo at `/apps/<build_id>/`.
+answer the question cards → watch the build timeline → open the demo at `http://127.0.0.1:8002/apps/<build_id>/`
+(`http://127.0.0.1:8001/apps/<build_id>/` redirects there).
 Health check: http://127.0.0.1:8001/healthz → `{"ok": true, "db": "ok", "claude_bin": true}`.
 
 **Dev sign-in is a local-only stub** for Zer0 sign-in: it works only with `CODE0_ENV=local` (the default)
@@ -209,6 +215,65 @@ as `admin` → **Settings** → **Claude login** → paste a `claude setup-token
   **PENDING-DEPLOY:** `deploy.sh` creates `code0-mcp-token` (generated) and mounts it as
   `CODE0_MCP_TOKEN` on the service only.
 
+## Hardening (Phase 5)
+
+**Human step — apply `0005_hardening` to `code0`.** An existing local dev database needs the Phase-5
+migration once (expand-only: new nullable build columns, a `bundle_kind` check, a `root_build_id`
+trigger), or the live server answers 500 on the new fields:
+
+```sh
+uv run alembic upgrade head && uv run alembic current    # → 0005_hardening (head)
+```
+
+**Two origins.** User-built demos run on their own origin so a demo's JavaScript can't reach code0's
+session. Locally `python -m code0` serves the demos app on `CODE0_HOST:CODE0_DEMOS_PORT` (8002) in the
+same process. In the cloud the demos are a separate service (`python -m code0 demos`, refuses
+`CODE0_ENV=local`) with no secrets and no database: it asks code0's `/internal/demos/*` (authenticated
+with a Google ID token from its service account) where a build's bundle is, and fetches it through a
+5-minute signed URL. Demo responses carry a CSP `sandbox`. The API, `/internal/*` and non-GET `/auth`
+routes refuse cross-site requests (origin guard).
+
+**Scheduler tick and nudge.** `POST /internal/tick` (Cloud Scheduler, every minute, authenticated with
+the scheduler service account's Google ID token) does the background work: persist expired usage limits,
+the watchdog, dispatch queued and parked builds, intake card expiry and the next intake rounds, the
+notification outbox, and (hourly) cancelling idle intakes and pruning old sessions and notifications.
+Each `/api/*` request also **nudges** the same work, at most once per 5 s per process and never on the
+request path. A build that queues also dispatches promptly (`dispatch_soon`).
+
+**Production starts no in-process loops (R1-S).** With `CODE0_ENV=production` the service starts no
+dispatcher, intake or outbox loop and no boot-time recovery, so a revision that no longer serves traffic
+can never claim work with its own (possibly stale) environment. Work is driven only by a request that
+Cloud Run routed to the serving revision: the tick, the nudge, an intake answer, a build's `finished`
+call, starting a build or retrying intake. With `CODE0_ENV=local` (the default) all loops run in
+process, so local use needs no scheduler.
+
+**Pause = checkpoint and exit.** When Claude's usage limit stops a build, the worker saves its work and
+exits instead of sleeping in a billed container: a final checkpoint bundle that includes uncommitted work
+as `refs/code0/wip` (never on `main`, never in the real index). The build is **parked** (`paused` with
+`parked_at` set); once the limit resets, the dispatcher starts a fresh worker that restores the bundle,
+fetches the wip ref and continues, without spending a retry. A limit that lasts over a day fails the
+build as `usage_limit_stuck`. A revision whose own bundle is missing falls back to its `base.bundle`.
+
+**Settings added in Phase 5** (all optional locally; full list with defaults in `.env.example`):
+
+| Variable | Meaning |
+|---|---|
+| `CODE0_DEMOS_URL` | public base URL of the demos origin; **required** with `CODE0_ENV=production`; must not share an origin with `CODE0_PUBLIC_URL`; unset locally = `http://127.0.0.1:<CODE0_DEMOS_PORT>` |
+| `CODE0_DEMOS_PORT` | local demos server port (default 8002; `0` = none); ignored when `CODE0_DEMOS_URL` is set |
+| `CODE0_DEMOS_SA_EMAIL` | service account whose Google ID tokens may call `/internal/demos/*` (unset = none accepted) |
+| `CODE0_SCHEDULER_SA_EMAIL` | service account whose Google ID tokens may call `/internal/tick` (unset = none accepted) |
+| `CODE0_GOOGLE_CERTS_URL`, `CODE0_GOOGLE_ISSUERS` | where and by whom Google ID tokens are verified (defaults are Google's) |
+| `CODE0_DEMO_FIRST_HITS_PER_MIN` (6), `CODE0_DEMO_MAX_QUEUED` (12), `CODE0_DEMO_LOOKUPS_PER_MIN` (30) | demos app limits per client IP / queue: new demo starts per minute (429 beyond), demos waiting for a start slot (503 "busy" beyond), service lookups per minute (429 beyond) |
+| `CODE0_JOB_TIMEOUT_S` | per-execution Cloud Run Job timeout (600..604800); unset = `CODE0_BUILD_MAX_HOURS` x 3600 + 1800 (23400) |
+| `CODE0_INTAKE_IDLE_DAYS` (7) | an intake untouched this long is cancelled by the tick |
+| `CODE0_DB_POOL_SIZE` (10), `CODE0_DB_MAX_OVERFLOW` (10), `CODE0_DB_POOL_TIMEOUT_S` (10) | database pool sizing |
+| `CODE0_SSE_PER_USER` (4), `CODE0_SSE_MAX` (150) | open timeline streams per user / per process |
+| `CODE0_INTERNAL_URL` | the service's own address for the worker and demos callbacks; default `http://127.0.0.1:<CODE0_PORT>` (cloud: the service URL; the demos service needs it in production) |
+
+Other Phase 5 behaviour with no setting: intake uses a lease so two instances never run the same round,
+user text is fenced in `<user_text>` in prompts, sessions last 12 h, timeline streams re-check the
+session, every response carries a request id, and a retry always targets a lineage's latest revision.
+
 ## Test
 
 ```sh
@@ -252,7 +317,7 @@ revision's history, a `claude_call kind=iterate` log line, and B3 for both worke
 Tests never read `.env`; they need the `code0_test` database (its name must end in `_test` — the
 suite drops and recreates its `public` schema).
 
-## Deploy (Phase 2, Google Cloud)
+## Deploy (Google Cloud)
 
 One image runs the Cloud Run service and the per-build Cloud Run Job. Runbook, human-only steps
 (Claude token, Zer0 client registration), costs, rollback and teardown:
