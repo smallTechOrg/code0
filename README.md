@@ -214,8 +214,9 @@ as `admin` → **Settings** → **Claude login** → paste a `claude setup-token
   build's token and objects, its team's Claude token, the public internet; spec/architecture.md →
   Security notes).
 - **PENDING-DEPLOY (team logins):** `CODE0_CREDENTIALS_STORE=secretmanager` on the service. Terraform
-  (smallTechOrg/infra `product_code0.tf`) creates the (empty) `code0-claude-token-<tenant>` secret containers
-  and grants `code0-run` `secretAccessor` + `secretVersionAdder` + `secretVersionManager` on them;
+  (smallTechOrg/infra `product_code0.tf`) declares only the `code0-claude-token-smalltech` container; every other
+  team's `code0-claude-token-<tenant>` secret is created by code0 on that team's first save, under the two custom
+  roles of smallTechOrg/infra PR #96 (see "secretmanager" above). Without that grant the save answers 409.
   `deploy.sh` has no `secrets` step (it exits 2). **PENDING-HUMAN:** a team admin pastes that team's
   `claude setup-token` value on `/settings`.
 - **PENDING-HUMAN (GitHub):** a smallTechOrg owner creates a fine-grained token (resource owner

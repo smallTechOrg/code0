@@ -352,7 +352,7 @@ def retry(session: Session, build: Build, hint: str, *, user_id: Any, user_name:
 
     The current failure is appended to ``hints`` with the hint; ``retry_count`` + 1,
     ``retry_pending``; failure fields / ``finished_at`` cleared; ``cancel_requested`` off,
-    ``resume_attempts`` 0; ``queued_at = now`` (back of the tenant's queue); ``attempt_started_at``
+    ``resume_attempts`` 0; ``queued_at = now`` (back of its login pool's queue); ``attempt_started_at``
     cleared (the next dispatch starts the new attempt's clock); then a ``retry`` event and a
     ``status`` event "Retrying with your hint". The id, demo URL, events, timers and storage stay.
     ``demo_status`` is left alone (a failed build's partial demo keeps being served while retrying).

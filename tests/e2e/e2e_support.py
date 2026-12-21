@@ -95,15 +95,11 @@ class Server:
 DEMOS_PORT_OFFSET = 1000   # Phase 5: the demos server of a test server on port P listens on P + 1000
 
 
-def start_server(port: int, env_overrides: dict[str, str | None], data_dir: Path,
-                 log_path: Path, timeout: float = 60, demos_port: int | None = None) -> Server:
-    """``python -m code0`` on ``port`` plus (Phase 5) its in-process demos server on ``demos_port``
-    (default ``port + 1000``; 0 = none) — demos live on their own origin."""
-    demos_port = port + DEMOS_PORT_OFFSET if demos_port is None else demos_port
-    for p in (port, demos_port):
-        if p and not port_free(p):
-            raise RuntimeError(f"port {p} is already in use — stop whatever runs there first")
-    env = dict(os.environ)
+def build_server_env(base_env, env_overrides: dict[str, str | None], port: int, demos_port: int,
+                     data_dir: Path) -> dict[str, str]:
+    """The environment of a test server (pure: no process started). A ``None`` override means
+    "unset this key" (e.g. ``CODE0_CLAUDE_BIN: None`` = the real CLI)."""
+    env = dict(base_env)
     for key in ("FAKE_CLAUDE_RECORD", "FAKE_CLAUDE_SCENARIO", "FAKE_CLAUDE_SCENARIO_RESUME",
                 "CODE0_ZER0_ISSUER", "PYTEST_CURRENT_TEST"):
         env.pop(key, None)
@@ -115,7 +111,7 @@ def start_server(port: int, env_overrides: dict[str, str | None], data_dir: Path
         "CODE0_DEMOS_PORT": str(demos_port),
     })
     env.pop("CODE0_DEMOS_URL", None)
-    if "fake_claude" in env_overrides.get("CODE0_CLAUDE_BIN", "") or "fake_claude" in env.get("CODE0_CLAUDE_BIN", ""):
+    if "fake_claude" in (env_overrides.get("CODE0_CLAUDE_BIN") or "") or "fake_claude" in (env.get("CODE0_CLAUDE_BIN") or ""):
         env.setdefault("CODE0_WORKER_API_RETRY_BUDGET_S", "20")  # an orphaned fake-CLI worker gives up fast
     real_config = env.pop("CODE0_TEST_REAL_CLAUDE_CONFIG_DIR", "")  # undo the per-test isolation
     if real_config:
@@ -127,6 +123,18 @@ def start_server(port: int, env_overrides: dict[str, str | None], data_dir: Path
             env.pop(key, None)
         else:
             env[key] = value
+    return env
+
+
+def start_server(port: int, env_overrides: dict[str, str | None], data_dir: Path,
+                 log_path: Path, timeout: float = 60, demos_port: int | None = None) -> Server:
+    """``python -m code0`` on ``port`` plus (Phase 5) its in-process demos server on ``demos_port``
+    (default ``port + 1000``; 0 = none) — demos live on their own origin."""
+    demos_port = port + DEMOS_PORT_OFFSET if demos_port is None else demos_port
+    for p in (port, demos_port):
+        if p and not port_free(p):
+            raise RuntimeError(f"port {p} is already in use — stop whatever runs there first")
+    env = build_server_env(os.environ, env_overrides, port, demos_port, data_dir)
     log = open(log_path, "wb")  # noqa: SIM115 — closed with the process
     proc = subprocess.Popen([sys.executable, "-m", "code0"], cwd=str(ROOT), env=env, stdout=log,
                             stderr=subprocess.STDOUT, start_new_session=True)

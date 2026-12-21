@@ -3,7 +3,7 @@ lifecycle "retry back-edge").
 
 ``POST /api/builds/{id}/retry {hint}`` (editor): a ``failed`` build with retries left goes back to
 ``queued`` through ``queue.retry`` (one transaction: hint history entry, ``retry_count`` + 1,
-``retry_pending``, failure cleared, back of the tenant's queue, ``retry`` + ``status`` events) and
+``retry_pending``, failure cleared, back of its login pool's queue, ``retry`` + ``status`` events) and
 answers 202 with the BuildDetail. The dispatcher starts it like any queued build; the worker sees
 ``retry_pending`` and takes the retry path (``worker/session.py``).
 

@@ -196,7 +196,7 @@ def _worker_auth(s: Session, request: Request, build_id: str, *, lock: bool = Tr
     """The build's live bridge token → the (locked) non-terminal build. Its retired token → 409
     ``conflict`` (the build ended), or the build when ``allow_ended``. Anything else → 401.
 
-    ``slot_only`` (every worker *write*): the build must also hold its tenant slot (running /
+    ``slot_only`` (every worker *write*): the build must also hold its login pool's slot (running /
     waiting / paused) — a build that was re-queued for resume while an old execution lingered
     answers 409, so that zombie can never write to the build its successor will run."""
     supplied = _supplied_hash(request) or "-"

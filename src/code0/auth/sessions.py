@@ -2,7 +2,7 @@
 
 - ``upsert_user`` keys users on (tenant, sub) only — never email.
 - ``create_session`` stores the SHA-256 of a random 32-byte cookie value, the role and a CSRF token;
-  7-day lifetime.
+  12-hour lifetime (Phase 5 M4).
 - ``require_role(role)`` is a FastAPI dependency: no/expired session → 401 ``unauthenticated``;
   lower role → 403 ``forbidden``; unsafe method without the matching ``X-CSRF-Token`` → 403 ``csrf``.
 """
