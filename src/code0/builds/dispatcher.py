@@ -60,11 +60,13 @@ from code0.db.engine import session_scope
 from code0.db.models import (
     SLOT_STATUSES,
     Build,
+    BuildKind,
     BuildStatus,
     ClaudeState,
     ClaudePoolStatus,
     EventKind,
     FailureKind,
+    RepoChange,
     utcnow,
 )
 from code0.logging import get_logger
@@ -273,12 +275,22 @@ class Dispatcher:
             if build is not None and lifecycle.is_parked(build):
                 return False
             attempts = build.resume_attempts if build is not None else 0
-        if (attempts or 0) < MAX_RESUMES and self._can_resume(build_id):
+            plan_session = self._is_plan_session(s, build)
+        # R3: a plan session takes no checkpoints and starts fresh, so it re-queues without one
+        if (attempts or 0) < MAX_RESUMES and (plan_session or self._can_resume(build_id)):
             if self._requeue_for_resume(build_id, expected_ref=expected_ref):
                 return True
         return self._fail_if_active(build_id, FailureKind.interrupted,
                                     SERVER_FAILURES[FailureKind.interrupted], unless_parked=True,
                                     expected_ref=expected_ref)
+
+    @staticmethod
+    def _is_plan_session(s: Session, build: Build | None) -> bool:
+        """A repo change whose next worker session is the (checkpoint-less, read-only) plan session."""
+        if build is None or build.kind != BuildKind.repo_change.value:
+            return False
+        rc = s.get(RepoChange, build.id)
+        return rc is not None and rc.next_session == "plan"
 
     def _requeue_for_resume(self, build_id: str, *, expected_ref: Any = _ANY_REF) -> bool:
         with session_scope() as s:

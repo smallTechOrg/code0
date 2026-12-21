@@ -40,6 +40,7 @@ from code0.config import get_settings
 from code0.db.models import (
     TERMINAL_STATUSES,
     Build,
+    BuildKind,
     BuildStatus,
     Event,
     EventKind,
@@ -62,13 +63,28 @@ S = BuildStatus
 ALLOWED: dict[BuildStatus, frozenset[BuildStatus]] = {
     S.intake: frozenset({S.queued, S.cancelled, S.failed}),
     S.queued: frozenset({S.running, S.cancelled, S.failed}),
-    S.running: frozenset({S.waiting, S.paused, S.queued, S.succeeded, S.failed, S.cancelled}),
-    S.waiting: frozenset({S.running, S.paused, S.queued, S.succeeded, S.failed, S.cancelled}),
+    S.running: frozenset({S.waiting, S.paused, S.queued, S.succeeded, S.failed, S.cancelled,
+                          S.awaiting_approval, S.publishing}),
+    S.waiting: frozenset({S.running, S.paused, S.queued, S.succeeded, S.failed, S.cancelled,
+                          S.publishing}),
     S.paused: frozenset({S.running, S.queued, S.failed, S.cancelled}),
     S.failed: frozenset({S.queued}),
     S.succeeded: frozenset(),
     S.cancelled: frozenset(),
+    # Round 2 R3 (repo changes only; see ``R3_EDGES`` / ``_kind_allows``)
+    S.awaiting_approval: frozenset({S.queued, S.cancelled, S.failed}),
+    S.publishing: frozenset({S.succeeded, S.failed, S.cancelled}),
 }
+
+# The edges Round 2 R3 added: only a ``repo_change`` build may take them.
+R3_EDGES: frozenset[tuple[BuildStatus, BuildStatus]] = frozenset({
+    (S.running, S.awaiting_approval), (S.running, S.publishing), (S.waiting, S.publishing),
+    *((S.awaiting_approval, t) for t in ALLOWED[S.awaiting_approval]),
+    *((S.publishing, t) for t in ALLOWED[S.publishing]),
+})
+# A repo change succeeds only by publishing.
+REPO_CHANGE_REFUSED: frozenset[tuple[BuildStatus, BuildStatus]] = frozenset({
+    (S.running, S.succeeded), (S.waiting, S.succeeded)})
 
 IDEA_MIN, IDEA_MAX = 10, 4000
 # HINT_MIN, HINT_MAX, clean_hint: code0.usertext (shared with the DB-free worker; re-exported here)
@@ -88,6 +104,8 @@ STATUS_TITLES = {
     BuildStatus.succeeded: "Build finished",
     BuildStatus.failed: "Build failed",
     BuildStatus.cancelled: "Build cancelled",
+    BuildStatus.awaiting_approval: "Waiting for plan approval",
+    BuildStatus.publishing: "Opening the pull request",
 }
 
 # Sentences for the failure kinds the server itself sets (spec/agent.md §8; the worker owns the rest).
@@ -95,6 +113,9 @@ SERVER_FAILURES = {
     FailureKind.interrupted: "The build machine stopped while working.",
     FailureKind.internal: "code0 hit an internal error.",
     FailureKind.usage_limit_stuck: "Claude's usage limit kept this build paused for more than a day.",
+    FailureKind.plan_invalid: "code0 couldn't write a usable plan for this change.",
+    FailureKind.no_changes: "code0 finished without changing anything.",
+    FailureKind.publish_refused: "code0 refused to publish this change.",
 }
 
 
@@ -119,6 +140,37 @@ def allowed(frm: BuildStatus | str | None, to: BuildStatus | str | None) -> bool
     return a is not None and b is not None and b in ALLOWED[a]
 
 
+REPO_CHANGE_REFUSALS = {
+    "retry": "Hint & retry isn't available for repo changes yet — start a new change.",
+    "iterate": "Repo changes can't be iterated — start a new change on the repo.",
+    "export": "This is a change to an existing repo — its code is in the pull request.",
+    "download": "Repo changes have no download — the code is on GitHub.",
+}
+
+
+def refuse_repo_change(build: Build, action: str) -> None:
+    """409 ``conflict`` (``detail.reason = "repo_change"``) when ``build`` is a repo change and ``action``
+    (``retry`` / ``iterate`` / ``export`` / ``download``) has no meaning for it (spec/api.md → R3)."""
+    if build.kind == BuildKind.repo_change.value:
+        raise AppError("conflict", REPO_CHANGE_REFUSALS[action], detail={"reason": "repo_change"})
+
+
+def _kind_allows(frm: BuildStatus | str | None, to: BuildStatus | str | None, kind: str | None) -> bool:
+    """The kind rules on top of ``ALLOWED``: the R3 edges are for ``repo_change`` builds only, and a repo
+    change never goes ``running``/``waiting`` → ``succeeded``."""
+    a, b = _as_status(frm), _as_status(to)
+    if a is None or b is None:
+        return False
+    if kind == BuildKind.repo_change.value:
+        return (a, b) not in REPO_CHANGE_REFUSED
+    return (a, b) not in R3_EDGES
+
+
+def edge_ok(build: Build, to: BuildStatus | str | None) -> bool:
+    """``allowed`` plus the build's kind rules (``build.kind`` None = a not-yet-flushed ``mvp``)."""
+    return allowed(build.status, to) and _kind_allows(build.status, to, build.kind or BuildKind.mvp.value)
+
+
 def _set_status(session: Session, build: Build, status: BuildStatus | str, title: str | None = None,
                 **detail: Any) -> Event:
     """Write the status + its ``status`` event, unchecked. Private: ``transition`` is the only caller
@@ -128,6 +180,12 @@ def _set_status(session: Session, build: Build, status: BuildStatus | str, title
     build.status = status.value
     if status == BuildStatus.queued:
         build.claude_pool = None   # R2-D: the next dispatch picks the pool again
+    elif status in (BuildStatus.awaiting_approval, BuildStatus.publishing):
+        # R3: no worker holds the build any more; the slot is freed by the status itself and
+        # ``claude_pool`` stays (the change session resumes on the same login pool).
+        retire_token(build)
+        if status == BuildStatus.publishing:
+            questions.cancel_pending(session, build.id)
     build.updated_at = utcnow()
     return events.append(session, build.id, EventKind.status, title or STATUS_TITLES[status],
                          {"status": status.value, "from": old, **detail})
@@ -137,7 +195,7 @@ def transition(session: Session, build: Build, to: BuildStatus | str, *, title: 
                **detail: Any) -> bool:
     """``build.status`` → ``to`` with its ``status`` event; ``False`` (nothing written) when the edge
     is not in ``ALLOWED``."""
-    if not allowed(build.status, to):
+    if not edge_ok(build, to):
         log.info("transition_refused", extra={"build_id": build.id, "from": build.status,
                                               "to": str(to)})
         return False
@@ -149,7 +207,7 @@ def set_status(session: Session, build: Build, status: BuildStatus | str, title:
                **detail: Any) -> Event:
     """The pre-5F name (``queue.set_status``), now checked: ``transition`` plus the written ``status``
     event; a disallowed edge raises ``AppError(conflict)`` and writes nothing."""
-    if not allowed(build.status, status):
+    if not edge_ok(build, status):
         raise AppError("conflict", "That status change is not allowed.",
                        detail={"status": build.status, "to": str(status)})
     return _set_status(session, build, status, title, **detail)
@@ -283,7 +341,7 @@ def finish(session: Session, build: Build, status: BuildStatus | str, *,
     """Server-side terminal transition (cancelled / failed). ``False`` (nothing written) when the
     build's status has no edge to ``status``."""
     status = BuildStatus(status)
-    if not allowed(build.status, status):
+    if not edge_ok(build, status):
         log.info("transition_refused", extra={"build_id": build.id, "from": build.status,
                                               "to": status.value})
         return False
@@ -315,8 +373,9 @@ def request_cancel(session: Session, build: Build, user_name: str) -> bool:
     """True if cancelled at once; False if the worker was asked to stop (cancel_requested)."""
     if build.status in TERMINAL_STATUSES:
         raise AppError("conflict", "This build has already finished.", detail={"status": build.status})
-    if build.status in (BuildStatus.intake, BuildStatus.queued) or is_parked(build):
-        # no worker to stop (H3: a parked build's worker has exited)
+    if (build.status in (BuildStatus.intake, BuildStatus.queued, BuildStatus.awaiting_approval,
+                         BuildStatus.publishing) or is_parked(build)):
+        # no worker to stop (R3: awaiting_approval / publishing have none either) (H3: a parked build's worker has exited)
         finish(session, build, BuildStatus.cancelled, by_name=user_name)
         return True
     if not build.cancel_requested:

@@ -64,6 +64,7 @@ from code0.storage.base import base_bundle_key
 from code0.worker.iterate import REQUEST_MAX, REQUEST_MIN, REQUEST_RAW_MAX, clean_change_request
 
 from . import code, queue
+from .lifecycle import refuse_repo_change
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -203,7 +204,7 @@ def iterate_build(build_id: str, body: IterateBody, user: CurrentUser = Depends(
 
     request = validate_request(body.request)     # 422 before any lock or storage call
     with session_scope() as s:
-        scope.load_build(s, user.tenant, build_id)                # R2: 404 first, no lock yet
+        refuse_repo_change(scope.load_build(s, user.tenant, build_id), "iterate")   # R2: 404 first, no lock yet
         require_login(user.tenant, "iterate")    # 409 before any write (no row lock held meanwhile)
         parent = scope.load_build(s, user.tenant, build_id, for_update=True)
         storage = get_storage()

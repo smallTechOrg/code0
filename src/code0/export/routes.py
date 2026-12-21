@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.background import BackgroundTask
 
+from code0.builds.lifecycle import refuse_repo_change
 from code0.auth.routes import require_editor, require_viewer
 from code0.auth.sessions import CurrentUser
 from code0.db.engine import session_scope
@@ -55,6 +56,7 @@ def export_github(build_id: str, body: ExportBody | None = None,
 
     with session_scope() as s:
         build = _load(s, user, build_id, for_update=True)
+        refuse_repo_change(build, "export")
         row = service.start_export(s, build, user.user_id)
         s.flush()
         out = export_out(row)
@@ -90,6 +92,7 @@ def download_zip(build_id: str, user: CurrentUser = Depends(require_viewer)):
 
     with session_scope() as s:
         build = _load(s, user, build_id)
+        refuse_repo_change(build, "download")
         s.expunge(build)
     prep = download.prepare(build, get_storage())
     log.info("download_started", extra={"build_id": build.id, "user_id": str(user.user_id)})

@@ -31,6 +31,10 @@ SLICE_MODULES = (
     "code0.notify.routes",     # Phase 3 (3B): prefs + notify toggle; start/stop run notify.loop
     "code0.builds.iterate",    # Phase 4 (4A stub → 4D): POST /api/builds/{id}/iterate
     "code0.export.routes",     # Phase 4 (4A stub → 4E): GitHub export + download.zip
+    "code0.github.routes",     # Round 2 R3 (R3-B stub → R3-C): /api/github/*
+    "code0.repo.routes",       # Round 2 R3 (R3-B stub → R3-E/G): /api/changes, plan approve/revise, publish
+    "code0.repo.internal_routes",   # Round 2 R3 (R3-B stub → R3-E/F): /internal/builds/{id}/repo-plan, repo-result
+    "code0.repo.shots",        # Round 2 R3 (R3-B stub → R3-G): public /shots/… (outside the /api origin guard)
     "code0.tenants.routes",    # Phase 4 (4A stub → 4C): /api/tenant/claude (admin)
     "code0.demos.routes",
     "code0.demos.internal_routes",  # Phase 5 (5A stub → 5B): GET /internal/demos/{id}

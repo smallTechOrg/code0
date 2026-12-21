@@ -145,8 +145,8 @@ class _Ev:
 def partial_eligible(build: Build) -> bool:
     """A partial demo may be served: ``failed``, or retrying (``retry_count`` > 0, not terminal),
     and ``demo_status`` ≠ ``ready``."""
-    if build.demo_status == DemoStatus.ready:
-        return False
+    if getattr(build, "kind", None) == "repo_change" or build.demo_status == DemoStatus.ready:
+        return False   # R3: a repo change never has a demo
     if build.status == BuildStatus.failed:
         return True
     return (build.retry_count or 0) > 0 and build.status not in TERMINAL_STATUSES
@@ -176,6 +176,8 @@ def describe_from(build: Build, gated: GatedCommit | None) -> dict | None:
 
 def demo_ref(session: Session, build: Build) -> str | None | Literal[False]:
     """None = serve ``main``; a sha = serve that partial commit; False = no demo."""
+    if getattr(build, "kind", None) == "repo_change":
+        return False   # R3: a repo change has no demo
     if build.status == BuildStatus.succeeded and build.demo_status == DemoStatus.ready:
         return None
     if partial_eligible(build):

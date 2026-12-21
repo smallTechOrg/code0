@@ -15,6 +15,7 @@ from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -59,6 +60,15 @@ class BuildStatus(StrEnum):
     succeeded = "succeeded"
     failed = "failed"
     cancelled = "cancelled"
+    # Round 2 R3 (repo changes): two non-slot, non-terminal statuses
+    awaiting_approval = "awaiting_approval"   # a plan waits for an editor
+    publishing = "publishing"                 # the work is done; the service pushes and opens the PR
+
+
+class BuildKind(StrEnum):
+    """(0007) what a build is: an MVP from an idea, or a change to a tenant's existing GitHub repo."""
+    mvp = "mvp"
+    repo_change = "repo_change"
 
 
 TERMINAL_STATUSES = frozenset({BuildStatus.succeeded, BuildStatus.failed, BuildStatus.cancelled})
@@ -104,6 +114,10 @@ class EventKind(StrEnum):
     done = "done"
     cancelled = "cancelled"
     retry = "retry"  # Phase 3: "Retry 1 — hint from <name>", detail {attempt, hint_excerpt}
+    # Round 2 R3 (repo changes)
+    approved = "approved"            # an editor approved the plan version
+    plan_revision = "plan_revision"  # "Ask for changes" feedback on a plan
+    pr_opened = "pr_opened"          # the pull request was opened
 
 
 class Stage(StrEnum):
@@ -183,6 +197,10 @@ class FailureKind(StrEnum):
     interrupted = "interrupted"
     storage_error = "storage_error"
     internal = "internal"
+    # Round 2 R3 (repo changes)
+    plan_invalid = "plan_invalid"
+    no_changes = "no_changes"
+    publish_refused = "publish_refused"
 
 
 TZ = DateTime(timezone=True)
@@ -235,6 +253,8 @@ class Build(Base):
         CheckConstraint("bundle_kind IN ('repo', 'base', 'none')", name="ck_builds_bundle_kind"),
         # Round 2 R2 (0006): slot accounting per Claude login pool
         Index("ix_builds_claude_pool_status", "claude_pool", "status"),
+        # Round 2 R3 (0007)
+        CheckConstraint("kind IN ('mvp', 'repo_change')", name="ck_builds_kind"),
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True, default=new_build_id)
@@ -308,6 +328,10 @@ class Build(Base):
     # ---- Round 2 R2 (0006_multi_tenant) ----
     # The Claude login pool the build was dispatched on (`owner` | `tenant:<t>`); NULL until dispatched.
     claude_pool: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # ---- Round 2 R3 (0007_repo_changes) ----
+    # BuildKind: ``mvp`` | ``repo_change``; set at creation, never changed
+    kind: Mapped[str] = mapped_column(Text, nullable=False, default=BuildKind.mvp.value,
+                                      server_default=text("'mvp'"))
 
     # ---- Phase 5 (0005_hardening) ----
     # H2/M7: which stored bundle is this build's code (BundleKind); None = not known yet
@@ -478,5 +502,81 @@ class Export(Base):
     finished_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
 
 
+class RepoChange(Base):
+    """One row per repo-change build (0007; spec/data.md → repo_changes)."""
+
+    __tablename__ = "repo_changes"
+    __table_args__ = (
+        CheckConstraint("next_session IN ('plan', 'change')", name="ck_repo_changes_next_session"),
+        Index("ix_repo_changes_tenant", "tenant"),
+        Index("ix_repo_changes_watch", "next_watch_at", postgresql_where=text("watch_until IS NOT NULL")),
+        Index("ix_repo_changes_publish", "next_publish_at",
+              postgresql_where=text("next_publish_at IS NOT NULL")),
+    )
+
+    build_id: Mapped[str] = mapped_column(Text, ForeignKey("builds.id", ondelete="CASCADE"),
+                                          primary_key=True)
+    tenant: Mapped[str] = mapped_column(Text, nullable=False)
+    repo_full_name: Mapped[str] = mapped_column(Text, nullable=False)
+    repo_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    repo_url: Mapped[str] = mapped_column(Text, nullable=False)
+    base_branch: Mapped[str] = mapped_column(Text, nullable=False)
+    base_sha: Mapped[str] = mapped_column(Text, nullable=False)
+    branch: Mapped[str] = mapped_column(Text, nullable=False)
+    request: Mapped[str] = mapped_column(Text, nullable=False)
+    next_session: Mapped[str] = mapped_column(Text, nullable=False, default="plan",
+                                              server_default=text("'plan'"))
+    plan: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    plan_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                              server_default=text("0"))
+    plan_mock_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    plan_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    detected_test: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    feedback: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    approved_plan_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    acting_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    pushed_sha: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pr_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pr_draft: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    ci: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    preview_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    watch_until: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    next_watch_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    watch_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    publish_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                                  server_default=text("0"))
+    next_publish_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    publish_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    shots_key: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow,
+                                                 server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow, onupdate=utcnow,
+                                                 server_default=text("now()"))
+
+
+class Zer0Delegation(Base):
+    """One Zer0 delegation per person (0007; spec/data.md → zer0_delegations). ``ciphertext`` is Fernet
+    ciphertext; never sent to a client, never logged."""
+
+    __tablename__ = "zer0_delegations"
+    __table_args__ = (Index("ix_zer0_delegations_expires_at", "expires_at"),)
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    tenant: Mapped[str] = mapped_column(Text, nullable=False)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow,
+                                                 server_default=text("now()"))
+
+
 ALL_TABLES = ("users", "web_sessions", "builds", "question_cards", "events", "claude_status",
-              "notifications", "tenant_settings", "exports", "claude_pool_status")
+              "notifications", "tenant_settings", "exports", "claude_pool_status",
+              "repo_changes", "zer0_delegations")

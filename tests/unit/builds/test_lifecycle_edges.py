@@ -18,7 +18,10 @@ from code0.builds import cards, dispatcher, lifecycle, queue, worker_ops
 from code0.db.engine import session_scope
 from code0.db.models import Build, BuildStatus, Event, QuestionCard, utcnow
 
-ALL = [s.value for s in BuildStatus]
+# Round 2 R3 adds two statuses and their edges for ``repo_change`` builds only (tests/unit/builds/
+# test_lifecycle_repo.py); an ``mvp`` build keeps exactly the R2 table below.
+R3_STATUSES = {"awaiting_approval", "publishing"}
+ALL = [s.value for s in BuildStatus if s.value not in R3_STATUSES]
 
 # spec/data.md → "Allowed edges (Phase 5, M8)", written out independently of ALLOWED
 SPEC_EDGES = {
@@ -42,7 +45,10 @@ def _snapshot(build_id: str) -> tuple:
 
 
 def test_allowed_table_is_the_spec_table():
-    assert {k.value: {v.value for v in vs} for k, vs in lifecycle.ALLOWED.items()} == SPEC_EDGES
+    """The R2 rows of ``ALLOWED`` minus the R3-only edges are the R2 spec table; R3 adds its two statuses."""
+    table = {k.value: {v.value for v in vs if (k, v) not in lifecycle.R3_EDGES}
+             for k, vs in lifecycle.ALLOWED.items() if k.value not in R3_STATUSES}
+    assert table == SPEC_EDGES
     assert set(lifecycle.ALLOWED) == set(BuildStatus)
 
 

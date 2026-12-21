@@ -37,6 +37,7 @@ from code0.errors import AppError
 from code0.claude.policy import require_login
 
 from . import queue
+from .lifecycle import refuse_repo_change
 
 router = APIRouter()
 
@@ -82,6 +83,7 @@ def retry_build(build_id: str, body: RetryBody, user: CurrentUser = Depends(requ
                        detail={"field": "hint", "length": len(body.hint)})
     with session_scope() as s:
         build = scope.load_build(s, user.tenant, build_id)          # 404 for another tenant, no lock yet
+        refuse_repo_change(build, "retry")                    # R3: a new change is the retry
         require_login(build.tenant, "retry")   # 409 before the transition (no row lock held meanwhile)
         build = scope.load_build(s, user.tenant, build_id, for_update=True)
         _lineage_busy_conflict(s, build)     # 4E (spec gap from 4D): one running revision per lineage

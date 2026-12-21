@@ -260,7 +260,7 @@ def _list(settings: Settings, who: ident.Zer0Identity, status: str, mine: bool, 
           ) -> list[dict[str, Any]]:
     with session_scope() as s:
         stmt = (select(Build, User).outerjoin(User, User.id == Build.created_by)
-                .where(Build.tenant == who.tenant))
+                .where(Build.tenant == who.tenant, Build.kind == "mvp"))   # R3: repo changes are R4's
         if LIST_STATUSES[status] is not None:
             stmt = stmt.where(Build.status.in_(LIST_STATUSES[status]))
         if mine:
@@ -284,7 +284,7 @@ def _get(settings: Settings, who: ident.Zer0Identity, build_id: str) -> dict[str
 
     with session_scope() as s:
         build = scope.tenant_build_or_none(s, who.tenant, build_id)
-        if build is None:
+        if build is None or build.kind != "mvp":   # R3: a repo change's id is "No such build." until R4
             return None
         needs_you = s.execute(select(QuestionCard.id).where(
             QuestionCard.build_id == build.id,

@@ -42,12 +42,14 @@ from code0.db.models import (
     SLOT_STATUSES,
     TERMINAL_STATUSES,
     Build,
+    BuildKind,
     BuildStatus,
     BundleKind,
     DemoStatus,
     Event,
     EventKind,
     FailureKind,
+    RepoChange,
     Stage,
     utcnow,
 )
@@ -59,6 +61,7 @@ from . import lifecycle
 log = get_logger("code0.worker_ops")
 
 CLAIM_TTL_S = 15 * 60
+REPO_PLAN_MAX_MIN = 30             # Round 2 R3: a repo-change plan session's active-time cap (minutes)
 HEARTBEAT_WRITE_S = 30.0          # heartbeat_at is stored at most this often (the worker beats every 5 s)
 MAX_PAUSED_S = 24 * 3600          # usage-limit pauses per build (spec/agent.md §7)
 # A worker-reported reset/pause time is clamped to [now, now + MAX_RESET_AHEAD]: Claude usage limits
@@ -179,6 +182,8 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
             "internal_url": settings.effective_internal_url,
         },
     }
+    if build.kind == BuildKind.repo_change.value:   # an mvp claim's config stays byte-identical to R2
+        payload["config"]["repo_plan_max_min"] = REPO_PLAN_MAX_MIN
     log.info("worker_claimed", extra={"build_id": build_id, "execution": execution,
                                       "retry": retry is not None, "after_limit": after_limit,
                                       "claude_env": sorted(claude_env)})  # names only, never values
@@ -251,6 +256,31 @@ def worker_build(s: Session, build: Build, retry: dict[str, Any] | None, *,
         "revision": build.revision or 1, "parent_build_id": build.parent_build_id,
         "change_request": build.change_request, "lineage_requests": lineage,
         "after_limit": bool(after_limit),
+        "kind": build.kind or "mvp",
+        "repo_change": repo_change_payload(s, build),
+    }
+
+
+def repo_change_payload(s: Session, build: Build) -> dict[str, Any] | None:
+    """The claim's ``repo_change`` object (spec/api.md → claim): ``None`` for an ``mvp`` build. ``plan`` is
+    the approved version and only for a ``change`` session; ``test_command`` is the command that session
+    runs (the plan's, else the detected one)."""
+    if (build.kind or "mvp") != BuildKind.repo_change.value:
+        return None
+    rc = s.get(RepoChange, build.id)
+    if rc is None:
+        return None
+    change = rc.next_session == "change"
+    plan = dict(rc.plan) if change and isinstance(rc.plan, dict) else None
+    test_command = None
+    if change:
+        detected = rc.detected_test if isinstance(rc.detected_test, dict) else {}
+        test_command = (plan or {}).get("test_command") or detected.get("command") or None
+    return {
+        "session": rc.next_session, "repo_full_name": rc.repo_full_name, "base_branch": rc.base_branch,
+        "base_sha": rc.base_sha, "branch": rc.branch, "request": rc.request,
+        "feedback": [str(f.get("text") or "") for f in rc.feedback or [] if isinstance(f, dict)],
+        "plan": plan, "plan_version": rc.plan_version or 0, "test_command": test_command,
     }
 
 
@@ -506,7 +536,7 @@ def _resume(s: Session, build: Build, payload: dict[str, Any]) -> dict[str, Any]
 def _succeed(s: Session, build: Build, payload: dict[str, Any]) -> dict[str, Any]:
     """Only from ``running`` / ``waiting`` (M8). Pending cards are cancelled — an ask-bridge give-up
     can no longer leave a "Needs you" card on a finished build."""
-    if not lifecycle.allowed(build.status, BuildStatus.succeeded):
+    if not lifecycle.edge_ok(build, BuildStatus.succeeded):   # R3: a repo change succeeds only by publishing
         return _refused(build)
     summary = payload.get("result_summary")
     build.demo_status = DemoStatus.ready.value

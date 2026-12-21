@@ -127,7 +127,8 @@ def test_retry_info_reads_the_newest_hint_only_when_pending():
 def test_session_level_kinds_match_spec_split():
     resume = {"agent_blocked", "max_turns", "execution_error", "timeout", "no_manifest",
               "demo_boot_failed", "transient_exhausted", "usage_limit_stuck", "auth"}
-    fresh = {"crashed", "interrupted", "internal", "storage_error", "cli_missing"}
+    fresh = {"crashed", "interrupted", "internal", "storage_error", "cli_missing",
+             "plan_invalid", "no_changes", "publish_refused"}   # R3 kinds: repo changes never retry
     assert {k.value for k in failures.SESSION_LEVEL_KINDS} == resume
     assert resume | fresh == {k.value for k in FailureKind}
     for k in resume:

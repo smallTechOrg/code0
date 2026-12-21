@@ -56,12 +56,13 @@ def _function_exists(conn) -> bool:
 
 
 def test_0005_hardening_is_directly_on_0004():
-    """Head moved on to 0006_multi_tenant (Round 2 R2-A); 0005 stays directly on 0004 and beneath it."""
+    """Head moved on to 0007_repo_changes (Round 2 R3-B); 0005 stays directly on 0004 and beneath it."""
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory(str(ROOT / "src" / "code0" / "db" / "migrations"))
     assert script.get_revision("0005_hardening").down_revision == "0004_living_projects"
     assert script.get_revision("0006_multi_tenant").down_revision == "0005_hardening"
+    assert script.get_revision("0007_repo_changes").down_revision == "0006_multi_tenant"
     with get_engine().connect() as conn:
         assert MigrationContext.configure(conn).get_current_revision() == script.get_current_head()
 
@@ -190,5 +191,5 @@ def test_downgrade_drops_everything_and_upgrade_restores_it(make_user):
         row = conn.execute(text("SELECT root_build_id, bundle_kind, intake_lease_until, parked_at "
                                 "FROM builds WHERE id = 'b_ffffffffff'")).one()
         assert tuple(row) == ("b_ffffffffff", None, None, None)
-        assert MigrationContext.configure(conn).get_current_revision() == "0006_multi_tenant"
+        assert MigrationContext.configure(conn).get_current_revision() == "0007_repo_changes"
         assert "builds_root_default" in _trigger_names(conn)

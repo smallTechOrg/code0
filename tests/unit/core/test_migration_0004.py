@@ -198,4 +198,4 @@ def test_backfill_and_downgrade_round_trip(make_user):
         ("b_bbbbbbbbbb", "b_bbbbbbbbbb", 1, "web", None, None, None),
     ]
     with get_engine().connect() as conn:
-        assert MigrationContext.configure(conn).get_current_revision() == "0006_multi_tenant"
+        assert MigrationContext.configure(conn).get_current_revision() == "0007_repo_changes"

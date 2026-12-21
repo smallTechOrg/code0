@@ -41,6 +41,10 @@ SENTENCES: dict[FailureKind, str] = {
     FailureKind.interrupted: "The build machine stopped while working.",
     FailureKind.storage_error: "code0 couldn't save the work.",
     FailureKind.internal: "code0 hit an internal error.",
+    # Round 2 R3 (repo changes; spec/agent.md §8)
+    FailureKind.plan_invalid: "code0 couldn't write a usable plan for this change.",
+    FailureKind.no_changes: "code0 finished without changing anything.",
+    FailureKind.publish_refused: "code0 refused to publish this change.",
 }
 
 

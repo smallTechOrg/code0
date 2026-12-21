@@ -184,6 +184,10 @@ class Settings(BaseSettings):
     github_org: str = "smallTechOrg"
     github_api_url: str = "https://api.github.com"
     github_private: bool = True
+    # Round 2 R3 (spec/architecture.md → "GitHub via Zer0"): where GitHub tokens come from, and the
+    # largest repository a repo change accepts (MB)
+    github_source: Literal["zer0", "pat"] = "zer0"
+    repo_max_mb: int = Field(default=500, ge=1, le=5000)
     mcp_token: SecretStr | None = None        # unset → /mcp answers 404
 
     # Phase 5 (spec/architecture.md → Configuration, "Hardening (Phase 5)")
@@ -238,6 +242,8 @@ class Settings(BaseSettings):
             raise ConfigError("the demos service (python -m code0 demos) refuses CODE0_ENV=local: "
                               "locally python -m code0 serves the demos app itself")
         self._check_demos_url()
+        if self.github_source == "pat" and self.env != "local":
+            raise ConfigError("CODE0_GITHUB_SOURCE=pat is only allowed with CODE0_ENV=local")
         if self.dev_login and self.env != "local":
             raise ConfigError("CODE0_DEV_LOGIN=1 is only allowed with CODE0_ENV=local")
         if self.runner == "cloudrun" and not (self.gcp_project and self.gcp_region and self.job_name):

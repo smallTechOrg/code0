@@ -46,6 +46,7 @@ from code0.db.models import (
     ROLE_ORDER,
     TERMINAL_STATUSES,
     Build,
+    BuildKind,
     BuildStatus,
     CardStatus,
     DemoStatus,
@@ -53,6 +54,7 @@ from code0.db.models import (
     EventKind,
     Export,
     QuestionCard,
+    RepoChange,
     Role,
     User,
     WebSession,
@@ -62,6 +64,7 @@ from code0.demos import partial
 from code0.demos import urls as demo_urls
 from code0.errors import AppError
 from code0.logging import get_logger
+from code0.repo import service as repo_service
 from code0.storage import StorageError, get_storage
 from code0.tenancy import owner_tenant
 
@@ -119,8 +122,26 @@ def card_dict(card: QuestionCard, names: dict[Any, str]) -> dict[str, Any]:
     }
 
 
+def repo_state(build: Build, rc: RepoChange) -> str:
+    """The visible state of a repo change, derived and never stored (spec/api.md → ``RepoChange.state``)."""
+    status = build.status
+    if status == BuildStatus.awaiting_approval:
+        return "awaiting_approval"
+    if status == BuildStatus.publishing:
+        return "publishing"
+    if status == BuildStatus.succeeded:
+        return "pr_open"
+    if status in (BuildStatus.failed, BuildStatus.cancelled):
+        return status
+    if rc.next_session == "plan":
+        return "planning"
+    return "testing" if build.stage == "repo_test" else "working"
+
+
 def summary_dict(build: Build, creator: User | None, position: int | None,
-                 needs_you: bool, partial_demo: dict[str, Any] | None = None) -> dict[str, Any]:
+                 needs_you: bool, partial_demo: dict[str, Any] | None = None,
+                 repo: RepoChange | None = None) -> dict[str, Any]:
+    is_change = build.kind == BuildKind.repo_change.value
     return {
         "id": build.id, "title": build.title, "idea_excerpt": _excerpt(build.idea),
         "status": build.status, "stage": build.stage, "scope": build.scope,
@@ -130,13 +151,18 @@ def summary_dict(build: Build, creator: User | None, position: int | None,
         "paused_seconds": build.paused_seconds or 0, "paused_until": iso(build.paused_until),
         "queue_position": position, "needs_you": needs_you,
         # Phase 5: absolute on the demos origin (demos/urls.py)
-        "demo_url": demo_urls.demo_url(build.id) if build.demo_status == DemoStatus.ready else None,
+        "demo_url": (demo_urls.demo_url(build.id)
+                     if build.demo_status == DemoStatus.ready and not is_change else None),
         # Phase 3
         "notify": bool(build.notify), "retry_count": build.retry_count or 0,
         "partial_demo_url": (partial_demo or {}).get("url"),
         # Phase 4
         "revision": build.revision or 1, "root_build_id": build.root_build_id or build.id,
         "parent_build_id": build.parent_build_id, "origin": build.origin,
+        # Round 2 R3
+        "kind": build.kind or BuildKind.mvp.value,
+        "repo": ({"full_name": repo.repo_full_name, "state": repo_state(build, repo)}
+                 if is_change and repo is not None else None),
     }
 
 
@@ -231,13 +257,15 @@ def detail_dict(s, build: Build) -> dict[str, Any]:
     cards = list(s.execute(select(QuestionCard).where(QuestionCard.build_id == build.id)
                            .order_by(QuestionCard.created_at, QuestionCard.id)).scalars())
     names = _user_names(s, [c.answered_by for c in cards])
-    needs_you = any(c.status == CardStatus.pending for c in cards)
+    needs_you = (any(c.status == CardStatus.pending for c in cards)
+                 or build.status == BuildStatus.awaiting_approval)
+    rc = s.get(RepoChange, build.id) if build.kind == BuildKind.repo_change.value else None
     evs = list(s.execute(select(Event).where(
         Event.build_id == build.id,
         Event.kind.in_([EventKind.stage.value, EventKind.status.value, EventKind.paused.value,
                         EventKind.resumed.value])).order_by(Event.seq)).scalars())
     partial_demo = partial.describe(s, build)
-    out = summary_dict(build, creator, queue.queue_position(s, build), needs_you, partial_demo)
+    out = summary_dict(build, creator, queue.queue_position(s, build), needs_you, partial_demo, rc)
     out.update(phase3_detail(build, partial_demo))
     out.update(phase4_detail(s, build))
     out.update({
@@ -248,6 +276,8 @@ def detail_dict(s, build: Build) -> dict[str, Any]:
         "result_summary": build.result_summary, "last_seq": build.last_seq,
         "cards": [card_dict(c, names) for c in cards],
         "timers": timers.compute(build, evs, utcnow()),
+        # Round 2 R3: the repo change's own object (repo.service.describe; None for an mvp build)
+        "repo_change": repo_service.describe(s, build) if rc is not None else None,
     })
     return out
 
@@ -280,11 +310,15 @@ def list_builds(status: str | None = None, limit: int = Query(50, ge=1, le=200),
         pending = set(s.execute(select(QuestionCard.build_id).where(
             QuestionCard.build_id.in_(ids), QuestionCard.status == CardStatus.pending.value)
         ).scalars()) if ids else set()
+        change_ids = [b.id for b, _ in rows if b.kind == BuildKind.repo_change.value]
+        changes = {rc.build_id: rc for rc in s.execute(select(RepoChange).where(
+            RepoChange.build_id.in_(change_ids))).scalars()} if change_ids else {}
+        pending |= {b.id for b, _ in rows if b.status == BuildStatus.awaiting_approval}
         positions = queue.queue_positions(s, get_policy().pools(s, {user.tenant})[user.tenant])
         # 5H (M7): one events query for every partial-eligible row (not one per row)
         gated = partial.gated_commits(s, [b.id for b, _ in rows if partial.partial_eligible(b)])
         return {"builds": [summary_dict(b, u, positions.get(b.id), b.id in pending,
-                                        partial.describe_from(b, gated.get(b.id)))
+                                        partial.describe_from(b, gated.get(b.id)), changes.get(b.id))
                            for b, u in rows]}
 
 

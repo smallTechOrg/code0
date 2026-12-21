@@ -93,6 +93,8 @@ class WorkerBuild:
     lineage_requests: list[dict[str, Any]] = field(default_factory=list)
     answer_timeout_min: float | None = None   # the effective value travels in ClaimConfig
     after_limit: bool = False   # Phase 5 (H3): this start resumes a build parked by a usage-limit pause
+    kind: str = "mvp"           # Round 2 R3: ``mvp`` | ``repo_change``
+    repo_change: dict[str, Any] | None = None   # R3: the repo-change claim object (spec/api.md → claim)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> WorkerBuild:
@@ -112,7 +114,9 @@ class WorkerBuild:
             revision=int(d.get("revision") or 1), parent_build_id=d.get("parent_build_id"),
             change_request=d.get("change_request"),
             lineage_requests=list(d.get("lineage_requests") or []),
-            after_limit=d.get("after_limit") is True)
+            after_limit=d.get("after_limit") is True,
+            kind=str(d.get("kind") or "mvp"),
+            repo_change=dict(d["repo_change"]) if isinstance(d.get("repo_change"), dict) else None)
 
 
 @dataclass
@@ -123,6 +127,7 @@ class ClaimConfig:
     harness_mode: str | None = None
     build_max_hours: float | None = None
     internal_url: str | None = None
+    repo_plan_max_min: float | None = None   # Round 2 R3: a plan session's active-time cap
 
 
 @dataclass
@@ -235,7 +240,8 @@ class WorkerApi:
                                         build_effort=cfg.get("build_effort"),
                                         harness_mode=cfg.get("harness_mode"),
                                         build_max_hours=cfg.get("build_max_hours"),
-                                        internal_url=cfg.get("internal_url")))
+                                        internal_url=cfg.get("internal_url"),
+                                        repo_plan_max_min=cfg.get("repo_plan_max_min")))
 
     def heartbeat(self, *, budget_s: float | None = None) -> dict[str, Any]:
         return self._request("POST", "heartbeat", budget_s=budget_s).json()
