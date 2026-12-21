@@ -258,6 +258,92 @@ def queue_positions(session: Session, pool: str) -> dict[str, int]: ...   # was 
 # builds/dispatcher.py (R2-D)
 class Dispatcher:
     def dispatch_pool(self, pool: str) -> str | None: ...    # dispatch_tenant(t) = dispatch_pool(pools()[t])
+
+# ---- Round 2 R3 (R3-B writes these signatures as stubs; the owning slice in brackets replaces them) ----
+# github/exchange.py [R3-C] — zer0 identity.md C.1/C.5, "GitHub via Zer0 (Round 2 R3)"
+GRANT_TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
+TYPE_JWT = "urn:ietf:params:oauth:token-type:jwt"
+TYPE_DELEGATION = "urn:zer0:params:oauth:token-type:delegation"
+TYPE_ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token"
+SCOPE_READ, SCOPE_WRITE = "github:read", "github:write"
+SCOPE_CODE_WRITE, SCOPE_REPO_CREATE = "github:code.write", "github:repo.create"
+@dataclass(frozen=True)
+class Delegation: token: str; expires_at: datetime                  # __repr__ hides token
+@dataclass(frozen=True)
+class BorrowedToken: token: str; expires_at: datetime; scopes: tuple[str, ...]; account: str   # __repr__ hides token
+class GitHubAccessError(Exception):   # reason ∈ not_configured | no_delegation | not_connected | scope | unavailable | refused
+    reason: str; message: str; zer0_message: str | None; status: int    # 409, or 503 for unavailable
+class Zer0Exchange:
+    def __init__(self, settings: Settings, *, transport: httpx.BaseTransport | None = None): ...
+    def delegate(self, id_token: str) -> Delegation: ...                       # exchange 1 (jwt → delegation)
+    def borrow(self, subject_token: str, scopes: Sequence[str]) -> BorrowedToken: ...   # delegation → GitHub token
+# github/delegations.py [R3-C]
+def save(session: Session, user: User, d: Delegation) -> None: ...
+def load(session: Session, user: User) -> Delegation | None: ...          # None: missing / expired / undecryptable / tenant mismatch
+def subject_for(session: Session, user: User, settings: Settings) -> str: ...   # delegation, or local "dev:<tenant>:<sub>"; else GitHubAccessError(no_delegation)
+def exchange_at_sign_in(id_token: str, user: User, settings: Settings) -> None: ...   # never raises
+def prune(session: Session, now: datetime | None = None) -> int: ...
+# github/access.py [R3-C]
+class GitHubAccess(Protocol):
+    def borrow(self, session: Session, user: User, scopes: Sequence[str]) -> BorrowedToken: ...
+    def available_hint(self, session: Session, user: User) -> bool: ...     # no network
+def get_access(settings: Settings | None = None) -> GitHubAccess: ...      # Zer0Access | PatAccess (CODE0_GITHUB_SOURCE)
+def set_access(access: GitHubAccess | None) -> None: ...                   # tests; None → default
+def client_for(token: BorrowedToken, settings: Settings | None = None) -> GitHubClient: ...
+def status(session: Session, user: User) -> dict[str, Any]: ...           # GET /api/github/status body (60 s cache per user)
+def list_repos(session: Session, user: User, q: str | None = None) -> list[dict[str, Any]]: ...
+def to_app_error(e: GitHubAccessError) -> AppError: ...
+# export/github.py [R3-C] — GitHubClient gains (HttpGitHubClient implements; the fake serves them)
+@dataclass(frozen=True)
+class RepoInfo: full_name: str; html_url: str; clone_url: str; default_branch: str   # Phase 4 fields, plus:
+    id: int = 0; owner: str = ""; private: bool = True; size_kb: int = 0; archived: bool = False
+    pushed_at: str | None = None; description: str | None = None
+@dataclass(frozen=True)
+class PullRequest: number: int; html_url: str; draft: bool; state: str; merged: bool; head_ref: str; head_sha: str; base_ref: str
+class GitHubClient(Protocol):          # + the Phase 4 three
+    def list_installation_repos(self, *, max_pages: int = 10) -> list[RepoInfo]: ...
+    def create_pull_request(self, full_name: str, *, title: str, head: str, base: str, body: str, draft: bool) -> PullRequest: ...
+    def find_pull_request(self, full_name: str, *, head: str) -> PullRequest | None: ...   # head = "<owner>:<branch>", state=all
+    def update_pull_request(self, full_name: str, number: int, *, body: str) -> PullRequest: ...
+    def check_runs(self, full_name: str, sha: str) -> list[dict[str, Any]]: ...        # {name, status, conclusion}
+    def commit_statuses(self, full_name: str, sha: str) -> list[dict[str, Any]]: ...   # {context, state, target_url}
+    def deployments(self, full_name: str, sha: str) -> list[dict[str, Any]]: ...       # {id, environment, production_environment}
+    def deployment_statuses(self, full_name: str, deployment_id: int) -> list[dict[str, Any]]: ...   # {state, environment_url, target_url}
+# repo/schema.py [R3-B, complete — pure pydantic, DB-free, imported by the worker]
+class PlanFile(BaseModel): path: str; change: Literal["add", "modify", "delete"]; why: str
+class PlanPage(BaseModel): path: str; label: str
+class RepoPlan(BaseModel): summary: str; approach: str; files: list[PlanFile]; risks: list[str]; questions: list[str]
+    test_command: str | None; test_reason: str; ui_change: bool; pages: list[PlanPage]; app_command: str | None
+    mock_html: str | None
+class TestRun(BaseModel): command: str | None; status: Literal["passed", "failed", "not_run", "none"]
+    exit_code: int | None; passed: int | None; failed: int | None; errors: int | None; duration_s: float; tail: str; note: str | None
+class ShotPair(BaseModel): label: str; path: str; before_key: str; after_key: str
+class RepoResult(BaseModel): head_sha: str; summary: str; risks: list[str]; tests: TestRun; shots: list[ShotPair]; shots_note: str | None
+def extract_plan(text: str) -> tuple[RepoPlan | None, list[str]]: ...     # spec/agent.md §4.11
+def extract_summary(text: str) -> str | None: ...
+# repo/service.py [R3-E; record_result R3-F]
+def start_change(session: Session, user: User, repo: str, request: str, *, notify: bool | None = None, origin: str = "web") -> Build: ...
+def approve_plan(session: Session, build: Build, user: User, plan_version: int) -> Build: ...
+def revise_plan(session: Session, build: Build, user: User, feedback: str) -> Build: ...
+def describe(session: Session, build: Build, user: User | None = None) -> dict[str, Any] | None: ...   # BuildDetail.repo_change
+def record_plan(session: Session, build: Build, payload: dict[str, Any]) -> int: ...      # → plan_version
+def record_result(session: Session, build: Build, payload: dict[str, Any]) -> None: ...
+# repo/clone.py [R3-E]
+def clone_to_bundle(client: GitHubClient, repo: RepoInfo, build_id: str, storage: Storage, settings: Settings) -> CloneResult: ...   # (base_branch, base_sha, size_bytes)
+# repo/publish.py [R3-G]
+def run_once(build_id: str, *, user_id: uuid.UUID | None = None, budget_s: float = 240) -> PublishOutcome: ...   # status: opened | error | refused | busy | cancelled
+def sweep(budget_s: float) -> int: ...
+# repo/prbody.py [R3-G]
+def render(change: RepoChange, build: Build, *, requester: str, approver: str | None, team: str, public_url: str) -> str: ...
+# repo/watch.py [R3-G]
+def sweep(budget_s: float) -> int: ...
+# worker/repo.py [plan R3-E, change R3-F]; worker/repotests.py [detect R3-E, run R3-F]; worker/screens.py [R3-E]
+def run_plan(worker: BuildWorker) -> str: ...      # → final worker status
+def run_change(worker: BuildWorker) -> str: ...
+def detect(ws: Path) -> Detected: ...              # (command | None, rule)
+def run_tests(ws: Path, command: str, *, timeout_s: int = 1800, env: dict[str, str]) -> TestRun: ...
+def render_mock(html: str, out: Path) -> str | None: ...          # None = ok, else the plain reason
+def capture(ws: Path, base_sha: str, pages: list[PlanPage], app_command: str, out_dir: Path) -> tuple[list[tuple[int, Path, Path]], str | None]: ...
 ```
 
 Demo launch commands (env scrubbed to `PATH`, `HOME`, `LANG`, `UV_CACHE_DIR` plus `ROOT_PATH`,
@@ -338,11 +424,13 @@ outside the base path is rewritten under it, `Clear-Site-Data` and `Service-Work
 | Phase 4 tenant secrets: `cryptography` Fernet (local/db store), `google-cloud-secret-manager` (cloud) | Fernet is authenticated encryption already in the dependency tree (PyJWT[crypto]); Secret Manager is where the deployment's other secrets live |
 | Phase 4 GitHub: REST over httpx + the `git` CLI for the push | two REST calls don't justify an SDK; `git push` of a bundle clone is the simplest correct transfer; auth via git env config keeps the token off argv |
 | Phase 4 MCP server: the `mcp` SDK (already a dependency) in streamable-HTTP, stateless, JSON-response mode | matches Zer0's `McpClient` (Streamable HTTP, JSON responses); stateless suits one Cloud Run instance that scales to zero |
+| Round 2 R3 GitHub: Zer0 token exchange (RFC 8693) over httpx + the existing REST/git client; delegations encrypted with Fernet under an HKDF of the session secret | the brief binds GitHub access to Zer0 borrowing; httpx and `cryptography` are already dependencies; deriving the key avoids a new secret |
+| Round 2 R3 screenshots: Playwright (Python) moves from the dev group to the main dependencies; Chromium baked into the image (`playwright install-deps chromium` as root, `playwright install chromium` as the `code0` user) | the e2e suite already drives Playwright, so one browser stack serves both; rendering the mock and the before/after pages needs a real browser; the image grows (~400 MB) but no service or job setting changes |
 
 ## Layout
 
 ```
-pyproject.toml            # name "code0"; main deps incl. psycopg[binary], alembic, sqlalchemy, mcp; dev group: pytest, pytest-asyncio, playwright
+pyproject.toml            # name "code0"; main deps incl. psycopg[binary], alembic, sqlalchemy, mcp (R3: + playwright); dev group: pytest, pytest-asyncio, pytest-timeout
 uv.lock
 alembic.ini               # script_location = src/code0/db/migrations; URL from CODE0_DATABASE_URL
 .env.example
@@ -372,7 +460,7 @@ src/code0/
       env.py
       script.py.mako
       versions/0001_initial.py  0002_resume_attempts.py  0003_away_mode.py (3A)  0004_living_projects.py (4A)
-               0005_hardening.py (5A)  0006_multi_tenant.py (Round 2 R2-A)
+               0005_hardening.py (5A)  0006_multi_tenant.py (Round 2 R2-A)  0007_repo_changes.py (Round 2 R3-B)
   tenancy.py              # Round 2 R2-A: valid_slug (= zer0's), OWNER_POOL, tenant_pool(), owner_tenant()
   storage/
     __init__.py           # get_storage()
@@ -384,7 +472,12 @@ src/code0/
     grants.py             # 4B: grant issuing + key-prefix check + local blob HMAC + /internal/blob routes
   notify/                 # 3B (3A stubs): base.py zer0.py log.py outbox.py messages.py loop.py routes.py
   tenants/                # 4C (4A stub routes): store.py service.py routes.py
-  export/                 # 4E (4A stub routes): github.py service.py download.py routes.py
+  export/                 # 4E (4A stub routes): github.py service.py download.py routes.py (R3-D: borrowed token, team org)
+  github/                 # Round 2 R3 (R3-B stubs → R3-C): exchange.py (Zer0 token exchange) delegations.py
+                          #   access.py (GitHubAccess: Zer0Access | PatAccess, borrow cache, status, list_repos)
+                          #   routes.py (GET /api/github/status, GET /api/github/repos)
+  repo/                   # Round 2 R3 (R3-B stubs): schema.py (R3-B, complete) service.py clone.py routes.py
+                          #   internal_routes.py (R3-E/F) publish.py prbody.py watch.py shots.py (R3-G)
   zer0/                   # 4F (4A stub server): identity.py tools.py server.py — NOT named "mcp" (would shadow the SDK)
   claude/
     __init__.py
@@ -441,6 +534,9 @@ src/code0/
     uploader.py           # 5G: LatestWinsUploader (bundle/checkpoint uploads off the CLI reader thread)
     sender.py             # 5G: background sender for events / session id / claude-status (non-blocking)
     wip.py                # 5F: save/restore uncommitted work as refs/code0/wip across a pause-exit
+    repo.py               # Round 2 R3 (R3-E plan mode, R3-F change mode): repo-change sessions
+    repotests.py          # Round 2 R3 (R3-E detect, R3-F run): the repo's own tests
+    screens.py            # Round 2 R3 (R3-E): headless Chromium — mock rendering + before/after page screenshots
   askbridge/
     __init__.py
     __main__.py           # S0 spike mode; 1B adds HTTP mode
@@ -470,6 +566,7 @@ src/code0/
   prompts/
     intake.md  intake_repair.md  build.md  resume_after_limit.md  resume_from_checkpoint.md  repair_demo.md
     retry_with_hint.md (3D)  iterate.md (4D)  _rules.md (4D)
+    repo_plan.md  repo_plan_repair.md (R3-E)  repo_change.md  repo_tests_failed.md (R3-F)
 tests/
   conftest.py             # S0: test DB, truncation, app client, session fixtures, fake CLI fixture
   fixtures/
@@ -482,7 +579,12 @@ tests/
     fake_gcs.py           # 2A (4B: XML-API signed URLs)
     fake_zer0_notify.py   # 3B: records POSTs, scripted responses (202 / 200 delivered:false / 401 / 503)
     fake_secretmanager.py # 4C: Secret Manager REST (create version, access latest, disable, list)
-    fake_github.py        # 4E: POST /orgs/{org}/repos, GET /repos/{o}/{r}; file:// bare repos as clone_url
+    fake_github.py        # 4E: POST /orgs/{org}/repos, GET /repos/{o}/{r}; smart-HTTP bare repos. R3-C: per-token
+                          #   org + permission model, installation repos, smart-HTTP clone/push, push log + protected
+                          #   branches, pulls, check runs, statuses, deployments, seed_repo()
+    fake_zer0_exchange.py # R3-C: Zer0's token endpoint (jwt → delegation, delegation → GitHub token) with Zer0's
+                          #   rules and error sentences; standalone (own discovery) or attached to FakeIssuer
+    repo_pyapp/           # R3-C: the fixture tenant repo — a tiny stdlib Python web app + unittest/pytest tests
     fake_zer0_signer.py   # 4F: RSA key, discovery + JWKS server, mint_identity(...) per zer0 identity §A
     fake_google_oidc.py   # 5D: RSA key + JWKS server standing in for Google's certs; mint_id_token(email, aud, …)
     mvp_spy/              # 5B: fixture MVP whose page tries to read code0's /api/me (B1 regression)
@@ -503,6 +605,8 @@ tests/
     test_iterate.py       # 4G (real CLI; CODE0_REAL_E2E=1)
     test_real_build_iterate.py  # close-out (real CLI; CODE0_REAL_E2E=1): a real build, then one real change request on it
     test_landing.py       # Round 2 R1 (R1-L): landing at 375/1280, signed-in `/`, keyboard, screenshots ($CODE0_SHOTS_DIR)
+    test_real_repo_change.py  # Round 2 R3 (R3-H; real CLI; CODE0_REAL_E2E=1): a repo change on the fixture repo
+                          #   served by the fake GitHub, through the fake Zer0 exchange → a non-draft PR with tests passed
 data/                     # gitignored: bucket/, workspaces/, demos/, logs/, tmp/
 ```
 
@@ -565,8 +669,10 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_SERVICE_ACCOUNT_EMAIL` | unset (from the metadata server on Cloud Run) | (Phase 4) the SA whose IAM `signBlob` signs GCS V4 URLs; `deploy.sh` sets it on the service to `code0-run@…` |
 | `CODE0_CREDENTIALS_STORE` | `env` | (Phase 4) `env` (owner login only, Phases 1–3 behaviour) \| `db` \| `secretmanager` (needs `CODE0_GCP_PROJECT`; without it every store call fails `unavailable`) |
 | `CODE0_CREDENTIALS_KEY` | unset → local: `{CODE0_DATA_DIR}/credentials.key` (generated, 0600, warning) | (Phase 4) Fernet key for the `db` store; required in production with `db` |
-| `CODE0_GITHUB_TOKEN` | unset (export disabled) | (Phase 4) secret; service only |
-| `CODE0_GITHUB_ORG` / `CODE0_GITHUB_API_URL` / `CODE0_GITHUB_PRIVATE` | `smallTechOrg` / `https://api.github.com` / `true` | (Phase 4) |
+| `CODE0_GITHUB_TOKEN` | unset (export disabled) | (Phase 4) secret; service only. Round 2 R3: read **only** with `CODE0_GITHUB_SOURCE=pat` (local); ignored otherwise (its production mount is retired by the R3 infra follow-up) |
+| `CODE0_GITHUB_ORG` / `CODE0_GITHUB_API_URL` / `CODE0_GITHUB_PRIVATE` | `smallTechOrg` / `https://api.github.com` / `true` | (Phase 4) Round 2 R3: `CODE0_GITHUB_ORG` is used only by the `pat` source (with `zer0` the org is the borrowed token's `github_account`); the API URL (REST + the git host derived from it) and `PRIVATE` apply to both |
+| `CODE0_GITHUB_SOURCE` | `zer0` | (Round 2 R3) where GitHub tokens come from: `zer0` (borrowed per person through Zer0's token endpoint — discovery of `CODE0_ZER0_ISSUER`, client `CODE0_ZER0_CLIENT_ID`/`_SECRET`; GitHub features are unavailable without an issuer) \| `pat` (`CODE0_GITHUB_TOKEN`, local development only: any other `CODE0_ENV` refuses to start with `ConfigError("CODE0_GITHUB_SOURCE=pat is only allowed with CODE0_ENV=local")`) |
+| `CODE0_REPO_MAX_MB` | `500` | (Round 2 R3) the largest repository a repo change accepts: GitHub's reported `size` and the bundle code0 makes (integer 1–5000) |
 | `CODE0_MCP_TOKEN` | unset (`/mcp` → 404) | (Phase 4) secret; the bearer Zer0 sends to code0's MCP endpoint |
 | `CODE0_DEMOS_URL` | unset → local in-process demos at `http://127.0.0.1:${CODE0_DEMOS_PORT}` | (Phase 5) public base URL of the demos origin; every `demo_url` is `<this>/apps/<id>/`. **Required with `CODE0_ENV=production`** (the service refuses to start without it; it then starts no demos itself). Must not share an origin with `CODE0_PUBLIC_URL` (refused at start) |
 | `CODE0_DEMOS_PORT` | `8002` | (Phase 5) local only, used when `CODE0_DEMOS_URL` is unset: `python -m code0` also serves the demos app on `CODE0_HOST:CODE0_DEMOS_PORT` in the same process; `0` = no local demos server (tests that don't need one) |
@@ -828,6 +934,10 @@ metadata server — can reach only **its own build**.
   there is nothing to save: PUT/DELETE answer 409.
 
 ### GitHub export and download (`export/`, Phase 4, slice 4E)
+
+> **Round 2 R3 supersedes the credential and org rules here:** the token is borrowed from Zer0 for the
+> person who pressed Export and the org is the team's own (`github_account`) — "GitHub via Zer0 (Round 2 R3)"
+> → "Export into the team's org". The job, the git hygiene and the forward-only rules below are unchanged.
 
 - Export job (background thread in the service, one per lineage): clone the revision's `repo.bundle`
   bare (fsck on, hooks off) into a temp dir; the repo is the one named by the lineage's **latest export
@@ -2175,27 +2285,336 @@ by the next R2 deploy.
   build, now ≤ one per pool (the owner pool + one per team with its own login), cached 10 s; revisit when
   own-login teams number in the dozens.
 
+## GitHub via Zer0 (Round 2 R3, slices R3-A … R3-H)
+
+R3 makes GitHub a borrowed connection: code0 keeps **no** GitHub key of its own in production. Every GitHub
+call — listing a team's repos, cloning, pushing, opening a pull request, reading CI — uses an installation
+token that Zer0 mints from **its** GitHub App installation on **the team's** organisation, for **one person**
+of that team, at the moment of the call. Two features use it: export of a new MVP into the team's org
+(replacing the smallTech PAT), and "change an existing repo → pull request" (spec/capabilities/repo-change.md).
+
+### The Zer0 contract (read from zer0 `main`, worktree `zer0-wt-code0`)
+
+- **Endpoint:** Zer0's token endpoint, `POST {issuer}/oauth2/token` (discovery `token_endpoint`; zer0
+  `spec/identity.md` › Endpoints: "`POST /oauth2/token` (v1.1) | also the token-exchange grant (contract C.1)").
+  code0 reads it from the discovery document of `CODE0_ZER0_ISSUER` — **no new setting**.
+- **Client auth:** `client_secret_basic` as code0's own OIDC client (`CODE0_ZER0_CLIENT_ID` / `_SECRET`,
+  already deployed), form-encoded body, parameters only in the body (identity.md C.1: "client authentication
+  `client_secret_basic` as the **calling agent's** OIDC client (same client as its web sign-in)").
+- **A subject is required.** Zer0 lends GitHub only *for a person*: the exchange needs the person's token
+  (`subject_token`). code0 therefore exchanges each person's **ID token at sign-in** for a **delegation**
+  (C.1 exchange 1: "An ID token (has `nonce`) gives a delegation of **12 hours** … Each subject `jti` can be
+  exchanged once … The agent exchanges it **at sign-in** … and keeps the delegation server-side, encrypted").
+  Form: `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, `subject_token=<ID token>`,
+  `subject_token_type=urn:ietf:params:oauth:token-type:jwt`,
+  `requested_token_type=urn:zer0:params:oauth:token-type:delegation` (no `audience`, no `scope` — zer0
+  `TokenExchange.checkRequest`: "audience is not allowed when requesting a delegation"). Response:
+  `{"access_token": "z0d_…", "issued_token_type": "urn:zer0:params:oauth:token-type:delegation",
+  "token_type": "N_A", "expires_in": 43200}`.
+- **Borrow:** form `grant_type=…token-exchange`, `subject_token=<z0d_…>`,
+  `subject_token_type=urn:zer0:params:oauth:token-type:delegation`,
+  `requested_token_type=urn:ietf:params:oauth:token-type:access_token`, `audience=github`,
+  `scope=<space-separated github:* scopes>` (C.5). Response (C.5): `{"access_token": "<GitHub installation
+  token>", "issued_token_type", "token_type": "Bearer", "expires_in" (≤ 3600), "scope", "github_account":
+  "<org login>"}`. Zer0 caches installation tokens per permission set until 10 minutes before expiry, so a
+  borrowed token has ≥ 10 min left.
+- **Rules Zer0 checks on every borrow** (C.5 / `TokenExchange.issueGitHub`): the subject is valid and
+  unexpired; the person is a member of the tenant with ≥ viewer on `code0`; the tenant admin has an
+  **enabled agent link `code0 → github`** whose scopes include every requested scope; write scopes come from a
+  person with **editor** on `code0`; the tenant has connected GitHub.
+- **Errors** (400 `{"error", "error_description"}`, 401 for `invalid_client`): `invalid_grant` ("The
+  delegation has expired or was revoked. Sign in again."), `invalid_target` ("code0 is not allowed to use GitHub
+  in <t>. Ask a Zer0 admin to enable the agent link code0 → github." / "GitHub is not connected for <t>. Ask a
+  Zer0 admin to connect it at <issuer>/admin/t/<t>/connections."), `invalid_scope` ("Scope <s> is not allowed
+  for code0 → github." / "<person> can only read on GitHub: changes need the editor role on code0."),
+  `temporarily_unavailable` (GitHub failed).
+- **Scopes after the zer0 PR (R3-A):** `github:read` (metadata, contents, issues, pull_requests, checks,
+  statuses — read), `github:write` (+ issues, pull_requests write), **new** `github:code.write` (read set +
+  `contents: write`, `pull_requests: write`, `deployments: read`), **new** `github:repo.create` (read set +
+  `administration: write`). code0 asks for `github:read` to list/clone/read CI, `github:code.write` to push and
+  open/update pull requests, `github:repo.create` only for the one `POST /orgs/{org}/repos` of a first export.
+  > **Assumed:** two new scopes instead of one: `administration: write` can also delete repos and change
+  > settings, so it rides only on the one call that needs it, and a team can allow repo changes without
+  > allowing repo creation. Zer0's App already holds all three permissions on smallTechOrg (brief); no
+  > `actions`/`workflows` permission is requested — check runs + commit statuses (`github:read`) report CI,
+  > and code0 never edits workflow files (which would need `workflows: write`).
+- **Enabling the link (tenant admin, Zer0):** `/admin/t/<tenant>/connections` → Connect GitHub (installs the
+  App on the org; an org owner approves); `/admin/t/<tenant>/agent-links` → **Add link** source `code0` →
+  target `github`, tick `github:read`, `github:code.write`, `github:repo.create`, **Enable**. Today the page
+  offers as sources only "registered OIDC clients that are also MCP agents" (`AgentLinksPageController.
+  linkableAgents`), and code0 is not an MCP agent in Zer0 until R4 — so the zer0 PR also lets any registered
+  OIDC client be the source of a link to a **connection** target (`github`, `google`), since the exchange
+  authenticates the OIDC client, not an MCP server.
+
+### People and delegations (`github/delegations.py`, R3-C)
+
+- **At sign-in** (`auth/routes.py` callback, after `verify_id_token` and the user upsert, before the
+  redirect): `delegations.exchange_at_sign_in(id_token, user)` runs exchange 1 and upserts
+  `zer0_delegations(user_id, tenant, Fernet(ciphertext), expires_at)`. It **never blocks sign-in**: any failure
+  is logged (`event=zer0_exchange kind=delegation decision=error error=<code>`) and the person simply has no
+  delegation (GitHub features then say "Sign out and sign in again so code0 can use GitHub for you.").
+- **Encryption key:** `HKDF(SHA-256, length 32, salt None, info b"code0 zer0 delegation v1")` of
+  `CODE0_SESSION_SECRET`, as a Fernet key. Rotating the session secret invalidates every delegation (and every
+  session) — people sign in again. No new secret, no Secret Manager call.
+- **Lifetime:** 12 h from sign-in = code0's own session lifetime (M4), so "signed in to code0" and "code0 can
+  act on GitHub for you" coincide for interactive use. A background step (publishing, the CI watcher) uses the
+  **acting user's** delegation while it lasts; after that it stops with a plain note and an editor's "Try
+  again" (with their fresh delegation) continues.
+- **Dev login (local only):** a `dev:<email>` user has no ID token. With `CODE0_ENV=local` the access layer
+  uses the subject `dev:<tenant>:<sub>` as a delegation; the fake exchange accepts it, the real Zer0 answers
+  `invalid_grant` (harmless: dev login is refused outside `local`).
+
+### Borrowing (`github/access.py`, `github/exchange.py`, R3-C)
+
+- `get_access()` → `Zer0Access` (`CODE0_GITHUB_SOURCE=zer0`, the default) or `PatAccess`
+  (`CODE0_GITHUB_SOURCE=pat` — `CODE0_GITHUB_TOKEN`, account `CODE0_GITHUB_ORG`, scopes ignored; **config
+  error unless `CODE0_ENV=local`**). `borrow(session, user, scopes) -> BorrowedToken(token, expires_at,
+  scopes, account)`; `available_hint(session, user) -> bool` (no network: issuer configured and the user has an
+  unexpired delegation — or the PAT is set); `status(session, user)` (one `github:read` borrow, cached 60 s per
+  user, for `GET /api/github/status`); `list_repos(session, user, q)`.
+- **Tenant binding:** `borrow` refuses (`refused`) when the user's tenant ≠ the delegation row's tenant, and
+  every caller passes the user it acts for: the session user for interactive calls, the build's
+  `acting_user_id` (whose `users.tenant` must equal `builds.tenant`, else `refused`) for background ones.
+  Zer0 binds the delegation to (client, person, tenant), so the token can only reach that tenant's
+  installation.
+- **Cache:** in-process, key `(tenant, user_id, sorted scopes)`, until `expires_at − 5 min`, ≤ 256 entries
+  (LRU). Never written anywhere else, never logged (`BorrowedToken.__repr__` hides it).
+- **Client:** `client_for(borrowed)` → `HttpGitHubClient(borrowed.token, CODE0_GITHUB_API_URL)`; git auth only
+  through `push_env()` (the Phase 4 `http.<git origin>.extraHeader` rule). Before any git call the service
+  checks the repo's `clone_url` starts with `git_origin_for(CODE0_GITHUB_API_URL)` — a token is never sent to
+  another host.
+- **Errors → `GitHubAccessError(reason, message, zer0_message)`** mapped to the API (spec/api.md → "GitHub
+  access errors"): `not_configured`, `no_delegation`, `not_connected` (`invalid_target`), `scope`
+  (`invalid_scope`), `unavailable` (`temporarily_unavailable`, network, 5xx, timeout 10 s), `refused`
+  (anything else). Zer0's `error_description` is shown as `zer0_message` (control characters removed, ≤ 300
+  chars) — its sentences are written for people (C.1 "a plain sentence the agent may show").
+- Logs: `event=zer0_exchange` (`kind` delegation|github, `tenant`, `sub`, `scope`, `decision`, `error`, `ms`)
+  and `event=github` (`op`, `tenant`, `build_id`, `repo`, `status`, `ms`) — never a token, never a body.
+
+### Export into the team's org (R3-D)
+
+`export/service.py` keeps its job, rules and git hygiene (Phase 4) with three changes: (1) the R2 owner-only
+rule is deleted; (2) `start_export` borrows `github:code.write` for the session user **in the request** (so a
+missing connection is a 409 with the plain sentence before any row is written); (3) the job borrows for
+`exports.created_by` (`github:repo.create` only when it must create the repo, then `github:code.write` for the
+push), and the org is the token's `github_account`. A connection on a personal account → "code0 can only
+create repos in a GitHub organisation." `BuildDetail.github_available` = `access.available_hint(session user)`.
+
+### Repo change — data flow
+
+1. **Pick + request** (`POST /api/changes`, editor): borrow `github:read` for the person → `GET
+   /repos/{owner}/{name}` (must be in the token's org: `owner == github_account`, else 404) → refuse archived,
+   empty (`size == 0`), > `CODE0_REPO_MAX_MB` → **service clone in the request** (below) → insert `builds`
+   (`kind repo_change`, status `queued`) + `repo_changes` (`next_session plan`) → enqueue. Synchronous because
+   on Cloud Run a background thread gets no CPU outside a request (the Phase 4 export caveat); ≤ 150 s.
+2. **Plan session** (worker, spec/agent.md §4.11): restore `base.bundle` → branch `code0/<id>` at `base_sha`
+   → read-only Claude session → `RepoPlan` JSON (+ mock HTML rendered to PNG) → `POST
+   /internal/builds/{id}/repo-plan` stores it and moves the build `running → awaiting_approval` (slot freed,
+   `needs_you` event, Slack notification).
+3. **Approve** (`POST /api/builds/{id}/plan/approve`, editor, with the plan version on screen): checks a
+   `github:code.write` borrow for the approver works (409 otherwise — fail early), sets `approved_*`,
+   `acting_user_id = approver`, `next_session change` → `queued`. "Ask for changes" → feedback stored,
+   `next_session plan` → `queued` (≤ 3 times).
+4. **Change session** (worker): restore → work on `code0/<id>` → the repo's tests (detected or the plan's
+   command, run by the worker, ≤ 2 fix rounds) → screenshots before/after when feasible → final checkpoint
+   (`repo.bundle` with `refs/heads/code0/<id>`) → `POST /internal/builds/{id}/repo-result` stores the result
+   and moves the build to `publishing` → `POST …/finished`, during which the service publishes.
+5. **Publish** (`repo/publish.py`, service, acting user's token): validate the worker's bundle → push
+   `<head>:refs/heads/code0/<id>` → open the PR (draft iff tests did not pass) → `succeeded` + `pr_opened`.
+6. **Watch** (tick, 30 min): CI + preview → PR body refresh. Never changes draft state, never merges.
+
+The worker's only interface stays the internal API (B3): it receives `base.bundle` through a storage grant
+and returns its work as `repo.bundle` through a grant; the service does every GitHub call.
+> **Assumed (design choice):** "service hands the worker a bundle and receives a bundle back" (over the
+> worker pushing through a service-side git proxy): no new streaming endpoint, the checkpoint path already
+> exists, and the service can inspect the complete result (ancestry, paths, sizes) before a single byte
+> reaches GitHub.
+
+### Service-side clone (`repo/clone.py`, R3-E)
+
+`clone_to_bundle(client, borrowed, repo, build_id, storage)`: temp dir under `{CODE0_DATA_DIR}/tmp/clone-<id>`;
+`git clone --bare --single-branch --branch <default> --no-tags <clone_url> repo.git` (no partial-clone
+filter and no `--depth`: a bundle needs every object of the branch's history) with
+`export.service.git_env(work, client.push_env())` (scrubbed env, hooks off, fsck on,
+no redirects, `protocol.allow=never` except https/http), timeout 150 s; `git rev-parse refs/heads/<default>` →
+`base_sha` (40 hex, else 409 `repo_empty`); `git bundle create base.bundle refs/heads/<default>`; bundle size ≤
+`CODE0_REPO_MAX_MB` (else 409 `repo_too_big`, nothing stored); `storage.put_file(builds/<id>/base.bundle)`;
+temp dir removed in `finally`. At most **2 clones per process** at once (a semaphore; the third → 503
+"code0 is copying other repositories right now. Try again in a minute."). Git LFS objects and submodules are
+not fetched (pointers / gitlinks stay as they are — Known limitations).
+
+### Publishing (`repo/publish.py`, R3-G)
+
+`run_once(build_id, *, user_id=None, budget_s=240) -> PublishOutcome`, single-flight per build: a session-level
+`pg_try_advisory_lock(hashtext('code0.publish:<id>'))` on a dedicated connection held for the whole run (a
+second caller gets `PublishOutcome(status="busy")` at once and the API answers with the current state):
+1. Load the build (`publishing`) and its change; the acting user = `user_id` (a "Try again" clicker, who then
+   becomes `acting_user_id`) or `acting_user_id`. Borrow `github:code.write` (errors → `publish_error` with the
+   plain sentence; build stays `publishing`).
+2. Fetch `builds/<id>/repo.bundle`; bare clone (fsck on, hooks off). Checks, each a refusal → `failed`
+   `publish_refused` with its sentence (no push happened): `refs/heads/code0/<id>` exists and equals
+   `result.head_sha`; `git merge-base --is-ancestor <base_sha> <head>`; head ≠ base; `git rev-list --count
+   base..head` ≤ 500; `git diff --name-only -z --no-renames base head` has no path under `.github/workflows/`
+   ("code0 changed the repo's CI workflow files, which it never pushes.") and none under `.code0/`; no blob
+   added/changed over 50 MB (`git diff --raw` + `cat-file -s`).
+3. Re-read the repo (`GET /repos/{full}`): it must still answer with `repo_id` (else `publish_error` "The
+   repository was renamed or replaced on GitHub."); `default_branch` must not be the push target.
+4. **Push** — the refspec is built from constants only: `dest = f"refs/heads/code0/{build_id}"`; asserted
+   `dest != f"refs/heads/{base_branch}"` and `dest != f"refs/heads/{default_branch}"`; argv `git push
+   --porcelain --no-verify <clone_url> <head>:<dest>` — no `--force`, no `--tags`, no `--all`/`--mirror`, no
+   other refspec. A rejected push → `publish_error` "A branch code0/<id> already exists on GitHub with other
+   work." (nothing is overwritten). "Everything up-to-date" (a repeat) is success.
+5. **Pull request:** `find_pull_request(full, head=<org>:code0/<id>, state=all)` — reuse an existing one
+   (update its body); else `create_pull_request(title="code0: <plan.summary ≤ 70>", head="code0/<id>",
+   base=<base_branch>, body=prbody.render(...), draft=(result.tests.status != "passed"),
+   maintainer_can_modify=false)`. A 422 for a missing base branch → `publish_error` "The base branch <b> no
+   longer exists on GitHub."
+6. Re-check the build is still `publishing` (a cancel while pushing → stop: the branch stays, no PR, logged
+   `publish_cancelled`); store `pushed_sha`, `pr_*`, `watch_until = now + 30 min`, `next_watch_at = now`;
+   `transition(publishing → succeeded, title "Pull request opened")`; event `pr_opened`.
+
+**Who runs it:** `POST /internal/builds/{id}/finished` for a `publishing` build runs `run_once(budget_s=240)`
+before answering (the worker waits up to 300 s for that call); the tick's `publish.sweep(budget_s=30)` retries
+builds whose `next_publish_at ≤ now` (backoff 1, 2, 5, 10, 30, then every 60 min; automatic retries stop 24 h
+after the first attempt, leaving "Try again"); `POST /api/builds/{id}/publish` (editor) runs it inside the
+request with the clicker's delegation. Locally the in-process loop sweeps every 10 s.
+> **Assumed:** tests run before the PR opens, so "draft until tests pass" is decided at opening: passed →
+> ready for review; failed / not run / none found → draft, and code0 never flips it later (no re-runs after
+> opening). This keeps the PR state honest without a GraphQL `markPullRequestReadyForReview` call.
+
+### The PR body (`repo/prbody.py`, R3-G — deterministic, no LLM)
+
+Sections in order: **Summary** (the change session's summary, else the plan summary), the request quoted
+("Requested by <name> in code0 (<team>)"), "Plan approved by <name> on <date>", link to the code0 change page;
+**Changes** (`git diff --name-status base..head`, each with the plan's `why` when the path matches); **Tests**
+(`Passed` / `Failed` / `Not run — <note>` / `No tests found — <detection rule>`, the command, counts and
+duration, then the output tail in a collapsed `<details>` code fence); **Risks**; **Screenshots** (a table
+Page | Before | After with `![before](<CODE0_PUBLIC_URL>/shots/<id>/<key>/before-1.png)` links, or
+"Screenshots weren't taken: <reason>."); **Preview** (the preview URL, "No preview deploy reported yet — code0
+checks the repo's deployments and statuses for 30 minutes.", or after the watch "This repo's CI didn't report
+a preview deploy."); **CI** ("3 checks: 2 passed, 1 pending · updated 14:32 UTC"); footer "Opened by code0 for
+<team>. code0 never merges — review and merge it yourself." and `<!-- code0:change:<build id> -->`.
+Untrusted text (request, plan, summary, risks, test tail, file paths) is escaped: `<`/`>` → `&lt;`/`&gt;`,
+`@name` → `@​name` (no mentions), and code tails go in a fence longer than any backtick run inside them.
+Total ≤ 60 000 chars (GitHub's limit is 65 536): the test tail is cut first, then the changes list.
+
+### CI and preview watcher (`repo/watch.py`, R3-G)
+
+`sweep(budget_s)` (tick, after the outbox; locally every 30 s): changes with `watch_until > now` and
+`next_watch_at ≤ now`, oldest first. Per change: borrow `github:read` for `acting_user_id` (failure → stop:
+`watch_until = now`, `watch_note` "code0 stopped checking CI: GitHub access ran out."); read `GET
+/repos/{full}/commits/{sha}/check-runs`, `GET …/commits/{sha}/status`, `GET /repos/{full}/deployments?sha=
+{sha}` and, for the newest deployments (≤ 5), `GET …/deployments/{id}/statuses`. **Preview rule:** the
+newest deployment whose `environment` does not match `(?i)prod` and that is not `production_environment`,
+with a `success` status → its `environment_url`, else its `target_url`; else a commit status whose `context`
+matches `(?i)(preview|deploy|vercel|netlify|render|staging|pages)` and `state == "success"` → `target_url`;
+only `https://` URLs count. When `ci` or `preview_url` changed: borrow `github:code.write`, re-render the body,
+`PATCH /repos/{full}/pulls/{n}` (body only). `next_watch_at = now + 60 s`. At `watch_until` one last body
+update. The watcher never touches the PR's draft state, title, branch or merge.
+
+### Screenshots and the mock: where they live and how they are linked (R3-E/F/G)
+
+- The worker uploads PNGs (checked for the PNG signature, ≤ 5 MB) to `builds/<id>/shots/{mock-<v>,before-<n>,
+  after-<n>}.png` through ordinary storage grants (its own prefix).
+- **Public route** `GET /shots/{build_id}/{key}/{name}` (`repo/shots.py`): the build must be a `repo_change`,
+  `key` must equal `repo_changes.shots_key` (constant-time; checked **before** any storage read), `name` must
+  match `^(before|after)-[1-5]\.png$|^mock-[1-4]\.png$`, the object must exist and start with the PNG
+  signature; anything else → the same plain 404. Headers: `Content-Type: image/png`,
+  `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control:
+  public, max-age=300`, `Referrer-Policy: no-referrer`. The PR body and the code0 UI both use these absolute
+  URLs on `CODE0_PUBLIC_URL`. GitHub's image proxy fetches them without cookies — hence public-by-unguessable-
+  link, exactly like demos. The raw mock HTML is never served by code0 (only its rendering).
+
+### Isolation (R3)
+
+Every new `/api/` route loads builds through `auth.scope.load_build` (another tenant's id → the R2 404);
+`POST /api/changes` resolves the repo only through the session user's own borrowed token (another team's repo →
+404 "Repo not found in your team's GitHub." — the fake and GitHub both answer 404 to a token of another org);
+background GitHub work runs only as the change's `acting_user_id`, checked to be in the build's tenant; the
+borrow cache is keyed by tenant and user; the internal endpoints keep the per-build bridge token rule. The
+route inventory (`tests/integration/tenancy/conftest.py` `CROSS_TENANT_MATRIX`) gains every new route, and
+`tests/integration/tenancy/test_cross_tenant_repo.py` covers each.
+
+### Security after R3
+
+- **No standing GitHub credential in production.** Installation tokens live in service memory only (≤ 1 h);
+  delegations (≤ 12 h) are stored encrypted under a key derived from the session secret. Someone with both the
+  database and the session secret could act on GitHub as a signed-in person for ≤ 12 h — the same blast radius
+  as forging that person's code0 session.
+- **The worker never holds a GitHub token** (B3 unchanged): a build session can read and run the tenant's code
+  (that is the job) but cannot push anything, let alone to the default branch; the service pushes exactly
+  `refs/heads/code0/<id>` after checking ancestry, paths and sizes.
+- `administration: write` rides only on the token of a first export's `POST /orgs/{org}/repos`; the
+  `GitHubClient` has no delete/settings/merge method, and a static test (`tests/unit/repo/test_no_merge.py`)
+  fails on any `/merge`, `DELETE /repos`, `PATCH /repos/{o}/{r}` (repo settings) or branch-protection path in
+  `src/code0/`.
+- **Prompt injection from repo content** is bounded by: the plan session can't change anything; a person
+  approves the plan; the change lands only as a PR a person reviews; workflow files are never pushed.
+  > **ACCEPTED RISK — PENDING-HUMAN owner acceptance:** pushing `code0/<id>` runs the repo's own CI (with the
+  > repo's Actions secrets, as for any teammate's branch in that repo) on code0-written code before anyone
+  > reviews it. Mitigations: the approved plan, no workflow-file edits, the tenant's own branch rules.
+- Screenshots of a private repo's app are public to anyone holding the link (like demos): the key is 32 random
+  bytes and appears only in the PR body and the team's code0 page.
+
+### R3 deploy plan (applying it is PENDING-DEPLOY / PENDING-HUMAN)
+
+1. **zer0 first.** The root merges the zer0 PR (R3-A). zer0 deploys through its GitHub Actions workflow
+   **Deploy** (`.github/workflows/deploy.yml`, `workflow_dispatch` on the chosen ref — `gh workflow run
+   deploy.yml --ref main`, default steps `deploy verify`); it refuses a commit whose CI jobs `test` and `site`
+   (`ci.yml`) are not both green, authenticates keyless (WIF provider `zer0-github`, SA
+   `zer0-deployer@ai-agent-boilerplate0`), runs `deploy/deploy.sh --apply`, then curls
+   `https://zer0.smalltech.in/health`. Configuration comes from the GitHub environment `production`; no new
+   zer0 variable or secret is needed.
+2. **GitHub App permissions** (PENDING-HUMAN per org): `zer0-by-smalltech` already has `contents: write`,
+   `administration: write`, `deployments: read` accepted on smallTechOrg; every other org's owner accepts the
+   updated permissions when GitHub asks (else Zer0 answers `temporarily_unavailable` with GitHub's message).
+3. **Per tenant in Zer0** (PENDING-HUMAN, tenant owner/admin): connect GitHub at `/admin/t/<t>/connections`
+   (if not yet); at `/admin/t/<t>/agent-links` add `code0 → github`, tick `github:read`, `github:code.write`,
+   `github:repo.create`, Enable; people who change repos need `editor` on code0.
+4. **code0:** `deploy/deploy.sh --apply` from the R3 commit — `image` (now with Chromium for screenshots;
+   larger image, same steps) → `migrate` (`0007_repo_changes`, expand-only: the R2 revision keeps serving on
+   it) → `job` → `demos` → `service` → `verify`. **No env, secret or IAM change** (`CODE0_GITHUB_SOURCE`
+   defaults to `zer0`; issuer and client secret are deployed). Every code0 user signs out and in once so code0
+   holds their delegation.
+5. **Deployed smoke** (PENDING-HUMAN): a smallTech editor exports a finished build (→ a new private repo in
+   smallTechOrg) and runs one repo change on a sandbox repo (e.g. `smallTechOrg/code0-sandbox`, created by a
+   person) → a PR opens (ready if its tests pass), never merged; both deleted afterwards by a person.
+6. **Infra follow-up (separate PR, after 5):** retire the `code0-github-token` secret and its accessor binding
+   in `product_code0.tf`, and drop the conditional `CODE0_GITHUB_TOKEN` mount from `deploy.sh`.
+
+**Rollback** = redeploy the R2 image after cancelling unfinished repo changes (the R2 image doesn't know the
+two new statuses): `UPDATE builds SET status = 'cancelled', finished_at = now(), updated_at = now() WHERE kind
+= 'repo_change' AND status NOT IN ('succeeded','failed','cancelled');`. The schema stays (expand-only); R2
+lists repo changes as ordinary cancelled/finished builds; export falls back to the R2 owner-only PAT rule.
+
+### Known limitations (R3)
+
+- **Toolchains:** the worker image has Python/uv, Node/npm and git. Other stacks (Go, Rust, JVM, Ruby, .NET…)
+  can be changed, but their tests run only if the session installs a user-local toolchain within the time cap;
+  otherwise the PR is a draft that says "Tests weren't run here: <reason>".
+- **Screenshots** need a single run command that serves on `$PORT` within 5 minutes without external services.
+- **Large repos:** > 500 MB refused; Git LFS content and submodules are not fetched.
+- **Publishing needs a live delegation** of the approver (≤ 12 h after their sign-in); otherwise an editor
+  presses "Try again" after signing in.
+- **Repos created by export** must be visible to Zer0's App installation: an installation on "selected
+  repositories" gains the repos its token creates (GitHub's behaviour for app-created repos — > **Assumed:**;
+  if not, the push fails "GitHub refused the token" and the org admin adds the repo to the installation).
+- The R2 one-instance assumptions (`--max-instances 1`) also cover the borrow cache and the clone semaphore.
+
 ## Round 2 design seams (R2–R4; detailed contracts come with each phase's spec pass)
 
 **R2 — multi-tenant (SMA-252).** Detailed above in "Multi-tenant (Round 2 R2)" (the R2 spec pass replaced
 the seam notes that stood here).
 
-**R3 — GitHub via Zer0 (SMA-250).**
-- *Borrowed token* (`github/borrow.py`): `Zer0TokenExchange.token(tenant, sub, scopes, repo=None) ->
-  BorrowedToken(token, expires_at, scopes)` — zer0 `spec/identity.md` C.1/C.5 exchange with
-  `audience=github`, signed with code0's Zer0 client credentials; cached until shortly before expiry, never
-  logged, never stored. The existing `GitHubClient` protocol gains `list_repos`, `create_branch_ref`,
-  `open_pull_request`, `update_pull_request`, `check_runs`, `deployments`; `push_env()` stays the only way a
-  token reaches git (service-side only).
-- *Repo change* (new capability file at R3's spec pass): a `repo_changes` row (tenant, repo, base sha,
-  branch `code0/<id>`, request, plan, status `planning → awaiting_approval → working → testing → pr_draft |
-  pr_open | failed | cancelled`, test command + result, PR URL, screenshot keys). The service clones the
-  repo into `builds/<id>/base.bundle` (the Phase 4 revision path), a worker execution writes the PLAN (read-
-  only session), an editor approves it (a question card of kind `plan`), a second execution works on the
-  branch and runs the detected tests, and the service pushes `code0/<id>` from the worker's bundle and opens
-  the PR — refusing any ref other than `refs/heads/code0/<id>`. No `/apps` demo, no cloud resources.
-- *Export:* `export/service.py` takes the token from `Zer0TokenExchange` and the org from the tenant's
-  GitHub connection; `CODE0_GITHUB_TOKEN` stays only as the local/test path.
+**R3 — GitHub via Zer0 (SMA-250).** Detailed above in "GitHub via Zer0 (Round 2 R3)" (the R3 spec pass
+replaced the seam notes; two seam details changed: the exchange needs a per-person **delegation** obtained at
+sign-in — Zer0 never lends for a bare `sub` — and the plan is a `repo_changes` record awaited in status
+`awaiting_approval`, not a question card, because a question card defaults on timeout and a plan must never be
+approved by a timeout).
+**R4 entry points** (the service functions R4's MCP tools call; no MCP change in R3): `repo.service.start_change`,
+`repo.service.approve_plan`, `repo.service.revise_plan`, `repo.service.describe`, `github.access.list_repos`,
+`github.access.status`, `github.access.get_access().borrow`, `repo.clone.clone_to_bundle` (for `ask_code`'s
+read-only clone). In R3 the MCP read tools still list and show `kind = 'mvp'` builds only.
 
 **R4 — Zer0 MCP (SMA-251).** New tools in `zer0/tools.py` on the same identity verification:
 `start_repo_change(repo, request)` (editor; returns the change id and its code0 link; approval in the UI or

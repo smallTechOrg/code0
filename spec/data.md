@@ -12,8 +12,9 @@ whole Phase-1 schema is created by migration `0001_initial` in the scaffold.
 
 Migrations (Alembic revision ids = file names, linear): `0001_initial` (S0), `0002_resume_attempts`
 (2C), **`0003_away_mode`** (Phase 3, slice 3A), **`0004_living_projects`** (Phase 4, slice 4A),
-**`0005_hardening`** (Phase 5, slice 5A), **`0006_multi_tenant`** (Round 2 R2, slice R2-A). Every field below marked "(0003)", "(0004)", "(0005)" or "(0006)" is added
-by that migration; each migration has a working `downgrade()`. No build applies a migration to the dev
+**`0005_hardening`** (Phase 5, slice 5A), **`0006_multi_tenant`** (Round 2 R2, slice R2-A),
+**`0007_repo_changes`** (Round 2 R3, slice R3-B). Every field below marked "(0003)", "(0004)", "(0005)",
+"(0006)" or "(0007)" is added by that migration; each migration has a working `downgrade()`. No build applies a migration to the dev
 database (spec/roadmap.md → Phases preamble). From `0005` on every migration is **expand-only** in its
 release (spec/architecture.md → Conventions → "Migrations (expand/contract)").
 
@@ -45,6 +46,26 @@ No data backfill: a NULL `bundle_kind` is resolved lazily (below).
 - `claude_status` is **not** dropped or renamed (expand-only): R2 code stops reading and writing it; a
   contract migration in a later release drops it (follow-up, not part of R2).
 - `downgrade()`: drops the index, `builds.claude_pool` and `claude_pool_status`.
+
+**`0007_repo_changes`** (Round 2 R3, slice R3-B; all expand — the R2 image keeps working on it while
+`migrate` runs before the service deploy; design: spec/architecture.md → "GitHub via Zer0 (Round 2 R3)"):
+- `builds.kind` text, **not null, server default `'mvp'`** (every existing row reads `mvp`, an R2 insert
+  that omits it gets `mvp`); check constraint `ck_builds_kind` (`kind IN ('mvp','repo_change')`).
+- new table `repo_changes` (below) with check constraint `ck_repo_changes_next_session`
+  (`next_session IN ('plan','change')`), FK `build_id → builds.id ON DELETE CASCADE`, FKs `approved_by`,
+  `acting_user_id → users.id`, index `ix_repo_changes_tenant` on `(tenant)`, partial index
+  `ix_repo_changes_watch` on `(next_watch_at) WHERE watch_until IS NOT NULL`, partial index
+  `ix_repo_changes_publish` on `(next_publish_at) WHERE next_publish_at IS NOT NULL`.
+- new table `zer0_delegations` (below), FK `user_id → users.id ON DELETE CASCADE`, index
+  `ix_zer0_delegations_expires_at` on `(expires_at)`.
+- No backfill, no rename, no drop. Two new **status values** (`awaiting_approval`, `publishing`) need no DDL
+  (`builds.status` is plain text without a check constraint).
+- `downgrade()`: drops `zer0_delegations`, `repo_changes` (with their indexes) and `builds.kind` with its
+  constraint. A downgrade with repo-change rows present first deletes them (`DELETE FROM builds WHERE kind =
+  'repo_change'` — events, cards and notifications of those builds go with them through the existing
+  delete order in the migration), so the R2 image never meets an unknown status. > **Assumed:** acceptable —
+  a downgrade is a local/scratch operation; production rollback keeps the schema (spec/architecture.md → "R3
+  deploy plan").
 
 ## Entities
 
@@ -120,6 +141,7 @@ surface gets a row from the verified identity claims (`linked: true` only — sp
 | intake_lease_until | timestamptz, nullable | (0005, M1) while an intake round runs: now + 420 s; cleared when the round ends. A lease in the past is free |
 | parked_at | timestamptz, nullable | (0005, H3) set when the worker exited on a usage-limit pause (status stays `paused`); cleared by the next worker's claim, by any terminal end (`finish()`) and by a retry — not by an interruption requeue. While set the build has no worker, no runner_ref, no bridge token |
 | claude_pool | text, nullable | (0006, Round 2 R2) the Claude login pool the build was dispatched on: `owner` (the owner login) or `tenant:<tenant>` (its tenant's own login). Written by the dispatcher in the `queued → running` transaction; kept through `running`/`waiting`/`paused` (parked too — a parked build resumes on the same login) and on the terminal status; set to NULL by every transition to `queued` (interruption requeue, hint & retry). NULL on a slot holder (pre-R2 image) = the pool its tenant maps to now, written to the row at its next claim |
+| kind | text, not null, default `mvp` | (0007, Round 2 R3) `mvp` (a build from an idea: intake, harness build, demo) \| `repo_change` (a change to an existing GitHub repo of the tenant → pull request; spec/capabilities/repo-change.md). Set at creation, never changed. A `repo_change` row has exactly one `repo_changes` row; its `title` = `"<owner/name>: <first line of the request>"` (≤ 120), `idea` = the request, `brief`/`phase1_path` null, `scope` `phase1`, `skip_intake` true, `bundle_kind` `base` from creation (its code is the cloned `base.bundle` until its first checkpoint), `demo_status` always `none` |
 Index (`tenant`, `status`, `queued_at`). (0006) index (`claude_pool`, `status`). (0004) Unique (`root_build_id`, `revision`); index (`parent_build_id`). (0005) trigger `builds_root_default`.
 
 ### question_cards — the intake conversation and in-build questions
@@ -144,7 +166,7 @@ Index (`tenant`, `status`, `queued_at`). (0006) index (`claude_pool`, `status`).
 |---|---|---|
 | build_id | text | → builds; pk part |
 | seq | int | pk part; 1..`builds.last_seq`, no gaps, no duplicates |
-| kind | text | `stage`, `status`, `progress`, `subagent`, `gate_pass`, `gate_fail`, `commit`, `note`, `intake_round`, `brief_ready`, `needs_you`, `answered`, `assumed`, `paused`, `resumed`, `demo_ready`, `failed`, `done`, `cancelled`, `retry` (Phase 3: "Retry 1 — hint from <name>", detail `{attempt, hint_excerpt ≤ 80}`) |
+| kind | text | `stage`, `status`, `progress`, `subagent`, `gate_pass`, `gate_fail`, `commit`, `note`, `intake_round`, `brief_ready`, `needs_you`, `answered`, `assumed`, `paused`, `resumed`, `demo_ready`, `failed`, `done`, `cancelled`, `retry` (Phase 3: "Retry 1 — hint from <name>", detail `{attempt, hint_excerpt ≤ 80}`). Round 2 R3 (repo changes; all server-only): `approved` ("Plan approved by <name>", detail `{plan_version}`), `plan_revision` ("<name> asked for changes to the plan", detail `{plan_version, feedback_excerpt ≤ 80}`), `pr_opened` ("Pull request #12 opened" / "Draft pull request #12 opened — tests didn't pass", detail `{url, number, draft}`). The plan becoming ready is a `needs_you` event with detail `{plan: true, plan_version}` (title "The plan is ready for your approval") — so notifications, the needs-you strip and the timeline treat it like any needs-you |
 | title | text | ≤ 120 chars, plain language |
 | detail | jsonb | small structured extras (stage value, counts, card_id, resets_at, url; `commit`: `sha` = short sha) — never raw transcript |
 | created_at | timestamptz | drives the timers |
@@ -188,7 +210,7 @@ Index (`status`, `next_attempt_at`).
 | id | uuid | pk |
 | build_id | text | → builds; the revision exported |
 | root_build_id | text | lineage; at most one `pending`/`running` export per lineage (partial unique index) |
-| repo_full_name | text, nullable | `smallTechOrg/<slug>-<root id>`; set as soon as the repo is resolved. Later exports of the lineage reuse the repo of the latest export that has one, whatever its status (recreated under the same name if it was deleted on GitHub) |
+| repo_full_name | text, nullable | `smallTechOrg/<slug>-<root id>` (Round 2 R3: `<the tenant's GitHub organisation>/<slug>-<root id>` — the org Zer0's borrowed token names, `github_account`); set as soon as the repo is resolved. Later exports of the lineage reuse the repo of the latest export that has one, whatever its status (recreated under the same name if it was deleted on GitHub) |
 | repo_url | text, nullable | GitHub `html_url` |
 | pushed_sha | text, nullable | full sha of the revision's `main` that was pushed |
 | status | text | `pending` \| `running` \| `done` \| `failed`; a `pending`/`running` row older than 15 min is marked `failed` ("The export was interrupted. Try again.") at service start, on read, and on the lineage's next export |
@@ -218,6 +240,62 @@ and dropped by a later contract migration.
 The `owner` row is shared by the owner tenant and every tenant on the fallback, so a limit hit by any of
 them pauses all of them (one Pro subscription). A worker's report from a fallback tenant's build is clamped
 to `now + 5 h` for this row (spec/architecture.md → "Login pools").
+
+### repo_changes — one row per repo-change build (0007, Round 2 R3)
+| Field | Type | Notes |
+|---|---|---|
+| build_id | text | pk; → builds (`kind = 'repo_change'`), on delete cascade |
+| tenant | text, not null | = `builds.tenant` (denormalised for the per-tenant cap and the isolation tests) |
+| repo_full_name | text, not null | `owner/name` exactly as GitHub returned it at creation |
+| repo_id | bigint, not null | GitHub's repo id (a renamed repo keeps it; publish refuses if the name now answers with another id) |
+| repo_url | text, not null | GitHub `html_url` |
+| base_branch | text, not null | the repo's default branch at creation |
+| base_sha | text, not null | 40 hex: that branch's head when code0 cloned it — the plan and the work start here |
+| branch | text, not null | `code0/<build_id>` — the only ref code0 ever pushes for this change |
+| request | text, not null | the person's change request, 10–4000 chars after `usertext.strip_user_tags` |
+| next_session | text, not null, default `plan` | `plan` \| `change` (check): which worker session the next dispatch runs. `plan` at creation and after "Ask for changes"; `change` after approval |
+| plan | jsonb, nullable | the latest `RepoPlan` (spec/agent.md §4.11), as validated by the service |
+| plan_version | int, not null, default 0 | +1 each time a plan is stored (1 = first plan) |
+| plan_mock_key | text, nullable | `builds/<id>/shots/mock-<plan_version>.png` when the worker rendered the plan's design mock |
+| plan_note | text, nullable | why there is no mock picture (plain sentence), else null |
+| detected_test | jsonb, nullable | `{command: str \| null, rule: str}` — the worker's deterministic test detection (spec/agent.md §4.11) |
+| feedback | jsonb, not null, default `[]` | "Ask for changes" history: `[{text, by: uuid, by_name, at, plan_version}]` (≤ 3 entries) |
+| approved_by | uuid, nullable | → users |
+| approved_at | timestamptz, nullable | |
+| approved_plan_version | int, nullable | the version the editor approved; the change session gets exactly that plan |
+| acting_user_id | uuid, nullable | → users: whose Zer0 delegation the service uses for this change's GitHub **writes** (push, pull request, body updates): the approver, replaced by whoever presses "Try again" on a stuck publish. Reads before approval use the requesting user |
+| result | jsonb, nullable | the worker's `RepoResult` (head, summary, risks, tests, screenshots) |
+| pushed_sha | text, nullable | the head code0 pushed to `refs/heads/code0/<id>` |
+| pr_number | int, nullable | |
+| pr_url | text, nullable | GitHub `html_url` of the pull request |
+| pr_draft | bool, nullable | as opened (draft iff the repo's tests did not pass) |
+| ci | jsonb, nullable | `{total, success, failure, pending, failing: [name ≤ 5], checked_at}` from check runs + commit statuses on `pushed_sha` |
+| preview_url | text, nullable | the repo's own preview/staging deploy for the branch, when its CI reports one (https only) |
+| watch_until | timestamptz, nullable | PR opened + 30 min: until then the watcher refreshes `ci` / `preview_url` and the PR body |
+| next_watch_at | timestamptz, nullable | next watcher visit (≥ 60 s apart) |
+| watch_note | text, nullable | why watching stopped early (e.g. "GitHub access ran out") |
+| publish_attempts | int, not null, default 0 | automatic publish attempts so far |
+| next_publish_at | timestamptz, nullable | when the tick retries a stuck publish; null = not scheduled (none pending, or the 24 h automatic window is over — "Try again" only) |
+| publish_error | text, nullable | the plain sentence of the last failed publish attempt; cleared on success |
+| shots_key | text, not null | 43-char url-safe random (32 bytes): the secret path part of this change's public screenshot URLs (`/shots/<id>/<key>/<name>`) |
+| created_at, updated_at | timestamptz, not null | |
+
+The change's visible **state** is derived, never stored (spec/api.md → `repo_change.state`): `planning` (queued /
+running with `next_session = plan`), `awaiting_approval`, `working` (queued / running / waiting / paused with
+`next_session = change`), `testing` (working and the latest stage event is `repo_test`), `publishing`, `pr_open`
+(`succeeded`), `failed`, `cancelled`.
+
+### zer0_delegations — one Zer0 delegation per person (0007, Round 2 R3)
+| Field | Type | Notes |
+|---|---|---|
+| user_id | uuid | pk; → users (one row per (tenant, person), as `users`), on delete cascade |
+| tenant | text, not null | = the user's tenant; the access layer refuses a row whose tenant differs from the build or session it is used for |
+| ciphertext | bytea, not null | Fernet ciphertext of the opaque `z0d_…` delegation Zer0 issued for this person's ID token at sign-in; the key is derived from `CODE0_SESSION_SECRET` (HKDF-SHA256, info `code0 zer0 delegation v1`), so no new secret |
+| expires_at | timestamptz, not null | now + Zer0's `expires_in` (12 h for an ID-token subject) |
+| created_at | timestamptz, not null | |
+A new sign-in replaces the row (upsert). Never sent to a client, never logged. Logging out of code0 keeps it
+(an approved change may still need it to open its pull request; "sign out everywhere" in Zer0 revokes it at
+Zer0). Rows expired more than 24 h ago are deleted by the tick's hourly pruning.
 
 ## Build lifecycle
 
@@ -276,6 +354,37 @@ A parked build can be cancelled at once and fails `usage_limit_stuck` past 24 h 
 `paused → paused` is not an edge (a second pause report while paused is `applied: false`); parking is a
 field change inside `paused`, not a status edge.
 
+**Round 2 R3 — repo changes (`kind = 'repo_change'`).** Two new non-terminal statuses that **hold no slot**
+(`SLOT_STATUSES` unchanged): `awaiting_approval` (a plan waits for an editor) and `publishing` (the work is
+done; the service is pushing the branch and opening the pull request).
+
+```
+queued ─dispatch─► running (plan session) ──plan stored──► awaiting_approval ──approve──► queued ─► running (change session)
+                     ▲                                        │   └─ask for changes─► queued ─► running (plan session) …
+                     │                                        └─cancel / idle 7 days─► cancelled
+running/waiting (change session) ──result stored──► publishing ──PR opened──► succeeded
+                                                        ├─refused (workflow files, …)──► failed
+                                                        └─cancel──► cancelled
+```
+
+New edges in `builds.lifecycle.ALLOWED` (all others unchanged; `lifecycle.transition` additionally refuses
+these edges for `kind = 'mvp'` and refuses `running`/`waiting` → `succeeded` for `kind = 'repo_change'` —
+a repo change succeeds only from `publishing`):
+
+| From | To (added) |
+|---|---|
+| `running` | `awaiting_approval` (plan stored), `publishing` (result stored) |
+| `waiting` | `publishing` (pending build cards cancelled first, as for `succeeded`) |
+| `awaiting_approval` | `queued` (approve, or ask for changes), `cancelled` (person, or idle > `CODE0_INTAKE_IDLE_DAYS`), `failed` (internal) |
+| `publishing` | `succeeded` (pull request opened), `failed` (`publish_refused`), `cancelled` |
+
+Entering `awaiting_approval` or `publishing` retires the bridge token (like a terminal transition: the
+retired token still works for `/finished` for 1 h) and frees the login-pool slot; `claude_pool` is kept
+until the next `→ queued`, which sets it NULL as before. A repo change is resumable after an interruption
+like a build; additionally a **plan** session needs no checkpoint (it restarts from `base.bundle`), so
+an interrupted plan session is re-queued whenever `resume_attempts < 2`. Hint & retry and iterate do not
+apply to repo changes (409, spec/api.md).
+
 **Partial demo (Phase 3).** Not stored: `demos.partial.last_gated_commit(events)` walks the build's
 events in `seq` order (`gate_pass` → ok; `gate_fail` → not ok; `commit` with a valid `detail.sha` while
 ok → that commit is gated, then ok resets; a `commit` whose `detail.sha` is missing or not 4–40 hex
@@ -292,7 +401,9 @@ serves (main or a sha); a partial demo extracts to `demos/<id>@<sha>/`.
 | `builds/<id>/repo.bundle` | `git bundle create --all` of the workspace (Phase 5: on a usage-limit pause it also holds `refs/code0/wip`, the uncommitted work — spec/agent.md §4.10; `main` is never touched by it) | worker, after each commit + at the end (Phase 5: by the background uploader, latest wins) |
 | `builds/<id>/state.json` | checkpoint: `{claude_session_id, last_seq, stage, phase, resume_attempts, repairs, transient_retries, head, session_snapshot, cwd, updated_at}` | with each bundle / session snapshot |
 | `builds/<id>/claude-session.tar.gz` | the Claude session transcript only: `<session_id>.jsonl` + `<session_id>/…` (sub-agent transcripts, tool results) from `~/.claude/projects/<encoded cwd>/` — never credentials, settings, memory or other sessions | worker, with a checkpoint whenever the transcript changed (slice 2C); Phase 3: also on a failure before the first commit (so a retry can `--resume`) |
-| `builds/<id>/base.bundle` | (Phase 4) a copy of the parent revision's code (its `repo.bundle`, or — Phase 5 — its own `base.bundle` when it has none), the starting point of an iterate revision and (Phase 5, H2) the revision's code until its first `repo.bundle` | service, when the revision is created (the worker may only touch its own prefix) |
+| `builds/<id>/base.bundle` | (Phase 4) a copy of the parent revision's code (its `repo.bundle`, or — Phase 5 — its own `base.bundle` when it has none), the starting point of an iterate revision and (Phase 5, H2) the revision's code until its first `repo.bundle`. (Round 2 R3) For a repo change: `git bundle create` of `refs/heads/<base_branch>` from the service's clone of the tenant's repo (history of the default branch only, no tags) | service, when the revision / repo change is created (the worker may only touch its own prefix) |
+| `builds/<id>/shots/mock-<v>.png` | (Round 2 R3) the rendered design mock of plan version `v` (1–4), PNG ≤ 5 MB | worker (plan session), through a grant |
+| `builds/<id>/shots/before-<n>.png`, `after-<n>.png` | (Round 2 R3) screenshots of page `n` (1–5) of the app at `base_sha` and at the branch head, PNG ≤ 5 MB | worker (change session), through a grant |
 
 From Phase 4 (B3) the worker reaches these keys only through short-lived signed URLs the service
 issues for keys under its own `builds/<id>/` prefix; `LocalBucket` stores the log as numbered chunks
@@ -319,6 +430,8 @@ every version of its secret / nulls the ciphertext. Phase 5 (L6) — per store:
 |---|---|---|
 | `builds`, `events`, `question_cards`, `exports`, `tenant_settings`, `users` | indefinitely | the product's history (a few KB per build) |
 | `web_sessions` | until 24 h after `expires_at` | hourly pruning in the tick (`DELETE … WHERE expires_at < now() - 24 h`) |
+| `zer0_delegations` (Round 2 R3) | until 24 h after `expires_at` | the same hourly pruning |
+| `repo_changes` (Round 2 R3) | indefinitely | history, like `builds` |
 | `notifications` | 90 days after `created_at` for `sent` / `skipped` / `failed` rows; `pending` rows always | hourly pruning in the tick |
 | storage `builds/<id>/stream/*` (raw logs), bundles, session snapshots | indefinitely by code0 | > **Assumed:** a GCS lifecycle rule (e.g. delete `stream/` chunks after 180 days) is the owner's call — documented in deploy/README.md, not applied by `deploy.sh` (PENDING-HUMAN) |
 | Cloud Logging | the `_Default` bucket's 30 days | platform default |

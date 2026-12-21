@@ -33,7 +33,7 @@ outside these prefixes and caps its own body at 256 KiB.
 |---|---|---|---|
 | GET | `/login` | public | renders the landing page (Round 2 R1; same as signed-out `/`): "Sign in with Zer0" and, when enabled, the dev sign-in box; honours `?next=` (path-only) and the known `?error=` codes. (Before R1: a small sign-in card served by 1F.) |
 | GET | `/auth/zer0/start?next=/path` | public | builds state, nonce, PKCE verifier; stores them in a signed, HttpOnly, 10-min cookie `code0_login`; 302 to Zer0 `authorization_endpoint` with `tenant=CODE0_ZER0_TENANT` (Round 2 R2: **no** `tenant` parameter — Zer0 uses the person's only tenant or shows its chooser) |
-| GET | `/auth/zer0/callback?code&state` | public | verifies state cookie, exchanges code (client_secret_basic), verifies ID token (spec/capabilities/sign-in.md), upserts user, creates session, sets `code0_session` (HttpOnly, SameSite=Lax, Secure unless local; Phase 5: 12 h lifetime), 302 to `next` (path-only) or `/`. Error → 403 HTML page with plain reason. Round 2 R2: the user and session are in the ID token's `tenant` (a valid slug, else "This sign-in could not be verified. Try again."; no role → "You don't have access to code0 in <tenant>. Ask a Zer0 admin.") |
+| GET | `/auth/zer0/callback?code&state` | public | verifies state cookie, exchanges code (client_secret_basic), verifies ID token (spec/capabilities/sign-in.md), upserts user, (Round 2 R3) exchanges the ID token for the person's Zer0 delegation and stores it encrypted (`github.delegations.exchange_at_sign_in` — never blocks the sign-in; outbound contract below), creates session, sets `code0_session` (HttpOnly, SameSite=Lax, Secure unless local; Phase 5: 12 h lifetime), 302 to `next` (path-only) or `/`. Error → 403 HTML page with plain reason. Round 2 R2: the user and session are in the ID token's `tenant` (a valid slug, else "This sign-in could not be verified. Try again."; no role → "You don't have access to code0 in <tenant>. Ask a Zer0 admin.") |
 | GET | `/auth/dev` | public, only if dev login enabled (else 404) | dev form: email, name, role (Round 2 R2: + optional tenant) |
 | POST | `/auth/dev` | same | form fields `email, name, role` → user `dev:<email>`, session, 302 `/`. Round 2 R2: optional `tenant` — empty → `CODE0_ZER0_TENANT`; else a valid slug (`^[a-z0-9][a-z0-9-]{1,30}$`) or 422 `validation` "Enter a team id: 2–31 lowercase letters, digits or dashes, starting with a letter or digit." (`detail.field = "tenant"`); the user is `dev:<email>` in that tenant |
 | POST | `/auth/logout` | viewer | deletes session, clears cookie, 302 `/login` |
@@ -119,6 +119,74 @@ through the same on-demand start/proxy; without one, the "No demo for this build
 | POST | `/api/tenant/claude/check` | admin | 4C (R2-D) | one real `claude -p "Reply with exactly: OK"` (kind `credential_check`, the intake argv `cli.intake_argv` — no tools — 60 s) with the tenant's credential env → 200 `{ok, message}` (message: "Claude login works" / the `auth` failure sentence / "Claude didn't answer"). Recorded in `tenant_settings`. No login at all (source `none`) → 409 "No Claude login for this team yet…" without any CLI call; store failure → 503 `unavailable`. At most one per tenant per 60 s (429-style 409 `conflict` "Try again in a minute."). Round 2 R2: decided by `require_login(tenant, "check")` — a team on the shared owner login → 409 "Test login checks your team's own Claude login. Your team uses smallTech's shared login." (`detail.reason = "claude_login_refused"`) without any CLI call — only while an owner login exists; with none, such a team gets the "No Claude login for this team yet…" 409 (`no_claude_login`); the owner tenant tests the owner login |
 
 Pages (4G): `/settings` — admin (others: 403 HTML page "Only code0 admins can change settings").
+
+**Round 2 R3 changes to the rows above:** `POST /api/builds/{id}/export/github` — the owner-only 409 is
+**gone**; every team exports into its own org with a token borrowed from Zer0 for the session user; the
+"`CODE0_GITHUB_TOKEN` unset" 409 becomes the GitHub access errors below (checked first after the tenant 404,
+before any row is written); `BuildDetail.github_available` = `github.access.available_hint(session user)`
+(no network). For a `kind = 'repo_change'` build, `retry`, `iterate` and `export/github` answer 409 `conflict`
+with `detail.reason = "repo_change"` ("Hint & retry isn't available for repo changes yet — start a new
+change." / "Repo changes can't be iterated — start a new change on the repo." / "This is a change to an
+existing repo — its code is in the pull request."), and `download.zip` answers 409 (same reason, "Repo changes
+have no download — the code is on GitHub.").
+
+## Round 2 R3 — GitHub via Zer0 and repo changes
+
+**GitHub access errors** (any route that borrows a token; `detail.reason` = `github_<reason>`; `detail.zer0`
+= Zer0's own sentence when it gave one, else absent):
+
+| reason | status | message |
+|---|---|---|
+| `not_configured` | 409 | "GitHub via Zer0 isn't set up for this code0 yet." (no `CODE0_ZER0_ISSUER` / client secret) |
+| `no_delegation` | 409 | "Sign out and sign in again so code0 can use GitHub for you." (no stored delegation, expired, or Zer0 `invalid_grant`) |
+| `not_connected` | 409 | "Connect GitHub for your team in Zer0 first." (Zer0 `invalid_target`: no connection, no link or link disabled) |
+| `scope` | 409 | "Your team's Zer0 admin needs to allow this for code0 on GitHub." (Zer0 `invalid_scope`: scope not ticked, or the person is not an editor of code0) |
+| `unavailable` | 503 | "GitHub or Zer0 is unavailable right now. Try again in a minute." |
+| `refused` | 409 | "code0 couldn't get GitHub access for you." |
+
+Build objects (Round 2 R3):
+- BuildSummary + `{kind: "mvp" | "repo_change", repo: null | {full_name, state}}` (`needs_you` is also true for
+  a build in `awaiting_approval`; `demo_url` is always null for repo changes).
+- BuildDetail + `{repo_change: null | RepoChange}` where
+  ```
+  RepoChange = {repo_full_name, repo_url, base_branch, base_sha, branch, request,
+    state: "planning"|"awaiting_approval"|"working"|"testing"|"publishing"|"pr_open"|"failed"|"cancelled",
+    plan: RepoPlan | null, plan_version, plan_mock_url: str | null, plan_note: str | null,
+    detected_test: {command, rule} | null,
+    feedback: [{text, by_name, at, plan_version}], revisions_left: 0..3,
+    approved_by: {name} | null, approved_at, approved_plan_version,
+    can_approve: bool,               # editor ∧ state awaiting_approval
+    tests: TestRun | null, summary: str | null, risks: [str],
+    shots: [{label, path, before_url, after_url}], shots_note: str | null,
+    pr: {number, url, draft, state} | null, preview_url, ci: {...} | null, watch_note,
+    publish_error: str | null, can_publish: bool}     # editor ∧ state publishing ∧ no publish running
+  ```
+  `RepoPlan` and `TestRun` exactly as spec/agent.md §4.11 (the plan's `mock_html` is **never** returned — only
+  `plan_mock_url`). Every `*_url` of a picture is absolute on `CODE0_PUBLIC_URL`: `/shots/<id>/<shots_key>/<name>`.
+
+| Method | Path | Auth | Slice | Behaviour |
+|---|---|---|---|---|
+| GET | `/api/github/status` | viewer | R3-C | `{available: bool, source: "zer0"\|"pat", account: str\|null, reason: null\|<GitHub access reason>, message: str\|null, zer0_message: str\|null}` for the **session user** in the session tenant: one `github:read` borrow (cached 60 s per user). Never a token. Always 200 (problems are in `reason`/`message`) |
+| GET | `/api/github/repos?q=` | editor | R3-C | `{account, repos: [{full_name, name, private, description (≤ 200), default_branch, pushed_at, html_url}], total}` — the repos Zer0's App installation on the team's org can see (`GET /installation/repositories`, ≤ 10 pages of 100), archived ones left out, `q` (≤ 100 chars) a case-insensitive substring of `full_name`, newest `pushed_at` first, ≤ 100 returned. GitHub access errors as above |
+| POST | `/api/changes` | editor | R3-E | body `{repo: "owner/name", request: str, notify?: bool}`. `repo` must match `^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$` (else 422 `validation`, `detail.field "repo"`); `request` 10–4000 chars after trimming and `usertext.strip_user_tags` (a raw request over 16 000 chars → 422 before any cleaning). Order of checks: validation → `claude.policy.require_login(tenant, "repo")` (409 as for builds) → ≤ 5 unfinished repo changes in the tenant (409 `conflict` "Your team already has 5 repo changes in progress — finish or cancel one first.", `detail.reason "too_many_changes"`) → borrow `github:read` for the session user (errors above) → `GET /repos/{repo}`: 404, or `owner` ≠ the token's `github_account` → **404 `not_found` "Repo not found in your team's GitHub."**; archived → 409 `repo_archived` "This repository is archived."; `size == 0` → 409 `repo_empty` "This repository is empty — there is nothing to change yet."; `size` over `CODE0_REPO_MAX_MB` → 409 `repo_too_big` "This repository is too big for code0 (over <CODE0_REPO_MAX_MB> MB)." (default 500) → the clone into `builds/<new id>/base.bundle` (spec/architecture.md → "Service-side clone"; ≤ 150 s, inside this request; a third concurrent clone → 503 "code0 is copying other repositories right now. Try again in a minute."; a clone/storage failure → 503 `unavailable` "code0 couldn't copy the repository. Try again in a minute.", nothing kept) → one transaction: `builds` row (`kind repo_change`, status `queued`, `notify` = body or the user's `notify_default`, stored back as the default) + `repo_changes` row + `queued` status event "Queued — code0 will read the repository and write a plan" → 201 `BuildDetail` |
+| POST | `/api/builds/{id}/plan/approve` | editor | R3-E | body `{plan_version: int}` → 202 `BuildDetail` (status `queued`, state `working`). 404 for another tenant / unknown id (R2 rule) and for a non-repo-change build ("Build not found."); 409 `conflict`, in order: not `awaiting_approval` ("This plan isn't waiting for approval.", `detail.reason "not_awaiting"`); `plan_version` ≠ the stored one ("The plan changed — reload the page to see the new one.", `detail.reason "plan_changed"`); `require_login(tenant, "repo")`; a `github:code.write` borrow for the approver fails (GitHub access errors). Effects: `approved_by/at`, `approved_plan_version`, `acting_user_id` = the approver, `next_session = change`, event `approved`, `awaiting_approval → queued`, dispatch nudge |
+| POST | `/api/builds/{id}/plan/revise` | editor | R3-E | body `{feedback: str}` (3–2000 chars after trimming and `strip_user_tags`; raw > 8000 → 422) → 202 `BuildDetail` (state `planning`). 409: not `awaiting_approval`; 3 revisions used ("This plan has been revised 3 times — approve it or start a new change.", `detail.reason "revisions_used"`); `require_login`. Effects: feedback appended, event `plan_revision`, `next_session = plan`, `→ queued` |
+| POST | `/api/builds/{id}/publish` | editor | R3-G | body `{}` — "Try again" for a stuck publish: only in `publishing` (else 409 "Nothing to publish."); runs `repo.publish.run_once(id, user_id=<session user>, budget_s=120)` **inside this request** with the clicker's delegation (who becomes `acting_user_id` when their borrow works; GitHub access errors as above) → 200 `BuildDetail` (now `succeeded`, or still `publishing` with `publish_error`); a publish already running → 200 with the current state |
+| POST | `/api/builds/{id}/cancel` | editor | (R3-E) | unchanged route; additionally `awaiting_approval` and `publishing` → `cancelled` at once (200; a publish in flight stops before opening the PR — a branch already pushed stays on GitHub) |
+
+**Public screenshots** (R3-G; not under `/api/`, no session, no origin guard): `GET
+/shots/{build_id}/{key}/{name}` → `image/png` (spec/architecture.md → "Screenshots and the mock"); any miss → 404
+plain page, identical for every reason.
+
+**Internal (R3; bridge token of the build; 409 unless the build holds its slot — `running`/`waiting`):**
+
+| Method | Path | Behaviour |
+|---|---|---|
+| POST | `/internal/builds/{id}/repo-plan` | (R3-E) body `{plan: RepoPlan, detected_test: {command, rule}, mock_key: "builds/<id>/shots/mock-<v>.png" \| null, mock_note: str \| null}` (≤ 1 MiB). Only for a `repo_change` build whose `next_session = plan` (else 409). The service re-validates `plan` (422 `validation` with the error list — the worker treats it as its repair round), checks `mock_key` is `mock-<plan_version+1>.png` under the build's own prefix and exists (else stores `plan_mock_key = null` with note "The mock picture was missing."), stores the plan (`plan_version + 1`), writes the `needs_you` event `{plan: true, plan_version}`, transitions `running → awaiting_approval` (retires the token, frees the slot) → 200 `{plan_version}`. The worker then calls `/finished` (retired token) |
+| POST | `/internal/builds/{id}/repo-result` | (R3-F) body `{result: RepoResult}`. Only for a `repo_change` build whose `next_session = change`. `result.head_sha` must equal the build's last checkpoint head (`POST …/checkpoint`) — else 409 "The work wasn't saved yet." (the worker re-uploads and retries); shot keys must be `builds/<id>/shots/{before,after}-<n>.png` and exist (missing ones dropped, `shots_note` says so). Stores `result`, cancels pending build cards, transitions `running`/`waiting → publishing` (retires the token, frees the slot), sets `next_publish_at = now` → 200 `{}`. The worker then calls `/finished` with a 300 s timeout, during which the service runs the first publish |
+| POST | `/internal/builds/{id}/finished` | unchanged contract; Round 2 R3: for a `publishing` build it first runs `repo.publish.run_once(id, budget_s=240)` (errors are recorded on the change, never in the response), then the dispatcher and the notify sweep as before |
+| POST | `/internal/builds/{id}/claim` | Round 2 R3: `WorkerBuild` + `{kind, repo_change: null \| {session: "plan"\|"change", repo_full_name, base_branch, base_sha, branch, request, feedback: [str], plan: RepoPlan \| null (the approved version, change sessions only), plan_version, test_command: str \| null}}`; `config` + `{repo_plan_max_min: 30}`. Claude env, token and every other field unchanged |
+| POST | `/internal/builds/{id}/transition` | Round 2 R3: `{to: "succeeded"}` from a `repo_change` build → `{applied: false, status}` (a repo change succeeds only by publishing); every other `to` unchanged |
 
 ## Zer0 MCP surface (slice 4F)
 
@@ -285,8 +353,67 @@ Push: `git push --porcelain --no-verify <clone_url> <sha>:refs/heads/main <sha>:
 `http.<git origin>.extraHeader` = `Authorization: Basic <base64("x-access-token:<token>")>`, scoped to
 the git host — `https://github.com/` for `https://api.github.com`, the API's own origin otherwise), never
 in the URL or argv. git runs with a scrubbed env (no system/global config, no prompts, no hooks).
-The fake (`tests/fixtures/fake_github.py`) implements the two REST calls and returns a `file://` bare
-repo as `clone_url`.
+The fake (`tests/fixtures/fake_github.py`) implements the two REST calls and serves bare repos over git
+smart-HTTP as `clone_url`.
+
+### Zer0 token exchange (Round 2 R3, slice R3-C) — Zer0 implements it today (identity.md C.1/C.5)
+
+```
+POST {token_endpoint}                       # from {CODE0_ZER0_ISSUER}/.well-known/openid-configuration (cached ≤ 1 h)
+Authorization: Basic base64(urlenc(CODE0_ZER0_CLIENT_ID) ":" urlenc(CODE0_ZER0_CLIENT_SECRET))
+Content-Type: application/x-www-form-urlencoded
+Accept: application/json
+
+# (1) at sign-in: ID token → delegation
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+&subject_token=<the ID token just verified>
+&subject_token_type=urn:ietf:params:oauth:token-type:jwt
+&requested_token_type=urn:zer0:params:oauth:token-type:delegation
+→ 200 {"access_token": "z0d_…", "issued_token_type": "urn:zer0:params:oauth:token-type:delegation",
+       "token_type": "N_A", "expires_in": 43200}
+
+# (2) per GitHub operation: delegation → GitHub installation token
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+&subject_token=<z0d_…>                      # locally only: "dev:<tenant>:<sub>" for a dev-login user
+&subject_token_type=urn:zer0:params:oauth:token-type:delegation
+&requested_token_type=urn:ietf:params:oauth:token-type:access_token
+&audience=github
+&scope=github:read                          # or "github:code.write", or "github:repo.create" (space-separated if several)
+→ 200 {"access_token": "<ghs_…>", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+       "token_type": "Bearer", "expires_in": <≤ 3600>, "scope": "github:read", "github_account": "<org login>"}
+```
+
+Errors: 401 `{"error": "invalid_client", …}` (logged at ERROR `zer0_exchange_unauthorized` — misconfiguration);
+400 `{"error": "invalid_grant" | "invalid_target" | "invalid_scope" | "invalid_request" |
+"temporarily_unavailable", "error_description": "<plain sentence>"}` → the GitHub access reasons above
+(`invalid_grant` → `no_delegation`, `invalid_target` → `not_connected`, `invalid_scope` → `scope`,
+`temporarily_unavailable` → `unavailable`, others → `refused`). code0's side: 10 s timeout per phase, no
+redirects followed (a 3xx → `unavailable`), proxy env ignored, response read up to 64 KB; a 200 whose body
+lacks a string `access_token`, an integer `expires_in` or (for `audience=github`) a `github_account` matching
+`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$` → `refused`. Tokens never logged, stored (except the encrypted
+delegation) or returned. The fake: `tests/fixtures/fake_zer0_exchange.py`.
+
+### GitHub REST + git (Round 2 R3 additions; borrowed token; service only)
+
+Same client, headers and no-redirect rule as slice 4E (`Authorization: Bearer <borrowed token>`):
+- `GET /installation/repositories?per_page=100&page=N` → `{total_count, repositories: [repo]}` (N = 1…10, stop
+  when a page has < 100).
+- `GET /repos/{owner}/{repo}` → repo JSON incl. `id`, `owner.login`, `private`, `size` (KB), `archived`,
+  `default_branch`, `pushed_at`, `description`, `clone_url`, `html_url`.
+- `POST /repos/{owner}/{repo}/pulls` `{title, head: "code0/<id>", base: "<default branch>", body, draft,
+  maintainer_can_modify: false}` → 201 `{number, html_url, draft, state, merged, head: {ref, sha}, base: {ref}}`;
+  422 "A pull request already exists" → find it instead; 422 on `base` → the base-branch error.
+- `GET /repos/{owner}/{repo}/pulls?head=<owner>:code0/<id>&state=all` → list (the first is used).
+- `PATCH /repos/{owner}/{repo}/pulls/{n}` `{body}` → 200 (body only — never `state`, `base`, `draft`).
+- `GET /repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100` → `{check_runs: [{name, status, conclusion}]}`.
+- `GET /repos/{owner}/{repo}/commits/{sha}/status` → `{statuses: [{context, state, target_url}]}`.
+- `GET /repos/{owner}/{repo}/deployments?sha={sha}&per_page=10` → `[{id, environment, production_environment}]`;
+  `GET /repos/{owner}/{repo}/deployments/{id}/statuses?per_page=10` → `[{state, environment_url, target_url}]`.
+- git: `git clone --bare --single-branch --branch <default> --no-tags <clone_url>` (read token) and `git push
+  --porcelain --no-verify <clone_url> <head>:refs/heads/code0/<id>` (code.write token), auth only through
+  `GIT_CONFIG_*` exactly as above.
+No other path is called: in particular no merge (`PUT …/pulls/{n}/merge`), no `DELETE /repos/…`, no repo
+`PATCH`, no branch protection, no `git push` to any other ref (static test `tests/unit/repo/test_no_merge.py`).
 
 ## Demos (slice 1E; Phase 5: the demos origin)
 

@@ -227,6 +227,38 @@ never red; round 2) on rows with an open card. (Phase 3) failed rows with a part
 retried builds show "Retry 1". (Phase 4) revisions show a chip "rev 2"; builds started from Slack a
 small Slack mark. On a phone the row stacks (title + meta, then badges and buttons, which wrap).
 
+**Round 2 R3 (slice R3-H) — "Change a repo" and repo changes in the list.**
+- **Change a repo card** (`repo-form`, editors only; under the New build card, same collapsed-on-phone rule
+  with its own toggle `repo-form-toggle` "+ Change a repo"). On first open it calls `GET /api/github/status`:
+  - not available → no form, only the muted sentence (`repo-unavailable`) = the API's `message` (e.g.
+    "Connect GitHub for your team in Zer0 first.") and, under it in small text, `zer0_message` when present
+    (`repo-unavailable-detail`); admins also get "Your Zer0 admin connects GitHub and enables code0 →
+    github on Zer0's Agent links page." (`repo-unavailable-admin`).
+  - available → heading **"Change one of your repos"**, one line "code0 reads the repo, shows you a plan to
+    approve, then opens a pull request. It never merges and never pushes to your main branch." and:
+    - **Repository** picker (`repo-picker`): a search box (`repo-search`, label "Repository", placeholder
+      "Search <account>'s repositories", debounced 300 ms → `GET /api/github/repos?q=`) over a `role=radiogroup`
+      list (`repo-options`, ≤ 8 visible, scrolls) of `role=radio` rows (`repo-option`): full name, a lock
+      icon + "private" for private repos, the description (one line, ellipsis) and "updated 3 days ago";
+      roving tabindex, arrow keys move, Space/Enter select; the chosen repo shows as a chip
+      (`repo-selected`, "acme-org/greeter · main") with "Change" to pick again. Empty result: "No repositories
+      match." Loading: "Loading repositories…". An error: the API sentence.
+    - Textarea **"What should change?"** (`repo-request`, 10–4000 chars, placeholder "e.g. Add a dark-mode
+      toggle to the settings page", same hint/counter rules as the idea box).
+    - Checkbox **"Notify me in Slack"** (`repo-notify`, pre-ticked from `prefs.notify_default`, disabled with
+      the Phase 3 note when `notify_available` is false).
+    - Button **Plan this change** (`repo-start`, disabled until a repo is chosen and the request is valid) →
+      `POST /api/changes`; while it runs the button says "Copying the repository…" (`aria-busy`) and a line
+      "This can take up to a minute for big repositories." appears; 201 → navigate to `/b/<id>`; an error
+      shows its sentence under the button (`repo-error`), keeping the inputs.
+- **Builds list rows of repo changes:** a chip "repo change" (`repo-chip`) and the repo full name in the meta
+  line; badges: "Planning" (queued/running with state `planning`), **"Needs your approval"** (amber, state
+  `awaiting_approval` — counts as needs-you for the dot, the "Needs me" filter and the strip), "Working",
+  "Testing", "Opening pull request" (`publishing`), "PR opened" (green; "Draft PR" grey when `pr.draft`),
+  Failed, Cancelled. No "Open demo" link. A "View PR" link (`row-pr-link`) when a PR exists.
+- **Needs-you strip** line for a plan: "<repo>: the plan is waiting for your approval" + **Review plan** (→
+  `/b/<id>`).
+
 ## Screen 3 — Build page (`/b/<id>`)
 **Page order (UI polish round 1).** While the build is live: header (with the rail and the Now
 line) → needs-you cards → the result panel (`result`; while live it shows only when the build is being
@@ -370,7 +402,60 @@ Headings (UI polish round 1): the code area is **"Get the code"** and the chat *
   "· version 06da413" — round 2: not "commit"); "Export again"
   on a newer revision pushes it to the same repo. Errors show the plain sentence. When
   `github_available` is false there is no button, only the muted line "GitHub export isn't set up for
-  this team yet." (`export-unavailable`).
+  this team yet." (`export-unavailable`). **Round 2 R3:** the link text names the team's org ("Exported to
+  acme-org/<name>"); when `github_available` is false the line is "Connect GitHub for your team in Zer0 to
+  export." (`export-unavailable`); a 409 from Export shows the API sentence (and `detail.zer0` in small text
+  under it).
+
+**Round 2 R3 (slice R3-H) — the build page of a repo change** (`kind = "repo_change"`; everything from
+`BuildDetail.repo_change`; no demo, no "Get the code", no "Ask for a change", no hint & retry, no brief panel):
+- **Header:** title "Change to <owner/name>" with the request under it in quotes (`repo-request-text`,
+  plain text, first 300 chars + "Show all"); meta "Started by <name> · from <base_branch> @ <base_sha 7> · created
+  12m ago" with a link to the repo (`repo-link`, new tab).
+- **Stage rail** (`stage-rail`, same component): Waiting → Reading → Plan → Approval → Working → Testing →
+  Pull request (keys `queued`, `repo_plan`, `awaiting_approval`, `repo_work`, `repo_test`, `publishing`,
+  `done`); on a phone "Step 4 of 7 · Approval · 3m".
+- **Now line:** planning "code0 is reading the repository and writing a plan."; awaiting_approval "The plan is
+  ready — an editor needs to approve it below." (viewers: "…waiting for an editor to approve it."); working /
+  testing as for builds; publishing "code0 is pushing branch code0/<id> and opening the pull request."; stuck
+  publishing "code0 couldn't open the pull request yet — see below.".
+- **Plan card** (`plan-card`, pinned like a needs-you card while `awaiting_approval`; heading (`h2`,
+  focusable) "code0's plan" + "version 2" when `plan_version > 1`):
+  - summary (bold); **Approach** (plain text, line breaks kept — no markdown renderer); **Files** table
+    (`plan-files`: path in monospace, a badge add / change / delete, why; on a phone each file is a stacked
+    row); **Tests code0 will run** (`plan-tests`: the command in monospace + its reason, or "No tests found
+    (<rule>) — the pull request will say so."); **Risks** list (`plan-risks`); **Questions for you**
+    (`plan-questions`, only when any: "Answer them with Ask for changes."); for UI changes **Design mock**
+    (`plan-mock`: the `plan_mock_url` image, max-width 100 %, alt "Mock of the intended design", a link "Open
+    full size" in a new tab; or the muted `plan_note`) and **Pages code0 will screenshot** (`plan-pages`).
+  - Editors while awaiting approval: **Approve plan** (`plan-approve`, primary; sends the shown
+    `plan_version`) and a disclosure **Ask for changes** (`plan-revise`): textarea `plan-feedback` (3–2000,
+    placeholder "e.g. Keep the old endpoint working too") + **Send to code0** (`plan-feedback-submit`) + "2
+    revisions left" (`plan-revisions-left`; at 0 the disclosure is replaced by "This plan can't be revised
+    again — approve it or cancel."). Under the buttons: "code0 works on branch code0/<id> and opens a pull
+    request into <base_branch>. Nothing is pushed until the work and tests are done." A 409 shows its
+    sentence inline (`plan-error`; `plan_changed` also reloads the plan).
+  - Viewers: the same card read-only + "An editor can approve this plan." (`plan-viewer`).
+  - After approval the card collapses to "Plan approved by Ana · 2:30 PM" (`plan-approved`) with a
+    disclosure to read it; earlier feedback is listed under "Changes asked for" (`plan-feedback-history`).
+- **Publishing panel** (`publish-panel`, state `publishing`): "Opening the pull request…"; with
+  `publish_error`: the sentence (`publish-error`) + **Try again** (`publish-retry`, editors, when
+  `can_publish`) — viewers see "An editor can try again.".
+- **Pull request panel** (`pr-panel`, state `pr_open`): heading "Pull request #12" + badge "Ready for review"
+  (green) or "Draft" (grey) (`pr-state`); **Open on GitHub** (`pr-link`, new tab); tests line (`pr-tests`):
+  "Tests passed — `uv run pytest -q` (23 passed, 41 s)" / "Tests failed — the pull request stays a draft
+  (2 of 23 failed)" / "Tests weren't run: <note>" / "No tests found (<rule>)", with a disclosure "Last lines
+  of the test output" (`pr-tests-tail`, monospace); **Preview** (`pr-preview`): the link, or "No preview
+  deploy reported yet" while watching, else "This repo's CI didn't report a preview deploy."; **CI**
+  (`pr-ci`): "3 checks: 2 passed, 1 pending" or the `watch_note`; **Screenshots** (`pr-shots`): per page a
+  row "Home (/)" with Before | After images (`pr-shot-before`, `pr-shot-after`; side by side ≥ 700 px,
+  stacked on a phone), or the muted `shots_note`; **Summary** and **Risks** from the result; the line "code0
+  never merges — review and merge it on GitHub." (`pr-no-merge`).
+- **Failed:** the Phase 1 failure panel with the taxonomy sentence (incl. `plan_invalid`, `no_changes`,
+  `publish_refused`) and "What you can do": "Start a new change" (→ `/` with the repo preselected — query
+  `?repo=<full_name>`).
+- Timeline rows: `approved` (green check), `plan_revision` (amber), `pr_opened` (big green row with the PR
+  link; grey when draft); the plan's `needs_you` row is amber like other needs-you rows.
 
 ## Screen 4 — Settings (`/settings`, Phase 4, admins only; Round 2 R2: any team's admins — below)
 - Heading "Settings — <tenant>"; section **Claude login** (`claude-login`, not a live region): which
@@ -412,6 +497,13 @@ heading stays "Settings — <tenant slug>". Changes, driven by `GET /api/tenant/
   login will use the code0 operator's login."
 - Saving a login hides the shared note at once (the PUT response has `shared: false`); removing it shows it
   again.
+
+**Round 2 R3 (slice R3-H) — GitHub section** (`github-settings`, read-only, below Claude login), from `GET
+/api/github/status` for the admin themself: available → "GitHub through Zer0: connected to **acme-org**."
+(`github-account`); not available → the API's `message` + `zer0_message`. Always the how-to
+(`github-howto`): "In Zer0, a team owner or admin connects GitHub (Connections) and, on Agent links, adds code0 →
+github with github:read, github:code.write and github:repo.create, then enables it. People who change repos need
+the editor role on code0." No token field: code0 stores no GitHub key.
 
 ## States & errors
 - Live-updates loss (build page): the banner "Reconnecting to live updates… the build itself is not
