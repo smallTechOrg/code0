@@ -11,6 +11,8 @@ Knobs for edge cases:
 - ``sign_with_other_key`` — sign with a key that is NOT in the JWKS (bad signature);
 - ``rotate_key()`` — new key + kid; the JWKS then publishes only the new key;
 - ``discovery_down`` — discovery answers 500;
+- ``exchange`` — an optional ``FakeZer0Exchange``: a token-exchange POST to ``/oauth2/token`` is forwarded
+  to it (``exchange.handle_token``) instead of being answered by this issuer;
 - counters ``jwks_fetches`` / ``discovery_fetches`` and the recorded ``authorize_params`` /
   ``token_requests``.
 """
@@ -52,6 +54,8 @@ class FakeIssuer:
         self.discovery_down = False
         self.discovery_overrides: dict[str, Any] = {}   # merged into discovery; None drops a key
         self.jwks_override: dict[str, Any] | None = None  # served instead of the real JWKS
+        self.exchange_requests: list[dict[str, Any]] = []   # token-exchange POSTs (not in token_requests)
+        self.exchange: Any = None   # optional FakeZer0Exchange (R3-C): token-exchange POSTs go to it
         self.jwks_fetches = 0
         self.discovery_fetches = 0
         self.authorize_params: list[dict[str, str]] = []
@@ -169,6 +173,21 @@ class FakeIssuer:
                 length = int(self.headers.get("Content-Length") or 0)
                 form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
                 auth = self.headers.get("Authorization", "")
+                if form.get("grant_type") == "urn:ietf:params:oauth:grant-type:token-exchange":
+                    issuer.exchange_requests.append({"form": form, "authorization": auth})
+                    if issuer.exchange is None:
+                        return self._json(400, {"error": "unsupported_grant_type"})
+                    status, body, headers = issuer.exchange.handle_token(
+                        auth, form, content_type=self.headers.get("Content-Type", ""))
+                    data = json.dumps(body).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    for k, v in headers.items():
+                        self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return None
                 issuer.token_requests.append({"form": form, "authorization": auth})
                 if issuer.token_status is not None:
                     return self._json(issuer.token_status, {"error": "invalid_grant"})

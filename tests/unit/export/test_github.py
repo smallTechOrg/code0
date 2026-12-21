@@ -40,7 +40,9 @@ def _client(handler, api_url="https://api.github.com"):
 def test_create_repo_request_and_result():
     c, seen = _client(lambda r: httpx.Response(201, json=REPO))
     info = c.create_repo("smallTechOrg", "lunch-abc", private=True, description="Lunch — built by code0")
-    assert info == RepoInfo("smallTechOrg/lunch-abc", REPO["html_url"], REPO["clone_url"], "main")
+    assert (info.full_name, info.html_url, info.clone_url, info.default_branch) == (
+        "smallTechOrg/lunch-abc", REPO["html_url"], REPO["clone_url"], "main")
+    assert info.owner == "smallTechOrg"
     (req,) = seen
     assert req.method == "POST" and str(req.url) == "https://api.github.com/orgs/smallTechOrg/repos"
     assert req.headers["authorization"] == f"Bearer {TOKEN}"

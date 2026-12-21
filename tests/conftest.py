@@ -59,6 +59,10 @@ for _k in ("CODE0_DEV_LOGIN", "CODE0_ZER0_ISSUER", "CODE0_HARNESS_DIR", "CODE0_H
     os.environ.pop(_k, None)
 
 
+# Round 2 R3 (R3-C): the fixture tenant repo carries its own pytest tests; code0's pytest never collects them.
+collect_ignore_glob = ["fixtures/repo_pyapp/*"]
+
+
 def pytest_collection_modifyitems(config, items):
     real = os.environ.get("CODE0_REAL_CLAUDE") == "1"
     e2e = os.environ.get("CODE0_REAL_E2E") == "1"
@@ -399,3 +403,61 @@ def gcs_bucket_factory(fake_gcs):
     yield make
     for b in made:
         b._stop.set()
+
+
+# ---- fake GitHub + fake Zer0 exchange (Round 2 R3, slice R3-C) -------------------------------------------
+
+
+def load_fixture_module(name: str, filename: str):
+    """Load ``tests/fixtures/<filename>`` once under ``code0_tests_<name>`` (shared with other conftests)."""
+    import importlib.util
+
+    key = f"code0_tests_{name}"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).parent / "fixtures" / filename)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
+
+
+@pytest.fixture
+def fake_github(tmp_path, monkeypatch):
+    """The fake GitHub (REST + git smart HTTP); ``CODE0_GITHUB_API_URL`` points at it."""
+    from code0.config import reset_settings
+
+    fake = load_fixture_module("fake_github", "fake_github.py").FakeGitHub(
+        root=tmp_path / "github").start()
+    monkeypatch.setenv("CODE0_GITHUB_API_URL", fake.url)
+    reset_settings()
+    try:
+        yield fake
+    finally:
+        fake.stop()
+        reset_settings()
+
+
+@pytest.fixture
+def fake_exchange(fake_github, monkeypatch):
+    """A fake Zer0 (a ``FakeIssuer`` with a ``FakeZer0Exchange`` attached, registered with ``fake_github``)
+    and ``CODE0_ZER0_ISSUER`` / ``_CLIENT_ID`` / ``_CLIENT_SECRET`` pointing at it. ``.issuer`` is the
+    ``FakeIssuer`` (sign-in)."""
+    from code0.config import reset_settings
+    from code0.github import access
+
+    issuer = load_fixture_module("fake_issuer", "fake_issuer.py").FakeIssuer().start()
+    exchange = load_fixture_module("fake_zer0_exchange", "fake_zer0_exchange.py").FakeZer0Exchange(
+        client_id=issuer.client_id, client_secret=issuer.client_secret, github=fake_github,
+        issuer=issuer)
+    issuer.exchange = exchange
+    monkeypatch.setenv("CODE0_ZER0_ISSUER", issuer.url)
+    monkeypatch.setenv("CODE0_ZER0_CLIENT_ID", issuer.client_id)
+    monkeypatch.setenv("CODE0_ZER0_CLIENT_SECRET", issuer.client_secret)
+    reset_settings()
+    access.reset_caches()
+    try:
+        yield exchange
+    finally:
+        issuer.stop()
+        access.reset_caches()
+        reset_settings()

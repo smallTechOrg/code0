@@ -169,9 +169,11 @@ def _submit_actionable() -> int:
 
 def _prune() -> int:
     from code0.auth.sessions import prune_expired
+    from code0.github.delegations import prune_all
     from code0.notify.outbox import prune
 
-    return _step("prune_sessions", prune_expired) + _step("prune_notifications", prune)
+    return (_step("prune_sessions", prune_expired) + _step("prune_notifications", prune)
+            + _step("prune_delegations", prune_all))
 
 
 def _wait_intake(deadline: float) -> None:

@@ -30,6 +30,7 @@ from code0.config import Settings, get_settings
 from code0.db.engine import session_scope
 from code0.db.models import User
 from code0.errors import AppError, error_page, unauthenticated
+from code0.github.delegations import exchange_at_sign_in
 from code0.logging import get_logger
 
 log = get_logger("code0.auth")
@@ -122,15 +123,18 @@ async def zer0_callback(request: Request, code: str = "", state: str = "", error
         log.warning("auth", extra={"sub": None, "tenant": exc.tenant, "decision": exc.decision})
         return _refused(exc.reason, retry=retry)
 
-    def _create() -> str:
+    def _create():
         with session_scope() as db:
             delete_session(db, request.cookies.get(COOKIE_NAME))  # this browser's previous session
             user = upsert_user(db, tenant=ident.tenant, sub=ident.sub, email=ident.email,
                                name=ident.name, picture=ident.picture)
             cookie, _ = create_session(db, user.id, ident.role)
-            return cookie
+            db.expunge(user)   # the delegation exchange below reads id/tenant/sub after this commit
+            return cookie, user
 
-    cookie = await run_in_threadpool(_create)
+    cookie, user = await run_in_threadpool(_create)
+    # R3: exchange the ID token for a Zer0 delegation (GitHub access); never raises, never blocks sign-in.
+    await run_in_threadpool(exchange_at_sign_in, token, user, settings)
     log.info("auth", extra={"sub": ident.sub, "tenant": ident.tenant,
                             "decision": f"allow:{ident.role.value}"})
     resp = RedirectResponse(ls.next, status_code=302)

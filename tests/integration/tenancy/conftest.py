@@ -57,6 +57,7 @@ API, SSE, EXPORT, INTERNAL = ("test_cross_tenant_api.py", "test_cross_tenant_sse
                               "test_cross_tenant_export_download.py", "test_cross_tenant_internal.py")
 MCP, SETTINGS, DEMOS = ("test_cross_tenant_mcp.py", "test_cross_tenant_settings_notify.py",
                         "test_demos_public.py")
+GITHUB = "test_cross_tenant_github.py"   # Round 2 R3 (R3-C)
 
 
 def _bridge(method: str, tail: str, test: str = "test_bridge_endpoints_refuse_another_builds_token"):
@@ -86,6 +87,9 @@ CROSS_TENANT_MATRIX: dict[str, Case] = {
     "PUT /api/tenant/claude": Case(SETTINGS, "test_tenant_claude_put_touches_only_its_own_tenant"),
     "DELETE /api/tenant/claude": Case(SETTINGS, "test_tenant_claude_delete_leaves_the_other_login"),
     "POST /api/tenant/claude/check": Case(SETTINGS, "test_tenant_claude_check_runs_on_its_own_login"),
+    # -- /api: GitHub via Zer0 (R3-C)
+    "GET /api/github/status": Case(GITHUB, "test_status_uses_only_the_session_tenants_delegation"),
+    "GET /api/github/repos": Case(GITHUB, "test_repos_never_include_another_tenants_repos"),
     # -- /internal
     **dict([
         _bridge("POST", "questions"), _bridge("GET", "questions/{card_id}"),
@@ -235,6 +239,31 @@ def world(tmp_path, make_user, make_build):
     b = _make_tenant(B_TENANT, "Acme Rocket", tmp_path, make_user, make_build)
     service.save_token(B_TENANT, B_LOGIN, b.admin.user_id)    # B's own saved login
     return SimpleNamespace(A=a, B=b)
+
+
+@pytest.fixture
+def github_world(world, fake_exchange, fake_github):
+    """``world`` + a live Zer0 delegation for every person and a fake GitHub connection per tenant
+    (``smalltech`` -> ``smallTechOrg``, ``acme`` -> ``acme-org``), one repository in each org (R3-C)."""
+    from datetime import timedelta
+
+    from code0.db.engine import session_scope
+    from code0.db.models import utcnow
+    from code0.github import access, delegations
+    from code0.github.exchange import Delegation
+
+    fake_exchange.connected.update({A_TENANT: "smallTechOrg", B_TENANT: "acme-org"})
+    for tenant in (world.A, world.B):
+        for person in (tenant.editor, tenant.admin, tenant.viewer):
+            who = SimpleNamespace(id=person.user_id, tenant=person.tenant)
+            with session_scope() as s:
+                delegations.save(s, who, Delegation(
+                    token=fake_exchange.make_delegation(person.tenant, person.sub),
+                    expires_at=utcnow() + timedelta(hours=12)))
+    fake_github.stub_repo("smallTechOrg/payroll")
+    fake_github.stub_repo("acme-org/rocket")
+    access.reset_caches()
+    return world
 
 
 # ---- helpers ------------------------------------------------------------------------------------------
