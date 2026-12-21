@@ -109,6 +109,12 @@ def test_0005_is_checked():
     assert "0005_hardening.py" in {p.name for p in _expand_only_revisions()}
 
 
+def test_0006_is_checked():
+    assert "0006_multi_tenant.py" in {p.name for p in _expand_only_revisions()}
+    assert check_revision_source((VERSIONS / "0006_multi_tenant.py").read_text(),
+                                 "0006_multi_tenant.py") == []
+
+
 @pytest.mark.parametrize("path", _expand_only_revisions(), ids=lambda p: p.name)
 def test_every_revision_from_0005_is_expand_only(path):
     assert check_revision_source(path.read_text(), path.name) == []

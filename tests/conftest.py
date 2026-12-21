@@ -25,6 +25,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tests" / "fixtures"
+OTHER_TENANT = "acme"   # Round 2 R2: the second tenant of the two-tenant tests
 FAKE_CLAUDE = FIXTURES / "fake_claude.py"
 FAKE_CLAUDE_BIN = f"{shlex.quote(sys.executable)} {shlex.quote(str(FAKE_CLAUDE))}"
 
@@ -99,6 +100,7 @@ def _isolated(tmp_path, monkeypatch, _database) -> Iterator[None]:
     """Fresh settings/engine/storage, temp data dir, clean tables for every test."""
     from sqlalchemy import text
 
+    from code0.claude.policy import reset_policy
     from code0.config import reset_settings, set_process_role
     from code0.db.engine import get_engine, reset_engine
     from code0.db.models import ALL_TABLES
@@ -111,6 +113,7 @@ def _isolated(tmp_path, monkeypatch, _database) -> Iterator[None]:
     reset_settings()
     reset_engine()
     reset_storage()
+    reset_policy()
     with get_engine().begin() as conn:
         conn.execute(text(f"TRUNCATE {', '.join(ALL_TABLES)} RESTART IDENTITY CASCADE"))
     yield
@@ -118,6 +121,7 @@ def _isolated(tmp_path, monkeypatch, _database) -> Iterator[None]:
     reset_engine()
     reset_settings()
     reset_storage()
+    reset_policy()
 
 
 @pytest.fixture
@@ -193,12 +197,15 @@ class SignedIn:
 
 @pytest.fixture
 def sign_in(make_user):
-    """``sign_in("editor")`` → SignedIn (cookie + csrf) for a fresh user."""
+    """``sign_in("editor")`` → SignedIn (cookie + csrf) for a fresh user; ``tenant=`` picks the team."""
     from code0.auth.sessions import create_session
     from code0.db.engine import session_scope
 
-    def _sign_in(role: str = "editor", email: str | None = None) -> SignedIn:
-        user = make_user(email=email or f"{role}-{uuid.uuid4().hex[:6]}@smalltech.in", name=role.title())
+    def _sign_in(role: str = "editor", email: str | None = None,
+                 tenant: str = "smalltech") -> SignedIn:
+        domain = "smalltech.in" if tenant == "smalltech" else f"{tenant}.example"
+        user = make_user(email=email or f"{role}-{uuid.uuid4().hex[:6]}@{domain}", name=role.title(),
+                         tenant=tenant)
         with session_scope() as s:
             cookie, row = create_session(s, user.id, role)
             return SignedIn(user.id, cookie, row.csrf_token, role)

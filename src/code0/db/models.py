@@ -233,6 +233,8 @@ class Build(Base):
         Index("ix_builds_parent_build_id", "parent_build_id"),
         # Phase 5 (0005): NULL = not known yet (pre-0005 rows), resolved lazily
         CheckConstraint("bundle_kind IN ('repo', 'base', 'none')", name="ck_builds_bundle_kind"),
+        # Round 2 R2 (0006): slot accounting per Claude login pool
+        Index("ix_builds_claude_pool_status", "claude_pool", "status"),
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True, default=new_build_id)
@@ -303,6 +305,10 @@ class Build(Base):
     # B3: SHA-256 of the one-time worker claim code issued at dispatch; cleared when claimed
     claim_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     claim_expires_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    # ---- Round 2 R2 (0006_multi_tenant) ----
+    # The Claude login pool the build was dispatched on (`owner` | `tenant:<t>`); NULL until dispatched.
+    claude_pool: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     # ---- Phase 5 (0005_hardening) ----
     # H2/M7: which stored bundle is this build's code (BundleKind); None = not known yet
     bundle_kind: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -376,6 +382,24 @@ class ClaudeStatus(Base):
     resets_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     message: Mapped[str] = mapped_column(Text, nullable=False, default="")
     updated_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow)
+
+
+class ClaudePoolStatus(Base):
+    """Usage-limit state per Claude login pool (0006; spec/data.md → claude_pool_status). Replaces the
+    tenant-keyed ``claude_status`` (kept, no longer written)."""
+
+    __tablename__ = "claude_pool_status"
+    __table_args__ = (
+        CheckConstraint("state IN ('ok', 'near_limit', 'limited')", name="ck_claude_pool_status_state"),
+    )
+
+    pool: Mapped[str] = mapped_column(Text, primary_key=True)
+    state: Mapped[str] = mapped_column(Text, nullable=False, default=ClaudeState.ok.value,
+                                       server_default=text("'ok'"))
+    resets_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    message: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default=text("''"))
+    updated_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow,
+                                                 server_default=text("now()"))
 
 
 class NotificationRow(Base):
@@ -455,4 +479,4 @@ class Export(Base):
 
 
 ALL_TABLES = ("users", "web_sessions", "builds", "question_cards", "events", "claude_status",
-              "notifications", "tenant_settings", "exports")
+              "notifications", "tenant_settings", "exports", "claude_pool_status")

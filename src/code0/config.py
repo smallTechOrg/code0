@@ -23,6 +23,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from code0.tenancy import valid_slug
+
 
 class ConfigError(ValueError):
     """Raised when the configuration is invalid; the app refuses to start."""
@@ -229,6 +231,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check(self) -> "Settings":
+        if not valid_slug(self.zer0_tenant):
+            raise ConfigError("CODE0_ZER0_TENANT must be a Zer0 tenant id: 2–31 lowercase letters, "
+                              "digits or dashes, starting with a letter or digit")
         if _process_role == "demos" and self.env == "local":
             raise ConfigError("the demos service (python -m code0 demos) refuses CODE0_ENV=local: "
                               "locally python -m code0 serves the demos app itself")
@@ -285,6 +290,11 @@ class Settings(BaseSettings):
     @property
     def session_secret_ephemeral(self) -> bool:
         return self._session_secret_ephemeral
+
+    @property
+    def owner_tenant(self) -> str:
+        """The owner tenant (``CODE0_ZER0_TENANT``): its Claude login is the owner login."""
+        return self.zer0_tenant
 
     @property
     def is_local(self) -> bool:

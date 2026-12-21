@@ -21,6 +21,7 @@ from typing import Any
 from code0.claude import cli, onboarding
 from code0.timefmt import iso
 from code0.claude.credentials import Source, get_credential_provider
+from code0.claude.policy import NO_LOGIN_MESSAGE
 from code0.config import Settings, get_settings
 from code0.db.engine import session_scope
 from code0.db.models import TenantSettings, User, utcnow
@@ -31,7 +32,6 @@ from .store import CredentialStoreError, get_store
 
 log = get_logger("code0.tenants")
 
-NO_LOGIN_MESSAGE = "No Claude login for this team yet — a code0 admin can add one in Settings."
 TOKEN_MIN, TOKEN_MAX = 20, 1000
 CHECK_PROMPT = "Reply with exactly: OK"
 CHECK_TIMEOUT_S = 60.0

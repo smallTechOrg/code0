@@ -46,6 +46,7 @@ class FakeIssuer:
         self.client_secret = client_secret
         self.key, self.kid = _new_key()
         self.claims: dict[str, Any] = {}
+        self.tenant = TENANT   # the ``tenant`` claim of the next mint() (R2: switch without touching claims)
         self.token_status: int | None = None
         self.sign_with_other_key = False
         self.discovery_down = False
@@ -101,7 +102,7 @@ class FakeIssuer:
         claims: dict[str, Any] = {
             "iss": self.url, "aud": self.client_id, "sub": self.subject,
             "email": "ana@smalltech.in", "email_verified": True, "name": "Ana Rao",
-            "picture": "https://example.test/ana.png", "tenant": TENANT, "roles": ["editor"],
+            "picture": "https://example.test/ana.png", "tenant": self.tenant, "roles": ["editor"],
             "iat": now, "exp": now + 300, "jti": secrets.token_hex(8),
         }
         if nonce is not None:
