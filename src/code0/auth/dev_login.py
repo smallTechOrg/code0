@@ -1,7 +1,7 @@
 """DEV SIGN-IN — local only (spec/capabilities/sign-in.md).
 
 A bypass of Zer0 for running code0 on a laptop: ``GET /auth/dev`` shows a form, ``POST /auth/dev``
-(``email``, ``name``, ``role``) signs in as user ``dev:<email>`` in ``CODE0_ZER0_TENANT``.
+(``email``, ``name``, ``role``) signs in as user ``dev:<email>`` in the optional ``tenant`` (a valid Zer0 tenant slug; empty = the owner tenant, ``CODE0_ZER0_TENANT``).
 
 It exists only when ``CODE0_DEV_LOGIN=1`` AND ``CODE0_ENV=local``; otherwise both routes answer 404
 (config refuses to start with dev login in any other environment). An unknown role falls back to
@@ -24,6 +24,7 @@ from code0.config import get_settings
 from code0.db.engine import session_scope
 from code0.db.models import Role
 from code0.errors import not_found, validation
+from code0.tenancy import SLUG_HINT, valid_slug
 from code0.logging import get_logger
 
 log = get_logger("code0.auth")
@@ -65,6 +66,7 @@ def page(next_path: str = "/") -> str:
         '<label>Email <input name="email" type="email" required></label>'
         '<label>Name <input name="name"></label>'
         f'<label>Role <select name="role">{options}</select></label>'
+        '<label>Team <input name="tenant" placeholder="default team"></label>'
         f'<input type="hidden" name="next" value="{html.escape(safe_next(next_path))}">'
         '<button type="submit">Sign in</button></form></main></body></html>'
     )
@@ -78,23 +80,27 @@ async def dev_form(next: str = "/"):  # noqa: A002 — the query parameter is ca
 
 @router.post("/auth/dev")
 async def dev_submit(request: Request, email: str = Form(""), name: str = Form(""),
-                     role: str = Form("viewer"), next: str = Form("/")):  # noqa: A002
+                     role: str = Form("viewer"), tenant: str = Form(""),
+                     next: str = Form("/")):  # noqa: A002
     _require_enabled()
     settings = get_settings()
     email = normalize_email(email)
     chosen = parse_role(role)
+    team = tenant.strip() or settings.owner_tenant
+    if not valid_slug(team):
+        raise validation(SLUG_HINT, {"field": "tenant"})
     display = name.strip()[:200] or email.split("@", 1)[0]
 
     def _create() -> str:
         with session_scope() as db:
             delete_session(db, request.cookies.get(COOKIE_NAME))  # this browser's previous session
-            user = upsert_user(db, tenant=settings.zer0_tenant, sub=f"dev:{email}", email=email,
+            user = upsert_user(db, tenant=team, sub=f"dev:{email}", email=email,
                                name=display)
             cookie, _ = create_session(db, user.id, chosen)
             return cookie
 
     cookie = await run_in_threadpool(_create)
-    log.info("auth", extra={"sub": f"dev:{email}", "tenant": settings.zer0_tenant,
+    log.info("auth", extra={"sub": f"dev:{email}", "tenant": team,
                             "decision": f"dev_login:{chosen.value}"})
     response = RedirectResponse(safe_next(next), status_code=302)
     set_session_cookie(response, cookie, settings)

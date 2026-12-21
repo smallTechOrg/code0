@@ -4,7 +4,7 @@
 - The login state (``state``, ``nonce``, PKCE ``code_verifier``, ``next``) lives in the signed, HttpOnly,
   10-minute ``code0_login`` cookie (itsdangerous, keyed by ``CODE0_SESSION_SECRET``).
 - ID token checks: RS256 signature, ``iss``, ``aud == client_id``, ``exp``/``iat`` (60 s skew),
-  no ``typ`` (Zer0 ID tokens carry none; a ``typ`` — e.g. the section-A ``"zer0-identity"`` header token — is refused so one kind can never be used as the other), ``nonce``, ``tenant == CODE0_ZER0_TENANT``, a known ``code0`` role.
+  no ``typ`` (Zer0 ID tokens carry none; a ``typ`` — e.g. the section-A ``"zer0-identity"`` header token — is refused so one kind can never be used as the other), ``nonce``, a ``tenant`` claim that is a valid Zer0 tenant slug (any tenant may sign in; the claim — never a setting — names the tenant), a known ``code0`` role.
 - Every refusal is an ``OidcError`` carrying a plain-English reason for the user. Tokens are never logged.
 """
 
@@ -26,6 +26,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from code0.config import Settings
 from code0.db.models import ROLE_ORDER, Role
+from code0.tenancy import valid_slug
 
 LOGIN_COOKIE = "code0_login"
 LOGIN_MAX_AGE = 600  # seconds
@@ -42,10 +43,11 @@ UNAVAILABLE = "Zer0 sign-in is unavailable right now."
 class OidcError(Exception):
     """A refused sign-in. ``reason`` is shown to the user; ``decision`` is logged."""
 
-    def __init__(self, reason: str, decision: str) -> None:
+    def __init__(self, reason: str, decision: str, tenant: str | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
         self.decision = decision
+        self.tenant = tenant  # the verified claim's tenant when known (for the auth log line)
 
 
 # ---- small helpers --------------------------------------------------------------------------
@@ -216,7 +218,7 @@ class OidcClient:
             "response_type": "code", "client_id": self.settings.zer0_client_id,
             "redirect_uri": redirect_uri(self.settings), "scope": "openid email profile",
             "state": ls.state, "nonce": ls.nonce, "code_challenge": code_challenge(ls.verifier),
-            "code_challenge_method": "S256", "tenant": self.settings.zer0_tenant,
+            "code_challenge_method": "S256",
         }
         sep = "&" if "?" in doc["authorization_endpoint"] else "?"
         return doc["authorization_endpoint"] + sep + urlencode(params)
@@ -248,7 +250,6 @@ class OidcClient:
         return token
 
     async def verify_id_token(self, token: str, nonce: str) -> Identity:
-        tenant = self.settings.zer0_tenant
         try:
             kid = jwt.get_unverified_header(token).get("kid")
         except jwt.PyJWTError:
@@ -284,11 +285,12 @@ class OidcClient:
         sent = claims.get("nonce")
         if not isinstance(sent, str) or not hmac.compare_digest(sent.encode(), nonce.encode()):
             raise OidcError(EXPIRED, "nonce_mismatch")
-        if claims.get("tenant") != tenant:
-            raise OidcError(NO_ACCESS.format(tenant=tenant), "wrong_tenant")
+        tenant = claims.get("tenant")
+        if not valid_slug(tenant):
+            raise OidcError("This sign-in could not be verified. Try again.", "bad_tenant")
         role = map_role(claims.get("roles"))
         if role is None:
-            raise OidcError(NO_ACCESS.format(tenant=tenant), "no_role")
+            raise OidcError(NO_ACCESS.format(tenant=tenant), "no_role", tenant=tenant)
         sub = claims["sub"]
         if not isinstance(sub, str) or not sub:
             raise OidcError("This sign-in could not be verified. Try again.", "bad_sub")

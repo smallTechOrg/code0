@@ -49,6 +49,36 @@ async def test_dev_login_form_is_labelled(dev_on, client):
     assert "DEV SIGN-IN — local only" in resp.text and 'name="role"' in resp.text
 
 
+async def test_dev_login_tenant_field(dev_on, client):
+    resp = await client.post("/auth/dev", data=GATE | {"tenant": "acme"})
+    assert resp.status_code == 302
+    assert (await client.get("/api/me")).json()["tenant"] == "acme"
+    with session_scope() as db:
+        user = db.execute(select(User)).scalar_one()
+        assert (user.tenant, user.sub) == ("acme", "dev:gate@smalltech.in")
+
+
+async def test_dev_login_empty_tenant_is_owner(dev_on, client):
+    resp = await client.post("/auth/dev", data=GATE | {"tenant": ""})
+    assert resp.status_code == 302
+    assert (await client.get("/api/me")).json()["tenant"] == "smalltech"
+
+
+async def test_dev_login_bad_tenant_is_422(dev_on, client):
+    resp = await client.post("/auth/dev", data=GATE | {"tenant": "Acme Corp"})
+    assert resp.status_code == 422
+    err = resp.json()["error"]
+    assert err["code"] == "validation" and err["detail"]["field"] == "tenant"
+    assert err["message"] == ("Enter a team id: 2–31 lowercase letters, digits or dashes, "
+                              "starting with a letter or digit.")
+    with session_scope() as db:
+        assert db.execute(select(User)).first() is None
+
+
+async def test_dev_form_has_tenant_input(dev_on, client):
+    assert '<input name="tenant"' in (await client.get("/auth/dev")).text
+
+
 async def test_unknown_role_gets_least_privilege(dev_on, client):
     await client.post("/auth/dev", data=GATE | {"role": "superuser"})
     assert (await client.get("/api/me")).json()["role"] == "viewer"

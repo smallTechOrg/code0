@@ -13,7 +13,8 @@ shows and a short ``decision`` for the ``event=auth`` log line):
    made-up ``kid``s cannot hammer Zer0.
 4. ``iss`` = the issuer, ``aud`` = code0's own name (``CODE0_ZER0_CLIENT_ID``, ``code0``), ``exp``,
    ``iat``, ``sub`` and ``jti`` required, 60 s leeway, ``exp - iat ≤ 300``, ``typ == "zer0-identity"``.
-5. ``tenant == CODE0_ZER0_TENANT`` (else "code0 here serves <tenant> only").
+5. ``tenant`` is a valid Zer0 tenant slug (``tenancy.valid_slug``; any tenant is accepted — missing or invalid
+   → ``INVALID``, decision ``invalid:bad_tenant``).
 6. role = ``roles[0]`` in ``viewer < editor < admin``; unknown/missing → no access.
 
 Extra claims read: ``linked`` (only ``true`` counts; a ``slack:`` subject is never linked),
@@ -33,6 +34,7 @@ from jwt.algorithms import RSAAlgorithm
 from code0.auth.oidc import OidcClient, OidcError
 from code0.config import Settings
 from code0.db.models import Role
+from code0.tenancy import valid_slug
 
 TYP = "zer0-identity"
 LEEWAY_S = 60
@@ -45,7 +47,6 @@ REPLAY_MAX = 100_000
 NO_ISSUER = "code0's Zer0 link isn't configured."
 MISSING = "code0 needs to know who is asking — ask through Zer0."
 INVALID = "Your Zer0 identity couldn't be verified. Try again."
-WRONG_TENANT = "code0 here serves {tenant} only."
 NO_ROLE = "You don't have access to code0. Ask a Zer0 admin."
 REPLAYED = "That request was already used once. Ask Zer0 again."
 
@@ -198,9 +199,9 @@ async def verify_identity(header: str | None, settings: Settings, oidc: OidcClie
     if claims.get("typ") != TYP:
         raise IdentityRefused(INVALID, "invalid:wrong_typ", sub=sub)
     tenant = claims.get("tenant")
-    if tenant != settings.zer0_tenant:
-        raise IdentityRefused(WRONG_TENANT.format(tenant=settings.zer0_tenant), "wrong_tenant",
-                              sub=sub, tenant=tenant if isinstance(tenant, str) else None)
+    if not valid_slug(tenant):
+        raise IdentityRefused(INVALID, "invalid:bad_tenant", sub=sub,
+                              tenant=tenant if isinstance(tenant, str) and len(tenant) <= 64 else None)
     role = first_role(claims.get("roles"))
     if role is None:
         raise IdentityRefused(NO_ROLE, "no_role", sub=sub, tenant=tenant)
@@ -264,4 +265,4 @@ replay_cache = ReplayCache()
 
 __all__ = ["Zer0Identity", "IdentityRefused", "verify_identity", "signing_key", "first_role",
            "ReplayCache", "replay_cache", "reset_refetch_limit", "NO_ISSUER", "MISSING", "INVALID",
-           "WRONG_TENANT", "NO_ROLE", "REPLAYED", "MAX_LIFETIME_S", "LEEWAY_S"]
+           "NO_ROLE", "REPLAYED", "MAX_LIFETIME_S", "LEEWAY_S"]

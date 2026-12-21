@@ -25,6 +25,7 @@ from code0.auth.sessions import (
     COOKIE_NAME, CSRF_HEADER, CurrentUser, clear_session_cookie, create_session, current_user,
     delete_session, require_role, set_session_cookie, upsert_user,
 )
+from code0.claude.policy import describe
 from code0.config import Settings, get_settings
 from code0.db.engine import session_scope
 from code0.db.models import User
@@ -92,7 +93,7 @@ async def zer0_start(request: Request, next: str = "/"):  # noqa: A002
     try:
         url = await oidc_client(request, settings).authorize_url(ls)
     except OidcError as exc:
-        log.warning("auth", extra={"sub": None, "tenant": settings.zer0_tenant, "decision": exc.decision})
+        log.warning("auth", extra={"sub": None, "tenant": None, "decision": exc.decision})
         return _refused(exc.reason, status=503, retry=_retry_url(ls.next))
     resp = RedirectResponse(url, status_code=302)
     resp.set_cookie(LOGIN_COOKIE, dump_login_state(settings, ls), max_age=LOGIN_MAX_AGE,
@@ -118,7 +119,7 @@ async def zer0_callback(request: Request, code: str = "", state: str = "", error
         token = await client.exchange_code(code, ls.verifier)
         ident = await client.verify_id_token(token, ls.nonce)
     except OidcError as exc:
-        log.warning("auth", extra={"sub": None, "tenant": settings.zer0_tenant, "decision": exc.decision})
+        log.warning("auth", extra={"sub": None, "tenant": exc.tenant, "decision": exc.decision})
         return _refused(exc.reason, retry=retry)
 
     def _create() -> str:
@@ -169,10 +170,13 @@ def me(user: CurrentUser = Depends(require_viewer)):
     with session_scope() as db:
         notify_default = db.execute(
             select(User.notify_default).where(User.id == user.user_id)).scalar_one_or_none()
+    login = describe(user.tenant)
     return {
         "user": {"id": str(user.user_id), "email": user.email, "name": user.name,
                  "picture": user.picture},
         "tenant": user.tenant,
+        "owner_tenant": user.tenant == get_settings().owner_tenant,
+        "claude_login": {"source": login.source, "shared": login.shared},
         "role": user.role.value,
         "csrf_token": user.csrf_token,
         "dev": user.sub.startswith("dev:"),

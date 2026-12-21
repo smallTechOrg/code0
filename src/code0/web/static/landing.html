@@ -38,6 +38,8 @@
               <option value="admin">admin</option>
             </select>
           </label>
+          <label>Team <input name="tenant" type="text" data-testid="dev-tenant" id="dev-tenant" placeholder="default team" autocomplete="off"></label>
+          <p class="muted small">Zer0 tenant id, e.g. acme — leave empty for the default team</p>
           <input type="hidden" name="next" id="dev-next" value="/">
           <button type="submit" class="btn" data-testid="dev-submit">Dev sign-in</button>
         </form>

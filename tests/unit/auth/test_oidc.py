@@ -121,7 +121,13 @@ async def test_valid_token_verifies(fake_issuer, client):
     ({"aud": "sales0"}, "wrong_aud", "not issued for code0"),
     ({"iss": "https://evil.example"}, "wrong_iss", "unexpected issuer"),
     ({"exp": int(time.time()) - 120, "iat": int(time.time()) - 500}, "expired", "expired"),
-    ({"tenant": "othertenant"}, "wrong_tenant", "don't have access to code0 in smalltech"),
+    ({"tenant": "Acme"}, "bad_tenant", "could not be verified"),
+    ({"tenant": "a"}, "bad_tenant", "could not be verified"),
+    ({"tenant": "x" * 32}, "bad_tenant", "could not be verified"),
+    ({"tenant": 7}, "bad_tenant", "could not be verified"),
+    ({"tenant": ["acme"]}, "bad_tenant", "could not be verified"),
+    ({"tenant": None}, "bad_tenant", "could not be verified"),
+    ({"tenant": "acme", "roles": []}, "no_role", "don't have access to code0 in acme"),
     ({"roles": None}, "no_role", "Ask a Zer0 admin"),
     ({"roles": ["superuser"]}, "no_role", "Ask a Zer0 admin"),
     ({"typ": "something-else"}, "wrong_typ", "could not be verified"),
@@ -138,6 +144,11 @@ async def test_refusals(fake_issuer, client, overrides, decision, reason_part):
     if decision:
         assert exc.value.decision == decision
     assert reason_part.lower() in exc.value.reason.lower()
+
+
+async def test_other_tenant_is_accepted(fake_issuer, client):
+    ident = await client.verify_id_token(fake_issuer.mint(nonce="n1", tenant="acme"), "n1")
+    assert ident.tenant == "acme" and ident.role is Role.editor
 
 
 async def test_clock_skew_within_60s_is_accepted(fake_issuer, client):
@@ -193,7 +204,7 @@ async def test_discovery_is_cached(fake_issuer, client):
     assert fake_issuer.discovery_fetches == 1
 
 
-async def test_authorize_url_carries_pkce_and_tenant(fake_issuer, client):
+async def test_authorize_url_carries_pkce_and_no_tenant(fake_issuer, client):
     from urllib.parse import parse_qs, urlsplit
 
     ls = LoginState.new("/")
@@ -203,7 +214,7 @@ async def test_authorize_url_carries_pkce_and_tenant(fake_issuer, client):
     assert q["state"] == ls.state and q["nonce"] == ls.nonce
     assert q["code_challenge_method"] == "S256"
     assert q["code_challenge"] == oidc.code_challenge(ls.verifier)
-    assert q["tenant"] == "smalltech"
+    assert "tenant" not in q
     assert q["redirect_uri"] == "http://localhost:8001/auth/zer0/callback"
 
 

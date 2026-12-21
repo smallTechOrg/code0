@@ -126,6 +126,7 @@ def test_signed_out_home_is_the_landing(server, browser, shots_dir, width, heigh
         assert box["height"] >= 44 and box["width"] >= 44, box
         expect(page.get_by_test_id("header-signin")).to_be_visible()
         expect(page.get_by_test_id("dev-login-form")).to_be_visible()
+        expect(page.get_by_test_id("dev-tenant")).to_be_visible()
         no_sideways_scroll(page)
         # dark everywhere: colour-scheme, a near-black ground, and no third-party request was needed
         assert "dark" in page.evaluate("() => getComputedStyle(document.documentElement).colorScheme")

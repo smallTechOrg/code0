@@ -344,7 +344,7 @@ async def test_tokens_never_appear_in_logs_or_results(zer0, signer, make_build, 
     ``event=auth`` lines carry sub, tenant, tool and decision."""
     make_build(title="Something")
     tokens = [signer.mint_identity(role="editor"), signer.mint_identity(role="viewer"),
-              signer.mint_identity(tenant="acme"), signer.mint_identity(aud="sales0"),
+              signer.mint_identity(tenant="ACME"), signer.mint_identity(aud="sales0"),
               signer.mint_unlinked()]
     results = []
     for i, token in enumerate(tokens):
@@ -363,5 +363,5 @@ async def test_tokens_never_appear_in_logs_or_results(zer0, signer, make_build, 
     assert len(lines) == 15
     for line in lines:
         assert {"sub", "tenant", "tool", "decision"} <= set(line.__dict__)
-    assert {line.decision for line in lines} >= {"allowed", "below_editor", "wrong_tenant",
+    assert {line.decision for line in lines} >= {"allowed", "below_editor", "invalid:bad_tenant",
                                                  "invalid:wrong_aud", "unlinked"}

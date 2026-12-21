@@ -70,7 +70,7 @@ async def test_valid_flow_creates_user_session_and_redirects(fake_issuer, client
         == challenge
     assert fake_issuer.token_requests[0]["authorization"].startswith("Basic ")
     params = fake_issuer.authorize_params[0]
-    assert params["tenant"] == "smalltech" and params["scope"] == "openid email profile"
+    assert "tenant" not in params and params["scope"] == "openid email profile"
     assert params["code_challenge_method"] == "S256" and params["client_id"] == "code0"
 
 
@@ -115,7 +115,7 @@ async def test_missing_login_cookie_refused(fake_issuer, client):
 
 @pytest.mark.parametrize("claims,reason", [
     ({"nonce": "not-the-one"}, "Sign-in expired, try again."),
-    ({"tenant": "othertenant"}, "You don&#x27;t have access to code0 in smalltech. Ask a Zer0 admin."),
+    ({"tenant": "Acme"}, "This sign-in could not be verified. Try again."),
     ({"roles": []}, "You don&#x27;t have access to code0 in smalltech. Ask a Zer0 admin."),
     ({"aud": "sales0"}, "This sign-in was not issued for code0."),
 ])
@@ -176,3 +176,70 @@ async def test_not_configured_says_so(client):
     assert "Sign-in is not configured." in resp.text
     resp = await client.get("/auth/zer0/callback?code=x&state=y")
     assert resp.status_code == 404
+
+
+async def test_other_tenant_signs_in_and_is_shared(fake_issuer, client):
+    fake_issuer.tenant = "acme"
+    fake_issuer.claims = {"roles": ["editor"]}
+    resp = await _sign_in(client, "/b/1")
+    assert resp.status_code == 302 and resp.headers["location"] == "/b/1"
+    assert all("tenant" not in p for p in fake_issuer.authorize_params)
+    users, _ = _rows()
+    assert [(u[0], u[1]) for u in users] == [("acme", fake_issuer.subject)]
+    body = (await client.get("/api/me")).json()
+    assert body["tenant"] == "acme" and body["owner_tenant"] is False
+    assert body["claude_login"] == {"source": "owner", "shared": True}
+
+
+async def test_owner_tenant_is_not_shared(fake_issuer, client):
+    fake_issuer.tenant = "smalltech"
+    assert (await _sign_in(client)).status_code == 302
+    body = (await client.get("/api/me")).json()
+    assert body["owner_tenant"] is True and body["claude_login"]["shared"] is False
+
+
+async def test_same_sub_in_two_tenants_is_two_users(fake_issuer, app):
+    import httpx
+
+    out = {}
+    for tenant in ("smalltech", "acme"):
+        fake_issuer.tenant = tenant
+        transport = httpx.ASGITransport(app=app)
+        c = httpx.AsyncClient(transport=transport, base_url="http://testserver")
+        assert (await _sign_in(c)).status_code == 302
+        out[tenant] = c
+    users, sessions = _rows()
+    assert sorted(u[0] for u in users) == ["acme", "smalltech"] and len(sessions) == 2
+    for tenant, c in out.items():
+        assert (await c.get("/api/me")).json()["tenant"] == tenant
+    first = out["smalltech"]
+    resp = await first.post("/auth/logout", headers={"X-CSRF-Token": (await first.get("/api/me")).json()["csrf_token"]})
+    assert resp.status_code == 302
+    assert (await first.get("/api/me")).status_code == 401
+    assert (await out["acme"].get("/api/me")).status_code == 200
+    for c in out.values():
+        await c.aclose()
+
+
+@pytest.mark.parametrize("claim", [None, "Acme", "a", "x" * 32, 7, ["acme"]])
+async def test_bad_tenant_claim_refused(fake_issuer, client, claim, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    fake_issuer.claims = {"tenant": claim}
+    resp = await _sign_in(client)
+    assert resp.status_code == 403
+    assert "This sign-in could not be verified. Try again." in resp.text
+    assert "code0_session=" not in resp.headers.get("set-cookie", "")
+    assert _rows() == ([], [])
+    lines = [r for r in caplog.records if r.getMessage() == "auth"]
+    assert lines and lines[-1].decision == "bad_tenant"
+
+
+async def test_other_tenant_without_role_names_that_tenant(fake_issuer, client):
+    fake_issuer.tenant = "acme"
+    fake_issuer.claims = {"roles": []}
+    resp = await _sign_in(client)
+    assert resp.status_code == 403
+    assert "You don&#x27;t have access to code0 in acme. Ask a Zer0 admin." in resp.text
+    assert _rows() == ([], [])

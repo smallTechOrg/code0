@@ -163,12 +163,26 @@ async def test_wrong_typ_is_refused(zer0, signer, all_logs):
     _refused(await _list(zer0, signer.mint_identity(typ=None)), INVALID)
 
 
-async def test_wrong_tenant_is_refused(zer0, signer, all_logs):
+async def test_other_tenant_is_accepted(zer0, signer, all_logs):
     sub = "u_acme00000000000000"
-    _refused(await _list(zer0, signer.mint_identity(sub=sub, tenant="acme")),
-             "code0 here serves smalltech only.")
+    result = await _list(zer0, signer.mint_identity(sub=sub, tenant="acme"))
+    assert result.is_error is False
     line = auth_lines(all_logs)[-1]
-    assert (line.sub, line.tenant, line.decision) == (sub, "acme", "wrong_tenant")
+    assert (line.sub, line.tenant, line.decision) == (sub, "acme", "allowed")
+
+
+async def test_invalid_tenant_is_refused(zer0, signer, all_logs):
+    sub = "u_bad000000000000000"
+    for claim, logged in (("ACME", "ACME"), ("x" * 40, "x" * 40), (None, None), (7, None)):
+        _refused(await _list(zer0, signer.mint_identity(sub=sub, tenant=claim)), INVALID)
+        line = auth_lines(all_logs)[-1]
+        assert (line.sub, line.tenant, line.decision) == (sub, logged, "invalid:bad_tenant")
+    _refused(await _list(zer0, signer.mint_identity(sub=sub, tenant="y" * 65)), INVALID)
+    assert auth_lines(all_logs)[-1].tenant is None
+
+
+def test_wrong_tenant_refusal_is_gone():
+    assert not hasattr(identity, "WRONG_TENANT")
 
 
 async def test_no_role_is_refused(zer0, signer, all_logs):
@@ -235,7 +249,7 @@ async def test_identity_is_verified_per_call_not_per_session(zer0, signer):
     """One MCP session, three calls: each is judged by its own header."""
     async with zer0.session(signer.mint_identity(role="viewer")) as client:
         assert (await client.call_tool("list_builds", {})).is_error is False
-        zer0.use_identity(client, signer.mint_identity(tenant="acme"))
+        zer0.use_identity(client, signer.mint_identity(tenant="ACME"))
         assert (await client.call_tool("list_builds", {})).is_error is True
         zer0.use_identity(client, None)
         assert (await client.call_tool("list_builds", {})).is_error is True
