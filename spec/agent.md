@@ -44,7 +44,7 @@ Considered and rejected:
               questions → question card → person / timeout default ──┐
               brief     → builds.brief, status=queued                │
                                                                       ▼
- DISPATCHER (one per tenant at a time) ──► BuildRunner.start(build)   [server process]
+ DISPATCHER (one per Claude login pool at a time; before R2: per tenant) ──► BuildRunner.start(build)   [server process]
                                                 │ LocalRunner: subprocess `python -m code0.worker run <id>`
                                                 ▼
  WORKER (session driver)                                              [worker process]
@@ -182,7 +182,13 @@ containing `.code0/` and `.env`. The Claude session's cwd is this directory. No 
   else `{}` (local: the logged-in CLI's own credentials). Phase 4 (4C): `TenantCredentialProvider` —
   the tenant's own stored token, else the owner token for the home tenant (spec/architecture.md →
   "Tenant Claude logins"); from 4B the service calls the provider and hands the env to the worker in
-  the claim response (§4.9), so no Claude secret is mounted in the build job.
+  the claim response (§4.9), so no Claude secret is mounted in the build job. **Round 2 R2:** which login
+  a call runs on is decided by `claude.policy.get_policy().decide(tenant, kind)` (kinds `intake`, `build`,
+  `iterate`, `retry`, `mcp`, `check`) — the tenant's own login, else the **owner login** (the owner
+  tenant's stored token, else `CLAUDE_CODE_OAUTH_TOKEN`, else locally the logged-in CLI); the env comes from
+  `PoolCredentialProvider.env_for_pool(pool)`, and a build's claim uses the pool it was dispatched on
+  (`builds.claude_pool`). Prompts, argv, models and effort are identical on every login (spec/architecture.md
+  → "Multi-tenant (Round 2 R2)").
 - The child env is code0's env **minus `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_API_KEY`**
   (so the subscription is always used) **and minus every `CODE0_*` variable** — code0's own config,
   including its secrets `CODE0_SESSION_SECRET`, `CODE0_ZER0_CLIENT_SECRET` and the database URLs
@@ -807,7 +813,8 @@ pure functions. Recognised shapes, checked in order:
 5. **API overload / 429 / 5xx** text (`(?i)(overloaded|rate_limit_error|529|503|API Error: 5\d\d)`) → `transient` (not a usage limit), §4.5 retry.
 
 On a limit: build `paused` with `paused_until = resets_at + 60 s`; `claude_status(tenant)` = `limited`,
-`resets_at`, message; Phase 5: the worker checkpoints (incl. uncommitted work) and exits, and a new worker
+`resets_at`, message (Round 2 R2: `claude_pool_status(pool)` — the build's login pool, shared by every
+tenant on the owner login; a fallback tenant's report is clamped to 5 h for that shared row); Phase 5: the worker checkpoints (incl. uncommitted work) and exits, and a new worker
 resumes with `--resume` after `paused_until` (§4.10) — until Phase 5 it slept in-process. Paused longer
 than 24 h in total → `failed` (`usage_limit_stuck`; for a parked build the service's watchdog decides). The intake service uses the same detector:
 the round's card shows the resume time and the round is retried after it. The intake error card carries the structured marker `question_cards.context = "usage_limit:<n>"` (n = shape-4 fallback attempts so far, so consecutive no-time limits wait 30 min, 60 min, … ≤ 5 h); a successful round deletes the card.
@@ -897,7 +904,9 @@ login, no API key in the env. Fixtures: `tests/fixtures/streams/spike_ask_user.j
   `build_id`, `model` (from init/result), `duration_ms`, `num_turns`, `is_error`, `failure_kind`,
   `total_cost_usd` (as reported; informational on Pro). Never the prompt or result text.
 - `event=highlight`: `build_id`, `seq`, `kind`, `title`.
-- `event=limit`: `tenant`, `status`, `resets_at`, `shape` (1–5).
+- `event=limit`: `tenant`, `status`, `resets_at`, `shape` (1–5); Round 2 R2 adds `pool` (`owner` |
+  `tenant:<t>`), and `limit_clamped_shared` when a fallback tenant's report was clamped for the shared pool.
+  `claude_call` lines are unchanged (no credential, no pool — the pool is in the `dispatch` line).
 - Raw stream lines go only to storage (`builds/<id>/stream/…`), never to logs or the API.
 - (Phase 3) `event=notify`: `build_id`, `event_seq`, `kind`, `recipient_sub`, `status`, `attempt`,
   `http_status` — never the text, URL tokens or credentials.
@@ -931,7 +940,14 @@ event (`(build_id, event_seq)` unique). The `Notifier` is chosen by `CODE0_NOTIF
   builds are started in production (only inside requests: tick, nudge, answer, `/finished`), not how the
   agent works — prompts, call kinds, models (Sonnet 5.5, low effort) and the build loop are unchanged.
 - **R2 — no new AI capability.** The Claude login a call runs on is chosen by `ClaudeLoginPolicy`
-  (spec/architecture.md → "Round 2 design seams"); every call kind keeps its prompt and argv.
+  (spec/architecture.md → "Multi-tenant (Round 2 R2)"); every call kind keeps its prompt, argv, model and
+  effort, and the build loop (§4), the question round-trip (§5), highlights (§6), limit handling (§7, now
+  per login pool) and the failure taxonomy (§8) are unchanged. Considered and rejected: (a) an LLM to
+  decide which tenant a sign-in belongs to — the tenant is a signed claim, never inferred; (b) an LLM-based
+  fairness scheduler for the shared owner login — a deterministic FIFO per pool plus the
+  `RateLimitedOwnerPolicy` seam is enough and testable; (c) per-tenant prompt customisation — no
+  requirement asks for it. One prompt-boundary note: another tenant's idea and answers are as untrusted as
+  any person's, and they already reach the model only inside `<user_text>` (M3), so nothing changes.
 - **R3 — repo change → PR (to be detailed at R3's spec pass).** Pattern: **plan-and-execute with a human
   approval gate** (catalogue: planner/executor + human-in-the-loop), on the existing harness-driven worker
   session and its B3 isolation. Two worker sessions per change: (1) *plan* — read-only tools over the cloned

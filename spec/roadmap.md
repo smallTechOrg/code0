@@ -2,10 +2,12 @@
 
 ## What
 
-code0 is smallTech's build agent, part of the Zer0 product line. A smallTech team member signs in with
+code0 is smallTech's build agent, part of the Zer0 product line. A smallTech team member (from Round 2 R2:
+a member of any Zer0 tenant with a code0 role, working only inside their own team) signs in with
 their Zer0 identity, types an idea into a web page, answers a short friendly Q&A ("intake"), and walks
 away. code0 then builds a working MVP of the idea autonomously — driving the `claude` CLI headless,
-authenticated with the tenant owner's Claude Pro subscription and guided by the zero-shot-harness build
+authenticated with the tenant owner's Claude Pro subscription (R2: the team's own Claude login, else
+smallTech's shared owner login) and guided by the zero-shot-harness build
 doctrine — and serves the finished MVP as a public demo link at `/apps/<build_id>/` (from Phase 5 on a
 separate demos origin, `CODE0_DEMOS_URL`).
 
@@ -23,6 +25,7 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 | Zer0 (on behalf of a Slack user) | the Slack user's role, sent as `X-Zer0-Identity` | list/get builds (`viewer`), start a build (`editor`) — Phase 4 |
 | anyone with the link | none | open a finished demo at `/apps/<build_id>/` (public, no sign-in; Phase 5: on the demos origin, where a demo page can never act with a visitor's code0 session) |
 | any visitor (Round 2 R1) | none | read the public product page at `https://code0.smalltech.in/` and start "Sign in with Zer0" |
+| a member of any other Zer0 tenant (Round 2 R2) | their `code0` role in **their** tenant | the same as the rows above, inside their own team only: their team's builds, demos (public by link like every demo), settings and Slack/Zer0 tools; their builds run on their team's own Claude login, else on smallTech's shared owner login |
 
 ## Success Criteria (product level)
 
@@ -44,6 +47,9 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 - [ ] (Round 2 R1) code0 answers at `https://code0.smalltech.in`; a signed-out visitor at `/` sees the product page with "Sign in with Zer0"; a signed-in person at `/` sees the app as before (dark theme).
 - [ ] (Round 2 R1) A code0 revision that serves no traffic never claims an intake round or starts a build.
 - [ ] (Round 2 R1) Every code0 GCP resource is declared in `smallTechOrg/infra` (`product_code0.tf`); `deploy/deploy.sh` only builds and rolls out the image.
+- [ ] (Round 2 R2) A member of a second Zer0 tenant with a code0 role signs in, starts a build that runs on smallTech's shared owner login to `succeeded`, and its demo opens signed out; a smallTech member gets 404 on that build and never sees it listed.
+- [ ] (Round 2 R2) Every API route, SSE stream, MCP tool, export, download and internal route refuses (404 / 401 / 403 / "No such build.") another tenant's resources — one test per route.
+- [ ] (Round 2 R2) A team with its own Claude login builds at the same time as a build on the shared owner login; all teams on the shared login take turns and share its usage-limit state.
 
 ## Out of Scope (whole product, until a phase below adds it)
 
@@ -702,8 +708,9 @@ describe code0-tick` shows it running every minute.
 Source: the round-2 brief (2026-12-20; Linear P-SMA-16: SMA-250, SMA-251, SMA-252). code0 becomes a
 multi-tenant agent of the Zer0 line, served at `https://code0.smalltech.in`, with all its GCP resources in
 Terraform. Four phases in the owner's order: **R1** hardening close-out + Terraform + domain + landing;
-**R2** multi-tenant; **R3** GitHub via Zer0; **R4** Zer0 MCP. R1 is fully specified below and buildable
-now. R2–R4 carry goal, slices, gates and design seams (spec/architecture.md → "Round 2 design seams");
+**R2** multi-tenant; **R3** GitHub via Zer0; **R4** Zer0 MCP. R1 is fully specified below (built, verified
+and deployed). R2 is fully specified below (spec pass at c0e112e) and buildable now. R3–R4 carry goal,
+slices, gates and design seams (spec/architecture.md → "Round 2 design seams");
 their detailed contracts are **to be detailed when the phase starts** (one spec pass before the phase's
 first slice, like this one).
 
@@ -1157,37 +1164,497 @@ their own tenant: builds, revisions, demos (still public by link), settings and 
 isolated per tenant; a tenant with its own Claude login builds on it, every other tenant builds on the
 owner's login, uncapped, through a policy seam that can later rate-limit it or hand Claude setup to Zer0.
 
-Capabilities: `sign-in` (tenant from the ID token), `tenant-settings` (per-tenant login for any tenant),
-`autonomous-build` / `intake` / `iterate` / `zer0-agent` (tenant-scoped everywhere), plus the Claude
-login policy seam. Design seams: spec/architecture.md → "Round 2 design seams" → R2. **Detailed contracts
-to be detailed when the phase starts.**
+Capabilities touched (≥ 3): `sign-in` (any tenant, tenant from the ID token), `tenant-settings` (any
+team's admin; owner-login fallback; secret creation), `autonomous-build` (one build per Claude login; limit
+state per login), `zer0-agent` (identity tenant scopes every tool), `export` (GitHub export owner-only until
+R3), and `intake` / `iterate` / `hint-retry` / `notifications` / `demo-serving` (tenant-scoped, proven by
+tests). No new capability file. Contracts: spec/architecture.md → **"Multi-tenant (Round 2 R2)"** (tenants,
+sign-in, isolation table, `ClaudeLoginPolicy`, login pools, credentials, secret creation + the exact
+Terraform, security, R2 deploy plan); spec/data.md → `0006_multi_tenant`, `builds.claude_pool`,
+`claude_pool_status`; spec/api.md → the "Round 2 R2" notes on Auth, Builds, Phase 4 and MCP rows; spec/ui.md
+→ Screen 1 (dev team field), Screen 2 (team chip, shared-login lines), Screen 4 (Settings for every team);
+spec/agent.md §4.2, §7, §12 (no new AI capability).
 
-Decisions recorded now:
-- > **Assumed:** the tenant is the ID token's `tenant` claim; the `tenant == CODE0_ZER0_TENANT` check and
-  the `tenant=` authorize parameter go (Zer0 handles multi-membership and tenant choice);
-  `CODE0_ZER0_TENANT` remains only as the **owner tenant** (whose owner login is the default).
-- > **Assumed:** concurrency is **one build at a time per Claude login**, not per tenant and not global:
-  a tenant with its own login has its own slot; all tenants on the owner login share one slot (the
-  owner login is one Pro subscription; parallel builds on it would only reach its usage limit sooner and
-  its limit state is shared). The queue shows the position in that slot's queue.
-- > **Assumed:** per-tenant Claude logins keep the `secretmanager` store; secrets for new tenants are
-  created by code0 under an IAM condition limited to the `code0-claude-token-` prefix (an infra PR), not
-  pre-declared per tenant in Terraform (tenants appear at runtime).
+**Decisions** (the three recorded before this pass are kept and made concrete):
+- > **Assumed:** the tenant is the ID token's `tenant` claim (a valid Zer0 slug `^[a-z0-9][a-z0-9-]{1,30}$`,
+  zer0 `Roles.validSlug`); the `tenant == CODE0_ZER0_TENANT` check and the `tenant=` authorize parameter go
+  (Zer0 shows its chooser to people with several memberships); `CODE0_ZER0_TENANT` remains only as the
+  **owner tenant**.
+- > **Assumed:** concurrency is **one build at a time per Claude login pool** — `owner` (the owner tenant and
+  every team without its own login) or `tenant:<t>` (a team's own login); FIFO across teams inside a pool;
+  the queue position is the place in that pool; the usage-limit state is per pool (`claude_pool_status`).
+- > **Assumed:** per-tenant Claude logins keep the `secretmanager` store; code0 creates
+  `code0-claude-token-<tenant>` on a team's first save, allowed by a condition-limited custom role (infra PR,
+  R2-E), with a documented fallback if the condition can't cover `secrets.create`.
+- > **Assumed:** the **owner login** = the owner tenant's saved login, else `CLAUDE_CODE_OAUTH_TOKEN`, else
+  locally the logged-in CLI — "the default owner token" is whatever smallTech builds with today; a smallTech
+  admin's saved login is therefore the default for every fallback team (Settings says so).
+- > **Assumed:** a build keeps the pool it was dispatched on (`builds.claude_pool`) for its whole attempt,
+  including a parked build's resume after a usage limit; Settings changes affect builds started afterwards.
+- > **Assumed:** the policy reads only `tenant_settings.claude_token_set` (never the secret) to pick a pool, so
+  queue positions and dispatch need no Secret Manager call; a flag/secret drift surfaces at the claim as a
+  plain `auth` failure.
+- > **Assumed:** a team on the shared login may not run "Test login" (it would exercise smallTech's login).
+- > **Assumed:** a worker's limit report from a fallback team's build is clamped to 5 h **for the shared pool
+  row** (its own pause keeps the 8-day clamp) — the cheapest bound on a cross-tenant effect.
+- > **Assumed:** GitHub export stays owner-tenant-only in R2 (another team's code must not land in smallTech's
+  org with smallTech's token); R3 brings each team's own org. Download works for every team.
+- > **Assumed:** the header shows the tenant **slug** (Zer0's ID token has no display name); switching team =
+  sign out + sign in through Zer0's chooser; no in-app switcher.
+- > **Assumed:** the queue position on the shared pool counts other teams' queued builds (a number only).
+- > **Assumed:** no `CODE0_*` setting selects the policy until a second policy exists.
+- > **Assumed:** no `deploy/deploy.sh` change (no new env var, secret or resource on the service).
 
-Slices (sequential): **R2-A** foundations (settings, migration for the login-pool key on the slot /
-Claude status if needed, `ClaudeLoginPolicy` stub, fake issuer minting tokens for two tenants);
-**R2-B** sign-in for any tenant (+ dev login gains a tenant field locally); **R2-C** isolation pass — every
-API, SSE, MCP tool, export, download and internal route scoped by tenant, with a cross-tenant test per
-endpoint; **R2-D** `ClaudeLoginPolicy` + per-login slots + Claude status per login; **R2-E** tenant
-settings for any tenant (secret creation under the prefix condition) + the infra PR; **R2-F** UI (tenant
-name in the header, Settings, the owner-login note) + e2e; **R2 gate**; the last slice removes the "one
-tenant per deployment" out-of-scope line.
+**Build order (strictly sequential):** R2-A → R2-B → R2-C → R2-D → R2-E → R2-F → R2 gate. (Cut as outlined,
+with one refinement: R2-A writes the **complete** `claude/policy.py` — it is small, pure and unit-testable
+on its own — and R2-D wires every caller, instead of a stub that R2-D would rewrite.)
 
-Gate: R1's rules with `code0_r2p2_<slice>_<n>_test`; an isolation suite where tenant B's session, MCP
-identity and build tokens get 404 / refused on every one of tenant A's resources; one real e2e: a build in
-a second tenant on the owner login (fallback) runs to `succeeded`, and its demo opens by link signed out;
-drift audit CLEAN. PENDING: Zer0 admin gives code0 roles to members of other tenants; infra PR for the
-secret-creation condition.
+**File ownership** is section-scoped, as in Phase 5 and R1: a row's "(only: …)" names the part of a shared
+file that slice changes; a later slice never rewrites a section an earlier R2 slice owns except where its row
+says so (R2-D moves R2-C's `claude/status` case onto the pool API).
+
+**Every R2 code slice gate** (R1's rules with phase 2; written with `n = 1`; `<slice>` = `r2a` … `r2f`):
+
+```sh
+createdb code0_r2p2_<slice>_1_test
+CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p2_<slice>_1_test?host=/tmp' uv run pytest -q
+CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p2_<slice>_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py tests/e2e/test_landing.py -q
+```
+→ 0 failed, 7 skipped, passed ≥ **2598** (the c0e112e baseline) + every test added by earlier R2 slices + the
+slice's new tests; the Playwright run ≥ **24** passed + the Playwright tests R2 slices added. A deleted or
+rewritten test is named in the slice report with its replacement (R2-B, R2-D and R2-E rewrite tests whose
+premise was "one tenant" — listed in their rows). A slice that adds a migration also proves it on
+`code0_r2p2_<slice>_1_mig` (Phases preamble). No slice touches the dev DB `code0` or port 8001.
+
+| Slice | Owns / changes | Depends on | Gate |
+|---|---|---|---|
+| **R2-A** | below | R1 (deployed) | slice gate `code0_r2p2_r2a_1_test` + migration round-trip `code0_r2p2_r2a_1_mig` + required tests R2-A |
+| **R2-B** | below | R2-A (`tenancy.valid_slug`, `policy.describe`) | slice gate `code0_r2p2_r2b_1_test` + required tests R2-B |
+| **R2-C** | below | R2-B (two tenants can sign in) | slice gate `code0_r2p2_r2c_1_test` + required tests R2-C |
+| **R2-D** | below | R2-C (isolation in place before work crosses tenants on one login) | slice gate `code0_r2p2_r2d_1_test` + required tests R2-D |
+| **R2-E** | below + `smallTechOrg/infra` PR | R2-D (the policy reads the flag E's saves set) | slice gate `code0_r2p2_r2e_1_test` + infra gate + required tests R2-E |
+| **R2-F** | below | R2-E (Settings fields) | slice gate `code0_r2p2_r2f_1_test` (incl. the new Playwright tests) + required tests R2-F |
+| **R2 gate** | `README.md`, `NOTES.md` (fixes only through the owning slice's row) | all | "R2 gate" below |
+
+#### R2-A — foundations (schema, tenancy, the policy seam, two-tenant fixtures)
+
+**Owns / changes:**
+- new `src/code0/db/migrations/versions/0006_multi_tenant.py` (spec/data.md → `0006_multi_tenant`: column,
+  index, table, check constraint, the two backfills, `downgrade()`);
+- `src/code0/db/models.py` (only: `Build.claude_pool` + its index in `__table_args__`; new `ClaudePoolStatus`
+  model; `"claude_pool_status"` appended to `ALL_TABLES`);
+- new `src/code0/tenancy.py` and new `src/code0/claude/policy.py` — complete as in spec/architecture.md →
+  "The Claude login policy" (`LoginDecision`, `LoginSummary`, `ClaudeLoginPolicy`, `OwnerFallbackPolicy`,
+  `get_policy` / `set_policy` / `reset_policy`, `require_login`, `describe`, `NO_LOGIN_MESSAGE`,
+  `CHECK_SHARED`). **No caller changes** (R2-B uses `describe`; R2-D wires the rest);
+- `src/code0/tenants/service.py` (only: `NO_LOGIN_MESSAGE` becomes `from code0.claude.policy import
+  NO_LOGIN_MESSAGE` — one definition);
+- `src/code0/config.py` (only: `zer0_tenant` validated with `tenancy.valid_slug` → `ConfigError("CODE0_ZER0_TENANT
+  must be a Zer0 tenant id …")`; read-only property `owner_tenant`), `.env.example` (only: the
+  `CODE0_ZER0_TENANT` comment = "owner tenant");
+- `tests/conftest.py` (only: `sign_in(role, email=None, tenant="smalltech")`; `_isolated` also calls
+  `claude.policy.reset_policy()`; constant `OTHER_TENANT = "acme"`);
+- `tests/fixtures/fake_issuer.py` (only: a `tenant` attribute, default `"smalltech"`, used by `mint()` so a
+  test can switch the next sign-in's tenant without touching `claims`); `tests/fixtures/fake_zer0_signer.py`
+  (only if needed: `mint_identity(..., tenant=...)` per call — it already takes claim overrides);
+- tests: new `tests/unit/core/test_migration_0006.py`, `tests/unit/core/test_tenancy.py`,
+  `tests/unit/claude/test_policy.py` (real Postgres — the policy reads `tenant_settings`);
+  `tests/unit/core/test_migration_conventions.py` (only: `test_0006_is_checked`).
+
+**Required tests R2-A:**
+1. Migration (scratch DB at `0005_hardening`, seeded: one `running` build with `claude_pool` absent, one
+   `queued` build, `claude_status` rows `('smalltech', 'limited', now + 2 h)` and `('other', 'ok', NULL)`):
+   `upgrade` → the running build's `claude_pool = 'owner'`, the queued one NULL; `claude_pool_status` has
+   exactly `('owner', 'limited', <same resets_at>, <same message>)`; a seed whose only non-ok row has
+   `resets_at` in the past copies nothing; `claude_status` still exists with its rows. `downgrade` removes the
+   column, index and table; `upgrade` again succeeds. The expand-only checker passes on `0006`.
+2. `valid_slug`: true for `smalltech`, `acme`, `a1`, `a-b`, `0x`, a 31-char slug; false for `a`, a 32-char
+   slug, `Acme`, `-acme`, `acme_x`, `acme.x`, `acme x`, `""`, `None`, `5`. `tenant_pool("acme") ==
+   "tenant:acme"`; `OWNER_POOL == "owner"`.
+3. `Settings(zer0_tenant="Small Tech")` → `ConfigError`; `Settings().owner_tenant == "smalltech"`.
+4. Policy (`CODE0_CREDENTIALS_STORE=db`, local): `decide("smalltech", "build")` → `source "owner"`, `pool
+   "owner"`, `shared False`, allowed; `decide("acme", "build")` (no row) → `owner` / `owner` / `shared True` /
+   allowed; with `tenant_settings('beta', claude_token_set=true)` → `decide("beta", …)` = `tenant` /
+   `tenant:beta` / `shared False`; `decide("acme", "check")` → allowed False, reason `CHECK_SHARED`;
+   `decide("smalltech", "check")` allowed; with store `env` and beta's flag set → beta is `owner`/shared.
+   Production-shaped settings (`CODE0_ENV=production`, the production requirements, no
+   `CLAUDE_CODE_OAUTH_TOKEN`, no owner flag) → every tenant `source "none"`, `pool None`, allowed False,
+   reason `NO_LOGIN_MESSAGE`; the same with the owner tenant's flag set → allowed. `pools(s, {"smalltech",
+   "acme", "beta"})` → `{"smalltech": "owner", "acme": "owner", "beta": "tenant:beta"}`; the owner tenant maps
+   to `owner` even with its flag set. A spy store records **zero** calls across all of the above.
+5. `require_login`: source `none` → `AppError` 409 `conflict`, message `NO_LOGIN_MESSAGE`, `detail.reason
+   "no_claude_login"`; a test policy installed with `set_policy` that refuses shared decisions with "Quota
+   used" → 409, message "Quota used", `detail.reason "claude_login_refused"`; `reset_policy()` restores
+   `OwnerFallbackPolicy`. `describe("smalltech")` with the owner flag set → `source "tenant"`,
+   `default_for_others True`, `shared False`; `describe("acme")` → `source "owner"`, `shared True`.
+6. `sign_in("admin", tenant="acme")` → `GET /api/me` → `tenant == "acme"` (the session belongs to an `acme`
+   user).
+
+**Gate R2-A:** the R2 slice gate with `code0_r2p2_r2a_1_test`, plus
+`createdb code0_r2p2_r2a_1_mig && export CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p2_r2a_1_mig?host=/tmp' && uv run alembic upgrade head && uv run alembic current | grep -q '0006_multi_tenant (head)' && uv run alembic downgrade -1 && uv run alembic upgrade head && unset CODE0_DATABASE_URL`.
+
+#### R2-B — sign-in from any tenant (web, dev login, MCP identity)
+
+**Owns / changes:**
+- `src/code0/auth/oidc.py` (`authorize_url` drops `tenant`; `verify_id_token` takes the tenant from the
+  claim with `tenancy.valid_slug` — refusal "This sign-in could not be verified. Try again." decision
+  `bad_tenant`; `NO_ACCESS` formatted with the claim's tenant; the module docstring);
+- `src/code0/auth/routes.py` (only: the start/callback refusal logs carry the claim's tenant when known (else
+  `None`), never `settings.zer0_tenant`; `/api/me` adds `owner_tenant` and `claude_login` from
+  `policy.describe`);
+- `src/code0/auth/dev_login.py` (optional `tenant` form field + the form's Team input; docstring);
+- `src/code0/zer0/identity.py` (tenant rule → `valid_slug`, `INVALID` / `invalid:bad_tenant`; `WRONG_TENANT`
+  deleted from the module and `__all__`; docstring rule 5);
+- `src/code0/web/static/landing.html`, `src/code0/web/static/login.js` (only: the dev box's Team field
+  `dev-tenant`, spec/ui.md → Screen 1);
+- tests (each rewritten test named in the report): `tests/unit/auth/test_oidc.py` (the `wrong_tenant` cases
+  become `bad_tenant` / accepted-other-tenant cases), `tests/integration/auth/test_zer0_flow.py`,
+  `tests/integration/auth/test_dev_login_routes.py`, `tests/integration/auth/test_roles_logout_me.py`,
+  `tests/integration/zer0/test_mcp_identity.py` (the "serves smalltech only" case becomes accepted-acme and
+  invalid-tenant cases), `tests/e2e/test_landing.py` (only: `dev-tenant` visible in step 1), new
+  `tests/unit/auth/test_no_tenant_gate.py`.
+
+**Required tests R2-B:**
+1. Fake issuer `tenant="acme"`, roles `["editor"]`: `/auth/zer0/start` → the recorded authorize params have
+   **no** `tenant` key; callback → 302 to `next`; a `users` row (`acme`, sub); `GET /api/me` → `tenant
+   "acme"`, `owner_tenant false`, `claude_login {"source": "owner", "shared": true}`. The same flow with
+   `tenant="smalltech"` → `owner_tenant true`, `shared false`.
+2. The same `sub` signing in as `smalltech` then as `acme` (two browsers) → two `users` rows, two sessions;
+   each `/api/me` shows its own tenant; logging out one leaves the other signed in.
+3. `tenant` claim missing / `"Acme"` / `"a"` / 32 chars / `7` / `["acme"]` → 403 page "This sign-in could
+   not be verified. Try again.", log `decision "bad_tenant"`, no `users` row, no session cookie.
+4. `tenant "acme"`, roles `[]` → 403 "You don't have access to code0 in acme. Ask a Zer0 admin.".
+5. Dev login: `POST /auth/dev` `tenant=acme` → user `dev:<email>` in `acme`, 302; `tenant=` (empty) →
+   `smalltech`; `tenant=Acme Corp` → 422 `validation`, `detail.field "tenant"`, the exact sentence; `GET
+   /auth/dev` has `<input name="tenant">`; the landing's dev box has `dev-tenant` (test_landing step 1 and a
+   unit assertion on `landing.html`).
+6. MCP identity (fake signer): tenant `acme`, editor → `verify_identity` returns `tenant "acme"`; tenant
+   missing / `"ACME"` / 40 chars → `IdentityRefused(INVALID)` with decision `invalid:bad_tenant`; the
+   `event=auth` line logs the refused tenant only when it is a string ≤ 64 chars.
+7. `test_no_tenant_gate.py` (static): `src/code0/auth/oidc.py` and `src/code0/zer0/identity.py` contain no
+   `zer0_tenant` and no "serves"; `src/code0/**` contains no `"code0 here serves"`.
+
+**Gate R2-B:** the R2 slice gate with `code0_r2p2_r2b_1_test`.
+
+#### R2-C — isolation pass (one loader, one test per route)
+
+**Owns / changes:**
+- new `src/code0/auth/scope.py` (spec/architecture.md → "Isolation rules");
+- `src/code0/builds/routes.py` (only: `_load` delegates to `scope.load_build`; `phase4_detail`'s
+  `github_available` = `settings.github_available and build.tenant == owner tenant`);
+- `src/code0/notify/routes.py`, `src/code0/intake/routes.py` (only: the build loads in `toggle_notify` and
+  `intake/retry` go through `scope.load_build`);
+- `src/code0/builds/retry.py`, `src/code0/builds/iterate.py` (only: the build load goes through
+  `scope.load_build`, before the Claude-login check);
+- `src/code0/export/service.py` (only: `start_export` refuses non-owner tenants first — spec/architecture.md
+  → "GitHub export in R2"), `src/code0/export/routes.py` (docstring only);
+- `src/code0/zer0/tools.py` (only: `_get` uses `scope.tenant_build_or_none`);
+- new `tests/integration/tenancy/`: `conftest.py` — the **two-tenant world**: tenants `smalltech` (A) and
+  `acme` (B), each with an editor, an admin and a viewer session, and per tenant: a `succeeded` build with a
+  fixture bundle (`mvp_fastapi`) and `demo_status=ready`, a `failed` build with a gated commit, a `queued`
+  build, an `intake` build with a pending card, a `running` build holding a live bridge token and an unused
+  claim code, one `exports` row, notification prefs. B has **its own saved Claude login** (`db` store, saved
+  through `tenants.service.save_token`), so the pre-R2-D login gate lets B create builds and, after R2-D, B's
+  running build sits in its own pool next to A's on the owner pool; plus `CROSS_TENANT_MATRIX` (route → the case that covers it);
+  `test_route_inventory.py`, `test_cross_tenant_api.py`, `test_cross_tenant_sse.py`,
+  `test_cross_tenant_export_download.py`, `test_cross_tenant_internal.py`, `test_cross_tenant_mcp.py`,
+  `test_cross_tenant_settings_notify.py`, `test_demos_public.py`;
+- `tests/integration/export/test_export_api.py` (only: an `acme` export case).
+
+**Required tests R2-C** (B = an `acme` session/identity/token, A = `smalltech`'s rows; every 404 body is
+compared byte-for-byte with the same request for a random unknown id `b_zzzzzzzzzz`):
+1. **Route inventory:** every `APIRoute` of `create_app()` whose path starts with `/api/` or `/internal/`
+   (method + path) and every MCP tool name (`TOOL_SPECS`) is a key of `CROSS_TENANT_MATRIX`; a missing one
+   fails the test with its name. The matrix may mark a route `no-tenant-data` only with a reason string
+   (`/internal/tick`, `/internal/demos/{build_id}`, `/internal/blob/{key:path}` — each still has a refusal
+   case below).
+2. **API (B's session on A's ids):** `GET /api/builds/{A}` → 404 `not_found` "Build not found."; `GET
+   /api/builds` → none of A's ids; `POST …/questions/{A card}/answer` (A's build) → 404 and with B's own build
+   id + A's card id → 404 "Question card not found."; `POST …/cancel` → 404 and A's build unchanged; `POST
+   …/intake/retry` → 404; `POST …/retry` and `POST …/iterate` → 404 **and the fake CLI records no call and
+   no row is written**; `POST …/notify` → 404; `POST /api/builds` with an extra body field `"tenant":
+   "smalltech"` → 201 and the new build's tenant is `acme` (`CreateBody` ignores unknown fields; the tenant
+   is never read from a body);
+   `PUT /api/me/prefs` changes only B's row.
+3. **SSE:** `GET /api/builds/{A}/events` → 404 before any stream byte; a B stream on B's build that is
+   moved to tenant A in the DB (simulated re-tenanting) ends at the next 60-s re-check (monkeypatched to
+   0.1 s).
+4. **Export / download:** `POST /api/builds/{A}/export/github` → 404; `GET /api/builds/{B}/exports/{A
+   export}` → 404 "Export not found."; `GET /api/builds/{A}/exports/{A export}` → 404 "Build not found.";
+   `GET /api/builds/{A}/download.zip` → 404 and no storage read; B exporting its **own** build → 409
+   `export_owner_only`, the fake GitHub sees no request; B's `BuildDetail.github_available` is false, A's is
+   true (token set); B's own `download.zip` → 200.
+5. **Internal:** with B's live bridge token on A's build id, every bridge endpoint (`questions` POST/GET,
+   `assume`, `finished`, `heartbeat`, `state`, `events` POST/GET, `session`, `claude-status`, `transition`,
+   `checkpoint`, `storage/grants`) → 401 `unauthenticated` and A's row is byte-identical afterwards; B's claim
+   code on A's build → 403; B's token on B's build asking grants for `builds/<A>/repo.bundle` → 403
+   "That storage key is outside this build."; a local blob URL granted for B's key with the path edited to
+   A's key → 404; `POST /internal/tick` and `GET /internal/demos/{A}` with B's session cookie (no Google
+   token) → 401; `/internal/demos/{A}` with a valid demos token returns exactly the keys `{build_id, ref,
+   kind, bundle}`.
+6. **MCP (fake signer, B identity):** `get_build(A)` → isError "No such build." (same text as an unknown
+   id); `list_builds(status="all")` and `mine=true` → no A ids (also when B's `sub` equals an A user's
+   `sub`); `start_build` → a build with `tenant "acme"`, `created_by` = the `(acme, sub)` user;
+   `event=auth` lines carry `tenant "acme"`.
+7. **Settings / notify / status:** B admin `GET /api/tenant/claude` → B's own status even after A saved a
+   login (`source` of B unchanged); B's `PUT` → the spy store's `put` is called with `"acme"` only; B's
+   `DELETE` leaves A's token readable; a `limited` Claude state recorded for a third tenant `beta` that has
+   its own login is never in B's `GET /api/claude/status` (written through today's tenant-keyed `limits`
+   API; R2-D moves this case to the pool API and adds the shared-pool cases); an outbox row for A's build is
+   addressed to A's creator in tenant `smalltech`, never to a B user.
+8. **Demos stay public:** signed out (no cookie) and with B's cookie, `GET <demos>/apps/{A}/` → 200 with the
+   fixture MVP's page; the response and `/internal/demos/{A}` contain neither `smalltech` nor A's title.
+9. **Pages:** B `GET /b/{A}` → 200 static shell (no build data in the HTML); `/settings` as B admin → 200.
+
+**Gate R2-C:** the R2 slice gate with `code0_r2p2_r2c_1_test`.
+
+#### R2-D — the Claude login policy wired in: per-login slots, per-login status, owner fallback
+
+**Owns / changes** (section-scoped, as Phase 5):
+- `src/code0/claude/credentials.py` (rewritten: `PoolCredentialProvider`, `NoClaudeLogin`,
+  `get_credential_provider`; `OwnerLoginProvider` kept for `cli.child_env`'s default; `TenantCredentialProvider`
+  deleted);
+- `src/code0/claude/limits.py` (only: `read_pool_status` / `apply_pool_signal` / `set_pool_ok` replace
+  `read_status` / `apply_signal` / `set_ok`; the `limit` log line gains `pool`);
+- `src/code0/builds/dispatcher.py` (per pool: `dispatch()`, `dispatch_pool()`, `dispatch_tenant()` wrapper,
+  `_redispatch_parked` checks the pool's state, `reset_expired_limits` on `claude_pool_status`; `dispatch`
+  log lines carry `pool`; docstring);
+- `src/code0/builds/lifecycle.py` (only: `queue_positions(session, pool)`, `queue_position(build)`, `enqueue`'s
+  position; `transition(…, to=queued)` sets `claude_pool = NULL`), `src/code0/builds/queue.py` (re-exports);
+- `src/code0/builds/worker_ops.py` (claim env via `env_for_pool(build.claude_pool)` with the `NoClaudeLogin` →
+  `auth` rule; `claude_status` and the `paused` transition write the build's pool with the shared-pool clamp
+  `SHARED_RESET_AHEAD = timedelta(hours=5)`; docstring);
+- `src/code0/builds/routes.py` (only: `list_builds` positions by the user's pool; `/api/claude/status`);
+- `src/code0/builds/tick.py` (docstring only: "serialises per pool");
+- `src/code0/intake/service.py` (only: `claude_env_for` / `require_claude_login` replaced by the policy +
+  `env_for_pool`; the limited check and `apply_pool_signal` use the decision's pool);
+- `src/code0/intake/routes.py` (only: `POST /api/builds` calls `policy.require_login(user.tenant, "build")`);
+- `src/code0/builds/iterate.py`, `src/code0/builds/retry.py` (only: `require_login(…, "iterate" | "retry")`);
+- `src/code0/zer0/tools.py` (only: `start_build` calls `require_login(who.tenant, "mcp")` where it called
+  `require_claude_login`; the 409 decision log becomes `refused_<detail.reason>`);
+- `src/code0/tenants/service.py` (only: `require_claude_login` and `login_source` deleted; `check_login` via
+  `require_login(t, "check")` + `env_for_pool(decision.pool)`);
+- tests rewritten where their premise was per-tenant slots, the home-tenant-only fallback or tenant-keyed
+  `claude_status` (each named in the report with its replacement) — at least
+  `tests/unit/tenants/test_provider.py`, `tests/integration/tenants/test_build_gate.py`,
+  `tests/integration/iterate/test_login_gates.py`, `tests/unit/builds/test_queue.py`,
+  `tests/integration/builds/test_tick.py`, `tests/integration/builds/test_pause_exit.py`,
+  `tests/integration/builds/test_worker_api.py`, `tests/integration/builds/test_serving_revision_only.py` (its
+  "second tenant so it doesn't hold the first tenant's slot" seed gets its own login, i.e. its own pool),
+  `tests/integration/zer0/test_mcp_tools.py`, `tests/integration/intake/test_intake_rounds.py`,
+  `tests/integration/tenancy/test_cross_tenant_settings_notify.py` (only: the `claude/status` case, onto the
+  pool API); new
+  `tests/integration/builds/test_login_pools.py`, `tests/unit/claude/test_pool_credentials.py`,
+  `tests/unit/builds/test_queue_pools.py`.
+
+**Required tests R2-D** (`CODE0_CREDENTIALS_STORE=db`; `CLAUDE_CODE_OAUTH_TOKEN=owner-token-…` in the test
+settings; stub runner; tenants `smalltech` (owner), `acme` (fallback), `beta` (own saved login)):
+1. **Pools and FIFO:** queued at t0…t3: `smalltech#1`, `acme#1`, `beta#1`, `acme#2` → one `dispatch()`
+   starts `smalltech#1` (`claude_pool 'owner'`) and `beta#1` (`'tenant:beta'`); `acme#1`/`acme#2` stay
+   queued with positions 1 and 2 (also in `GET /api/builds` as acme and in MCP `get_build`); after
+   `smalltech#1` succeeds, the next dispatch starts `acme#1` on `owner`. A second own-login tenant `gamma`
+   runs at the same time as `beta` and the owner pool.
+2. **Per-pool limit state:** owner pool `limited` (resets in 2 h) → neither `smalltech` nor `acme` dispatch;
+   `beta` does. `/api/claude/status`: `acme` → `limited`, `login "owner"`, `shared true`; `smalltech` →
+   `limited`, `shared false`; `beta` → `ok`, `login "tenant"`. After `resets_at` the watchdog resets the row
+   and the owner pool dispatches. The reverse: `tenant:beta` limited → `acme` and `smalltech` read `ok` and
+   dispatch; `beta` does not. (R2-C's `claude/status` isolation case is moved onto this pool API.)
+3. **Shared-pool clamp:** `acme`'s running build reports `claude-status limited` with `resets_at = now + 3
+   days` → `claude_pool_status('owner').resets_at ≤ now + 5 h + 1 s` and a `limit_clamped_shared` line; its
+   `paused` transition with `paused_until = now + 3 days` keeps the build's `paused_until` at 3 days; the same
+   reports from `smalltech`'s build keep 3 days on the pool row; from `beta`'s build they write only
+   `tenant:beta`.
+4. **Claim env:** `acme`'s build claim → `claude_env == {"CLAUDE_CODE_OAUTH_TOKEN": "owner-token-…"}`;
+   `beta`'s → beta's saved token; after `smalltech` saves its own login, both `smalltech`'s and `acme`'s
+   claims carry **that** token (the owner login); `beta`'s login removed between dispatch and claim → the
+   build is `failed` `auth` with "This team's saved Claude login is missing — a code0 admin can save it again
+   in Settings; then retry the build.", claim 403, no CLI call.
+5. **A build keeps its pool:** `acme`'s build parks on `owner`; `acme` then saves its own login; after
+   `paused_until` the parked build re-dispatches on `owner` (claim env = owner login) while `acme`'s newly
+   queued build dispatches on `tenant:acme` at the same time.
+6. **Pre-R2 holder:** a `running` `smalltech` build with `claude_pool NULL` holds the owner slot (`acme#1`
+   stays queued).
+7. **`claude_pool` lifecycle:** an interruption requeue and a hint & retry set it NULL; the next dispatch
+   sets it again; terminal builds keep it.
+8. **Intake on the policy:** an `acme` intake round runs with the owner env (the existing claude-env probe
+   records `CLAUDE_CODE_OAUTH_TOKEN = owner-token-…`); owner pool limited → the round's card shows the limit
+   sentence and no CLI call; a limit hit inside `acme`'s round marks the **owner** pool limited.
+9. **Fallback allowed, policy refusals honoured:** `acme` (no own login): `POST /api/builds` → 201, `POST
+   …/iterate` → 201, `POST …/retry` → 202, MCP `start_build` → started. With a test policy refusing shared
+   decisions ("Quota used"): each → 409 `claude_login_refused` "Quota used" before any row/CLI call; MCP →
+   isError "Quota used", the `jti` consumed (a replay → "already used").
+10. **No owner login (production-shaped settings, no token, no owner flag):** `POST /api/builds` → 409
+    `no_claude_login` for `smalltech` and `acme`; `beta` (own login) → 201.
+11. **Test login:** `acme` → 409 `CHECK_SHARED`, no CLI call; `beta` → one CLI call with beta's token;
+    `smalltech` → the owner env.
+12. **Concurrency:** two threads running `dispatch_pool("owner")` with two queued owner-pool builds →
+    exactly one `running`; `dispatch()` from `/internal/builds/{id}/finished` and from `/internal/tick` counts
+    starts across pools.
+
+**Gate R2-D:** the R2 slice gate with `code0_r2p2_r2d_1_test`.
+
+#### R2-E — Settings for any team + tenant secrets + the infra PR
+
+**Owns / changes:**
+- `src/code0/tenants/store.py` (only: `SecretManagerStore.put` creates the secret on `NotFound` — labels,
+  `AlreadyExists`, `PermissionDenied` → `missing_secret` with the new sentence; docstring: "code0 creates
+  the tenant's secret on first save");
+- `src/code0/tenants/service.py` (only: `status` adds `shared` and `default_for_others`, computes `source`
+  as spec/api.md says; `delete_token` / `save_token` unchanged in effect for any tenant);
+- `src/code0/tenants/routes.py` (docstring only);
+- `tests/fixtures/fake_secretmanager.py` (`POST /v1/projects/<p>/secrets?secretId=<id>` → creates the secret
+  (409 `ALREADY_EXISTS` when present), records `create_requests` (secret id, labels, replication); knob
+  `deny_create = True` → 403 `PERMISSION_DENIED`);
+- tests: `tests/unit/tenants/test_secretmanager_store.py` (the "must already exist" cases rewritten),
+  `tests/integration/tenants/test_settings_api.py` (status-shape cases), new
+  `tests/integration/tenants/test_settings_any_tenant.py`;
+- **external:** a pull request on `smallTechOrg/infra` from a new branch `code0-tenant-secrets-<YYYYMMDD-HHMM>`
+  based on `origin/main` (after PR #94; if #94 were still open, based on its branch and saying so), adding
+  exactly the HCL in spec/architecture.md → "Infra change (R2-E)" to
+  `gcp/ai-agent-boilerplate0/product_code0.tf` plus the one header sentence; **never merged by the build**.
+
+**Required tests R2-E:**
+1. `SecretManagerStore` against the fake: `put("acme", t)` with no secret → one create request (`secretId
+   code0-claude-token-acme`, labels `{product: code0, env: local, code0_tenant: acme}`, automatic
+   replication), then one version; `get("acme") == t`; a second `put` → no create, a new version, the older
+   one disabled. Create answering `ALREADY_EXISTS` → the version is still added. `deny_create` → `CredentialStoreError
+   ("missing_secret")` with "code0 can't create this team's secret yet — ask the code0 operator to allow it."
+   and `PUT /api/tenant/claude` → 409 `detail.reason "missing_secret"`, `tenant_settings.claude_token_set`
+   stays false. An existing `code0-claude-token-smalltech` → no create request.
+2. Settings API, `acme` admin (no row): `GET` → `source "owner"`, `shared true`, `default_for_others false`;
+   `PUT` → `source "tenant"`, `shared false`, and `policy.decide("acme", "build").pool == "tenant:acme"`;
+   `DELETE` → back to `owner` / `shared true`. `smalltech` admin: `GET` → `default_for_others true`, `shared
+   false`; after its `PUT` → `source "tenant"`, still `default_for_others true`; `acme`'s next claim env =
+   smalltech's saved token.
+3. `acme` viewer/editor → 403 on all four routes; `check` as `acme` without its own login → 409
+   `CHECK_SHARED` (R2-D's rule, through the route).
+4. `secret_id(t) == "code0-claude-token-" + t` for every slug in R2-A's valid list.
+
+**Infra gate R2-E** (from `/Users/sai/workspace/code/infra/gcp/ai-agent-boilerplate0`, on the new branch):
+1. `tofu fmt -check` → exit 0.
+2. `tofu init -backend=false -input=false && tofu validate` → "Success! The configuration is valid."
+3. If credentials work: `export GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token) && tofu init
+   -input=false -reconfigure && tofu plan -lock=false -input=false -no-color > /tmp/code0_r2e_plan.txt` → its
+   `Plan:` line is `Plan: 0 to import, 2 to add, 0 to change, 0 to destroy.` and the only addresses are
+   `google_project_iam_custom_role.code0_tenant_tokens` and `google_project_iam_member.code0_run_tenant_tokens`
+   (fallback variant: the PR body states its own expected line). Read-only (`-lock=false`, no apply);
+   otherwise the PR's CI plan comment must meet the same check before the root merges.
+4. The PR body: what it grants and why (R2), the IAM-conditions documentation citation (the Assumed in
+   spec/architecture.md), the variant chosen, the plan line, and "merge before a non-owner team saves its own
+   Claude login; harmless before". The orchestrator commits, pushes and opens it; its URL goes into the R2
+   gate report.
+
+**Gate R2-E:** the R2 slice gate with `code0_r2p2_r2e_1_test` + the infra gate.
+
+#### R2-F — UI, e2e, and the out-of-scope line
+
+**Owns / changes:**
+- `src/code0/web/static/app.js` (only: `renderHeader` adds the team chip; `refreshClaude` adds the shared
+  sentence from `state.me.claude_login`), `src/code0/web/static/home.js` + `index.html` (only: the Claude
+  account card's first sentence `claude-account-text`), `src/code0/web/static/settings.html` +
+  `settings.js` (notes, source texts, Test-login rule, Remove confirm — spec/ui.md → Screen 4 "Round 2 R2"),
+  `src/code0/web/static/app.css` (only: `.tenant-chip`, its ≤ 600 px cap);
+- `tests/e2e/test_ui_fake.py` (new tests below), `tests/e2e/e2e_support.py` (only: `Api(…, tenant=None)` posts
+  the dev form's `tenant`; `api_factory` passes it through), `tests/e2e/test_real_build.py` (only: the
+  `CODE0_E2E_TENANT` mode below);
+- `spec/roadmap.md` (only: "Out of Scope" — delete the line "Signing in people from more than one Zer0
+  tenant per deployment …", and change "Running more than one build at a time per tenant." to "Running more
+  than one build at a time per Claude login (a team with its own login has its own slot; all teams on the
+  shared owner login share one)."), `README.md` (only: the Run section — the dev box's Team field and
+  "every team without its own Claude login builds on the owner login").
+
+**`test_real_build.py` — the second-tenant mode (used by the R2 gate):** with `CODE0_E2E_TENANT=<slug>`
+(local mode only; ignored with `CODE0_E2E_BASE_URL`; a value that is not a valid slug or equals
+`smalltech` fails the test at setup) the test (a) starts its server with `CODE0_CREDENTIALS_STORE=db` and
+`CODE0_ZER0_TENANT=smalltech` added to its env overrides (so the policy path runs whatever `.env` says, and
+**no** login is saved for the slug — the build runs on the owner login: `CLAUDE_CODE_OAUTH_TOKEN` from `.env`
+if set, else the developer's logged-in CLI); (b) signs in through the dev form with `tenant=<slug>` (editor) and
+asserts `/api/me` → `tenant == <slug>`, `owner_tenant false`, `claude_login == {"source": "owner", "shared":
+true}`; (c) runs the existing journey (idea → let code0 decide → `succeeded`) with every existing assertion;
+(d) then, with a **fresh `httpx.Client` with no cookies**, `GET <demo_url>` (absolute, demos port) → 200 and
+the round-trip through `demo_url` passes as in Phase 5; (e) signs in a second dev user in `smalltech`
+(viewer) and asserts `GET /api/builds/<id>` → 404 and the id is absent from its `GET /api/builds`; (f) asserts
+the server log's `dispatch` line for the build has `pool "owner"` and `tenant <slug>`.
+
+**Required tests R2-F** (Playwright, fake CLI, on `test_ui_fake.py`'s Phase 4 live server (`PORT_P4`: `db`
+store, fake GitHub) so tokens can be saved; dev login with the Team field):
+1. `acme` admin at 1280×900: `tenant-name` visible with text "acme", `title` "Your team in Zer0"; at 375×800:
+   visible, `document.documentElement.scrollWidth <= window.innerWidth`; a `smalltech` admin sees
+   "smalltech".
+2. `acme` editor: opening the Claude pill shows `claude-status-shared` with the exact sentence;
+   `smalltech` editor: no `claude-status-shared`.
+3. Home Claude account card: `acme` → "Builds run on smallTech's shared Claude login and take turns with
+   other teams."; `smalltech` → "Builds run on smallTech's Claude login — the default for teams without
+   their own.".
+4. Settings as `acme` admin: `claude-shared-note` visible with the exact copy; `claude-login-source`
+   "smallTech's shared Claude login"; `claude-token-test` disabled and `claude-token-check` "Test login checks
+   your team's own login."; saving a 40-char token → `claude-shared-note` hidden, source starts "This team's
+   own Claude login"; Remove (confirm accepted) → the note is back. Settings as `smalltech` admin:
+   `claude-default-note` visible, no `claude-shared-note`.
+5. Isolation in the UI: a `smalltech` editor starts a build ("Just build it", fake CLI); an `acme` editor's
+   home list does not contain it, and `page.goto("/b/<that id>")` shows `build-not-found`; the `smalltech`
+   editor sees it.
+6. Screenshots `r2-header-acme-375.png`, `r2-header-acme-1280.png`, `r2-settings-acme-1280.png` into
+   `$CODE0_SHOTS_DIR` when set.
+
+**Gate R2-F:** the R2 slice gate with `code0_r2p2_r2f_1_test`, the Playwright command run with
+`CODE0_SHOTS_DIR=/Users/sai/workspace/code/.code0-reviews/round2-p2-shots` → green and the three screenshots
+exist; `grep -n "more than one Zer0 tenant per deployment" spec/roadmap.md` → no output.
+
+#### R2 gate (all must pass, in order)
+1. **Migration round-trip** on a scratch DB: `createdb code0_r2p2_r2g_1_mig && export CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p2_r2g_1_mig?host=/tmp' && uv run alembic upgrade head && uv run alembic current | grep -q '0006_multi_tenant (head)' && uv run alembic downgrade -1 && uv run alembic upgrade head && unset CODE0_DATABASE_URL`.
+2. **Full pytest:** `createdb code0_r2p2_r2g_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p2_r2g_1_test?host=/tmp' uv run pytest -q` → 0 failed, 7 skipped, passed ≥ 2598 + every test R2 added (the isolation suite `tests/integration/tenancy/` included).
+3. **Playwright:** `CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p2_r2g_1_test?host=/tmp' CODE0_SHOTS_DIR=/Users/sai/workspace/code/.code0-reviews/round2-p2-shots uv run pytest tests/e2e/test_ui_fake.py tests/e2e/test_landing.py -q` → green, ≥ 24 + R2's Playwright tests.
+4. **Deploy script (unchanged by R2):** `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_r2p2_r2g_plan.txt` → exit 0 and the plan is still exactly spec/architecture.md → "R1 deploy plan" (`git diff c0e112e -- deploy/` is empty).
+5. **ONE real-CLI e2e — a second tenant on the owner login:** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 CODE0_E2E_TENANT=acme uv run pytest tests/e2e/test_real_build.py -q -s` → passes: the dev-login `acme` editor's build runs to `succeeded` on the owner login (`claude_login.shared == true`, `dispatch` log `pool "owner"`), its demo opens from a cookie-less client, and a `smalltech` session gets 404 on it.
+6. **Whole-tree drift audit** (qa-auditor) → CLEAN: R1 gate step 6's list, plus: no spec, doc or code comment says code0 serves one tenant, that "one build at a time" is per tenant, or that the home tenant is the only one with an owner fallback (history notes marked "until R2" / "before R2" excepted); spec/architecture.md "Multi-tenant (Round 2 R2)" = the code (`tenancy.py`, `claude/policy.py`, `auth/scope.py`, `PoolCredentialProvider`, `claude_pool_status`, the shared clamp); spec/api.md's R2 response fields = the routes; spec/ui.md's R2 copy and test ids = the static files; the infra PR's HCL = spec/architecture.md "Infra change (R2-E)" (or its declared fallback); the out-of-scope line is gone; README describes the dev Team field and the owner-login fallback.
+7. **Infra PR open** on `smallTechOrg/infra` (branch `code0-tenant-secrets-<YYYYMMDD-HHMM>`) with `tofu fmt -check` and `tofu validate` green and the plan (or CI's plan comment) meeting R2-E step 3; its URL in the gate report.
+8. Working tree clean; committed by the orchestrator (`round2-r2: multi-tenant — any Zer0 tenant, per-login slots, Claude login policy`).
+
+**PENDING items (R2, for the root)**
+- **PENDING-HUMAN (Zer0 operator), before opening the door:** check the Zer0 OIDC client `code0` in Zer0's
+  client registry (`/admin/clients`): its **tenant scope must be empty** — Zer0's authorize endpoint filters a
+  person's memberships by the client's tenant (`OidcProviderController`: `client.tenant() == null ||
+  client.tenant().equals(m.tenant())`), so a `smalltech`-scoped client would keep refusing everyone else. The
+  Zer0 notify contract (spec/api.md → "Zer0 notify", still PENDING on Zer0's side) also says the
+  notification's `tenant` "must be in the client's tenant scope".
+- **PENDING-HUMAN (each other tenant's Zer0 owners/admins):** grant code0 roles (`viewer` / `editor` /
+  `admin`) to their members at `/admin/t/<tenant>`; without a role Zer0 itself shows "You don't have access
+  to code0 in <tenant>".
+- **PENDING-HUMAN (root):** read the infra PR's plan (`0 to import, 2 to add, 0 to change, 0 to destroy`, or the
+  fallback's line), confirm the IAM-conditions citation, merge it (CI applies). Needed before the first
+  non-owner team saves its own Claude login; until then such a save answers 409 and the team keeps building on
+  the shared login.
+- **PENDING-DEPLOY (root), in order:** (1) infra PR merged (above; independent of the image); (2)
+  `deploy/deploy.sh --apply` from the R2 commit — `image` → `migrate` (`0006_multi_tenant`, expand-only: the
+  R1 revision keeps serving on it) → `job` → `demos` → `service` → `verify`; no env change; (3) smallTech
+  regression on `https://code0.smalltech.in` (a smallTech member signs in, `/api/me` → `owner_tenant: true`, a
+  build runs); (4) the two Zer0 items above; (5) the deployed second-tenant e2e: a member of a real second
+  Zer0 tenant (e.g. a test tenant created by the Zer0 operator) with code0 `editor` signs in on
+  `code0.smalltech.in`, copies the `code0_session` cookie, and runs `CODE0_REAL_E2E=1
+  CODE0_E2E_BASE_URL=https://code0.smalltech.in CODE0_E2E_SESSION_COOKIE='<cookie>' uv run pytest
+  tests/e2e/test_real_build.py -q -s` → `succeeded` and a `demo_url` on `code0-demos-….run.app`; then, signed
+  in as smallTech, `GET /api/builds/<that id>` → 404.
+- **PENDING-HUMAN (owner):** accept the new standing risk in spec/architecture.md → "Security after R2": every
+  build on the shared owner login can read the owner's Claude token (inherent to the CLI); the cross-tenant
+  effects are bounded (5 h shared-limit clamp, one slot, the active-time cap). Rotating the owner token is the
+  response if a team is ever untrusted.
+- **Follow-up (not R2):** a contract migration dropping `claude_status`, in the release after every running
+  image writes `claude_pool_status` (spec/data.md → `0006_multi_tenant`).
+- Carried from R1/Phase 5: unchanged (owner accepts "What a demo can reach"; GCS retention; uptime check
+  after the certificate). Apply `0006_multi_tenant` to the local dev DB `code0` (`uv run alembic upgrade
+  head`) — human step.
+
+**How the user tests R2:** locally, `uv run alembic upgrade head` then `uv run python -m code0`, open
+http://localhost:8001/ signed out → the dev box has a **Team** field. Sign in as `ana@x.test`, team empty →
+the header chip says "smalltech"; start a build. In a private window sign in as `bob@x.test`, team `acme` →
+the chip says "acme", the Claude pill's popover and Settings say "smallTech's shared Claude login", Ana's
+build is not in the list and its `/b/<id>` page says "Build not found"; start a build → it waits "Queued #1"
+until Ana's build ends (one shared slot), then runs on the owner login; its demo link opens in a third,
+signed-out window. As the `acme` admin, save a Claude token in Settings → the shared note disappears and the
+next `acme` build runs at the same time as a smallTech build. After the root's deploy and the Zer0 steps: a
+member of another Zer0 tenant signs in at `https://code0.smalltech.in` (Zer0 shows its team chooser if they
+have several) and sees only their team.
 
 ### R3 — GitHub via Zer0 (SMA-250)
 

@@ -12,7 +12,7 @@ whole Phase-1 schema is created by migration `0001_initial` in the scaffold.
 
 Migrations (Alembic revision ids = file names, linear): `0001_initial` (S0), `0002_resume_attempts`
 (2C), **`0003_away_mode`** (Phase 3, slice 3A), **`0004_living_projects`** (Phase 4, slice 4A),
-**`0005_hardening`** (Phase 5, slice 5A). Every field below marked "(0003)", "(0004)" or "(0005)" is added
+**`0005_hardening`** (Phase 5, slice 5A), **`0006_multi_tenant`** (Round 2 R2, slice R2-A). Every field below marked "(0003)", "(0004)", "(0005)" or "(0006)" is added
 by that migration; each migration has a working `downgrade()`. No build applies a migration to the dev
 database (spec/roadmap.md → Phases preamble). From `0005` on every migration is **expand-only** in its
 release (spec/architecture.md → Conventions → "Migrations (expand/contract)").
@@ -30,13 +30,29 @@ service deploy):
 - `downgrade()`: drops the trigger, function, index, constraint and the three columns.
 No data backfill: a NULL `bundle_kind` is resolved lazily (below).
 
+**`0006_multi_tenant`** (Round 2 R2, slice R2-A; all expand — the R1 image keeps working on it while
+`migrate` runs before the service deploy; design: spec/architecture.md → "Multi-tenant (Round 2 R2)"):
+- `builds.claude_pool` text, nullable, no default; index `ix_builds_claude_pool_status` on
+  `builds (claude_pool, status)`.
+- new table `claude_pool_status` (below) with check constraint `ck_claude_pool_status_state`
+  (`state IN ('ok','near_limit','limited')`).
+- backfill (plain `UPDATE`/`INSERT`, no drop/rename): `UPDATE builds SET claude_pool = 'owner' WHERE status
+  IN ('running','waiting','paused') AND claude_pool IS NULL` (before R2 only the owner tenant could build,
+  so every slot holder ran on the owner login); `INSERT INTO claude_pool_status (pool, state, resets_at,
+  message, updated_at) SELECT 'owner', state, resets_at, message, updated_at FROM claude_status WHERE state
+  <> 'ok' AND resets_at > now() ORDER BY resets_at DESC LIMIT 1 ON CONFLICT (pool) DO NOTHING` (a live
+  limit carries over; an expired or `ok` row is not copied).
+- `claude_status` is **not** dropped or renamed (expand-only): R2 code stops reading and writing it; a
+  contract migration in a later release drops it (follow-up, not part of R2).
+- `downgrade()`: drops the index, `builds.claude_pool` and `claude_pool_status`.
+
 ## Entities
 
 ### users
 | Field | Type | Notes |
 |---|---|---|
 | id | uuid | pk |
-| tenant | text | Zer0 tenant slug, e.g. `smalltech` |
+| tenant | text | Zer0 tenant slug, e.g. `smalltech` (Round 2 R2: any tenant whose member signed in — `^[a-z0-9][a-z0-9-]{1,30}$`; one row per (tenant, person), so a person in two tenants has two rows) |
 | sub | text | Zer0 `sub` (`u_…`); dev login uses `dev:<email>` |
 | email | text | display only |
 | name | text | display |
@@ -103,7 +119,8 @@ surface gets a row from the verified identity claims (`linked: true` only — sp
 | bundle_kind | text, nullable | (0005, H2/M7) which stored bundle is this build's code: `repo` (its own `repo.bundle`), `base` (a revision with no commit of its own yet: its `base.bundle`), `none` (a terminal build without code). Set to `base` by `create_revision`, to `repo` by the worker's checkpoint registration and by the `succeeded` transition. NULL = not known (pre-0005 rows): resolved by one storage lookup (`repo.bundle`, then `base.bundle`) and persisted only once the build is terminal — e.g. by the first `GET /api/builds/{id}` of a terminal build (spec/architecture.md → "A revision's code"). A hint & retry resets a stored `none` to NULL (the retry may produce code); `repo`/`base` stay |
 | intake_lease_until | timestamptz, nullable | (0005, M1) while an intake round runs: now + 420 s; cleared when the round ends. A lease in the past is free |
 | parked_at | timestamptz, nullable | (0005, H3) set when the worker exited on a usage-limit pause (status stays `paused`); cleared by the next worker's claim, by any terminal end (`finish()`) and by a retry — not by an interruption requeue. While set the build has no worker, no runner_ref, no bridge token |
-Index (`tenant`, `status`, `queued_at`). (0004) Unique (`root_build_id`, `revision`); index (`parent_build_id`). (0005) trigger `builds_root_default`.
+| claude_pool | text, nullable | (0006, Round 2 R2) the Claude login pool the build was dispatched on: `owner` (the owner login) or `tenant:<tenant>` (its tenant's own login). Written by the dispatcher in the `queued → running` transaction; kept through `running`/`waiting`/`paused` (parked too — a parked build resumes on the same login) and on the terminal status; set to NULL by every transition to `queued` (interruption requeue, hint & retry). NULL on a slot holder (pre-R2 image) = the pool its tenant maps to now |
+Index (`tenant`, `status`, `queued_at`). (0006) index (`claude_pool`, `status`). (0004) Unique (`root_build_id`, `revision`); index (`parent_build_id`). (0005) trigger `builds_root_default`.
 
 ### question_cards — the intake conversation and in-build questions
 | Field | Type | Notes |
@@ -158,7 +175,7 @@ Index (`status`, `next_attempt_at`).
 |---|---|---|
 | tenant | text | pk |
 | claude_token_ciphertext | bytea, nullable | `db` store only: Fernet(`CODE0_CREDENTIALS_KEY`) of the `claude setup-token` value; null with the `secretmanager` store (the value lives in secret `code0-claude-token-<tenant>`) |
-| claude_token_set | bool, default false | a token is stored (either store) |
+| claude_token_set | bool, default false | a token is stored (either store). Round 2 R2: the Claude login policy reads this flag (never the secret) to decide a non-owner tenant's pool — set → `tenant:<t>`, else the shared `owner` pool |
 | claude_token_updated_at | timestamptz, nullable | |
 | claude_token_updated_by | uuid, nullable | → users |
 | check_ok | bool, nullable | result of the last "Test login"; `check_ok`/`check_at`/`check_message` are cleared whenever a token is saved or removed |
@@ -179,7 +196,7 @@ Index (`status`, `next_attempt_at`).
 | created_by | uuid | → users |
 | created_at, finished_at | timestamptz, finished_at nullable | |
 
-### claude_status — one row per tenant
+### claude_status — one row per tenant (until Round 2 R2)
 | Field | Type | Notes |
 |---|---|---|
 | tenant | text | pk |
@@ -187,6 +204,20 @@ Index (`status`, `next_attempt_at`).
 | resets_at | timestamptz, nullable | |
 | message | text | e.g. "Usage limit hit, resumes ~14:30" |
 | updated_at | timestamptz | `limited` with `resets_at` in the past reads as `ok` |
+Round 2 R2: no longer read or written (replaced by `claude_pool_status`); kept for the expand-only rule
+and dropped by a later contract migration.
+
+### claude_pool_status — one row per Claude login pool (0006, Round 2 R2)
+| Field | Type | Notes |
+|---|---|---|
+| pool | text | pk; `owner` \| `tenant:<tenant>` |
+| state | text, not null, server default `'ok'` | `ok` \| `near_limit` \| `limited` (check constraint) |
+| resets_at | timestamptz, nullable | |
+| message | text, not null, server default `''` | e.g. "Usage limit hit, resumes ~14:30" |
+| updated_at | timestamptz, not null, server default `now()` | `limited`/`near_limit` with `resets_at` in the past reads as `ok` (and the watchdog resets it) |
+The `owner` row is shared by the owner tenant and every tenant on the fallback, so a limit hit by any of
+them pauses all of them (one Pro subscription). A worker's report from a fallback tenant's build is clamped
+to `now + 5 h` for this row (spec/architecture.md → "Login pools").
 
 ## Build lifecycle
 
@@ -197,7 +228,9 @@ intake ──brief──► queued ──dispatch──► running ◄──► 
    │                 │                    └──► failed      (failure_kind set)
    └──cancel─────────┴──cancel────────────┴──► cancelled
 ```
-`running`, `waiting`, `paused` hold the tenant's single build slot. Terminal: `succeeded`, `failed`,
+`running`, `waiting`, `paused` hold the tenant's single build slot (Round 2 R2: the single slot of the
+build's **Claude login pool**, `builds.claude_pool` — the shared `owner` pool or the tenant's own
+`tenant:<t>`; "tenant's queue" below reads "pool's queue" from R2). Terminal: `succeeded`, `failed`,
 `cancelled`. Every transition writes a `status` event.
 
 Phase 2 (slice 2C) adds one back-edge: `running`/`waiting`/`paused` ──interrupted, checkpoint present,
@@ -272,7 +305,11 @@ not storage.
 **Secrets outside the database (Phase 4):** with `CODE0_CREDENTIALS_STORE=secretmanager` a tenant's
 Claude token is the latest enabled version of secret `code0-claude-token-<tenant>`; with `db` it is
 `tenant_settings.claude_token_ciphertext`; the Fernet key (`CODE0_CREDENTIALS_KEY`) is never in the
-database (locally: `{CODE0_DATA_DIR}/credentials.key`, mode 0600).
+database (locally: `{CODE0_DATA_DIR}/credentials.key`, mode 0600). Round 2 R2: code0 creates
+`code0-claude-token-<tenant>` itself on a team admin's first save (labels `product=code0`,
+`env=<CODE0_ENV>`, `code0_tenant=<tenant>`), so those secrets exist outside Terraform. The owner tenant's
+stored token (if any) is the **owner login**, else `CLAUDE_CODE_OAUTH_TOKEN` (spec/architecture.md →
+"Credentials").
 
 ## Retention
 Demo SQLite data is ephemeral (lost when the demo stops). Removing a tenant's Claude login disables

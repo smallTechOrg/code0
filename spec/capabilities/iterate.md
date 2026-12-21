@@ -24,7 +24,7 @@ Turns a finished build into a living project: an editor describes a change in a 
 | Claude CLI | fresh harness session with `prompts/iterate.md` (spec/agent.md §4.8) | the normal failure taxonomy; hint & retry works on revisions too |
 
 ## Business Rules
-- Only from a terminal build that has code; only on the lineage's latest revision; one unfinished revision per lineage at a time (the same rule refuses a hint & retry of a revision while another revision of its lineage is unfinished). Refusals are 409s, checked in the order: no Claude login, not finished, not the latest revision, another revision running, no code.
+- Only from a terminal build that has code; only on the lineage's latest revision; one unfinished revision per lineage at a time (the same rule refuses a hint & retry of a revision while another revision of its lineage is unfinished). Refusals are 409s, checked in the order: no Claude login (Round 2 R2: the Claude login policy's refusal — a team without its own login builds on the shared owner login, so this only fires when no owner login exists), not finished, not the latest revision, another revision running, no code.
 - A revision keeps the parent's brief (or the parent's idea when it has none) and takes the requester's "Notify me in Slack" default without changing it.
 - The parent and its demo are never changed.
 - (Phase 5) A revision that was cancelled before it started, or failed before its first commit, still has code: the code it started from. So the project never gets stuck — the next change request (or a download) works on it. Only the latest revision can be retried.

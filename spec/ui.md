@@ -130,7 +130,9 @@ as before). Copy is exact (tests assert the quoted strings):
    session ended. Please sign in again.", `not_allowed` "You don't have access to code0. Ask a Zer0 admin
    to add you."; any other value shows nothing. When dev login is enabled: the bordered box **"DEV SIGN-IN
    — local only"** (`dev-login-form`, fields `dev-email`, `dev-name`, `dev-role`, hidden input `#dev-next`,
-   submit `dev-submit`) — unchanged, below the button.
+   submit `dev-submit`) — unchanged, below the button. (Round 2 R2-B) One more field after the role:
+   **Team** (`dev-tenant`, `name="tenant"`, text, optional, placeholder "default team", hint under it "Zer0
+   tenant id, e.g. acme — leave empty for the default team"); the `/auth/dev` page gets the same field.
 5. **Example panel** (`landing-example`, a Terminal-Ink panel, `<ol aria-label="An example build">`,
    static, no animation) — five rows, each a status dot + text: "3 rounds of questions answered", "Plan
    written", "Building part 1 of 3", "Tests passed (12)", "Demo ready — open the link". At ≥ 960 px it sits
@@ -167,6 +169,22 @@ stub link "Settings" (`stub`, tooltip "Claude account: smallTech owner's Claude 
 real link **Settings** (`settings-link`) → `/settings`, shown to admins only (others see no link).
 (Phase 4) Side card **Claude account** (`claude-account`): "Builds run on this team's Claude login." +
 "Change it in Settings" (`claude-account-settings`, admins) or "A code0 admin manages it." (others).
+
+**Round 2 R2 (slice R2-F) — the team in the header and the shared login.** All from `/api/me`
+(`tenant`, `owner_tenant`, `claude_login`), no new request:
+- **Team chip** (`tenant-name`) in the top bar right after the logo: the tenant slug (e.g. "acme") in a
+  small outlined chip, `title="Your team in Zer0"`, `aria-label="Team: acme"`. Shown at every width; at
+  ≤ 600 px it is capped at 10ch with an ellipsis so the bar stays one row with no horizontal scroll (the
+  full slug stays in `title` / `aria-label`).
+- **Claude pill popover** (`claude-status-info`): when `claude_login.shared` is true a second sentence
+  (`claude-status-shared`) "Your team uses smallTech's shared Claude login — builds from every team on it
+  take turns." The pill's own states are unchanged (the state is the shared pool's).
+- **Claude account card** first sentence (`claude-account-text`) by `claude_login`: `source "tenant"` →
+  "Builds run on this team's own Claude login."; `shared` → "Builds run on smallTech's shared Claude login
+  and take turns with other teams."; `owner_tenant` without its own saved login → "Builds run on
+  smallTech's Claude login — the default for teams without their own."; `source "none"` → "No Claude login
+  yet — builds can't start." The "Change it in Settings" / "A code0 admin manages it." tail is unchanged.
+- A queued build's badge stays "Queued #2"; the number is its place in its login pool's queue.
 
 A visually hidden `<h1>` "code0 — builds". **Needs-you strip** (`needs-you-strip`, shown only when a
 build in the list has an open card): one line per such build — "<title> is waiting for your answer"
@@ -350,10 +368,10 @@ Headings (UI polish round 1): the code area is **"Get the code"** and the chat *
   `github_available` is false there is no button, only the muted line "GitHub export isn't set up for
   this team yet." (`export-unavailable`).
 
-## Screen 4 — Settings (`/settings`, Phase 4, admins only)
+## Screen 4 — Settings (`/settings`, Phase 4, admins only; Round 2 R2: any team's admins — below)
 - Heading "Settings — <tenant>"; section **Claude login** (`claude-login`, not a live region): which
   login builds use — "This team's own Claude login (saved 3 Dec by Sai)" / "smallTech owner's Claude Pro
-  (fallback)" / "No Claude login — builds can't start"; the store ("Saved in Secret Manager" / "Saved
+  (fallback)" (R2: replaced, below) / "No Claude login — builds can't start"; the store ("Saved in Secret Manager" / "Saved
   encrypted in the database" / with `CODE0_CREDENTIALS_STORE=env`: "This code0 uses one shared Claude
   login set by smallTech; team logins are turned off." — the env name is never shown).
 - **Current login** row (`claude-current`): **Test login** (`claude-token-test`) with its result line
@@ -370,6 +388,26 @@ Headings (UI polish round 1): the code area is **"Get the code"** and the chat *
 - Non-admins opening `/settings` get a plain 403 HTML page "Only code0 admins can change settings"
   (`forbidden-message`, `static/forbidden.html`); signed-out visitors are sent to `/login?next=/settings`.
 - When the store can't be read, the API's `problem` sentence is shown and saving again stays possible.
+
+**Round 2 R2 (slice R2-F) — Settings for every team's admin.** Same page for any tenant's admin; the
+heading stays "Settings — <tenant slug>". Changes, driven by `GET /api/tenant/claude`'s `source`,
+`shared`, `default_for_others`:
+- Source line (`claude-login-source`): `tenant` → "This team's own Claude login (saved 3 Dec by Sai)"
+  (unchanged); `owner` + `shared` → "smallTech's shared Claude login"; `owner` + `default_for_others` →
+  "smallTech's Claude login (set by the code0 operator)"; `none` → "No Claude login — builds can't start"
+  (unchanged).
+- **Shared note** (`claude-shared-note`, shown only when `shared`): "Your team builds on smallTech's shared
+  Claude login. Builds from every team on it run one at a time, so yours may wait. Save your team's own
+  login below to get your own build slot."
+- **Default note** (`claude-default-note`, shown only when `default_for_others`): "Teams without their own
+  Claude login build on this one."
+- **Test login** is disabled when `shared`, with the line (`claude-token-check`) "Test login checks your
+  team's own login." (the API refuses it too).
+- **Remove** confirm: non-owner team "Remove this team's Claude login? New builds will use smallTech's
+  shared login and take turns with other teams."; owner team "Remove this login? Teams without their own
+  login will use the code0 operator's login."
+- Saving a login hides the shared note at once (the PUT response has `shared: false`); removing it shows it
+  again.
 
 ## States & errors
 - Live-updates loss (build page): the banner "Reconnecting to live updates… the build itself is not

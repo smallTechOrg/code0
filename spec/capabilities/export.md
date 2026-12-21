@@ -29,9 +29,11 @@ Lets the team take a build's code out of code0: download it as a zip, or push it
 - The zip holds only the repo's regular files: no `.git`, no top-level `.code0/`, no symlinks or submodules, no unsafe paths; a repo over 512 MiB or 50 000 files is refused (409), and more than 4 simultaneous downloads get 503 "try again".
 - The token never appears on a command line, in a URL, in logs or in API responses; it is held by the service only.
 - Without a token, export is visibly disabled ("GitHub export isn't set up yet"); download always works.
+- (Round 2 R2) GitHub export is for the owner tenant (smallTech) only until Round 2 R3: any other team's export is refused (409 "GitHub export for your team comes with GitHub via Zer0. Download the code instead.") and its build page shows no export button — never another team's code in smallTech's org with smallTech's token. Download works for every team. Another team's build is 404 for both.
 
 ## Success Criteria
 - [ ] Against the fake GitHub, exporting revision 1 creates the repo and the fake's bare repo has the build's HEAD on `main` and tag `code0-rev-1`; exporting revision 2 fast-forwards the same repo.
 - [ ] Exporting revision 1 after revision 2 → 409.
 - [ ] The recorded git argv never contains the token.
 - [ ] `download.zip` of a build contains `<slug>/code0.json` and no `.git/`.
+- [ ] (Round 2 R2) An `acme` editor's export of an `acme` build → 409 `export_owner_only` and no call reaches the fake GitHub; `github_available` is false in its BuildDetail; its `download.zip` works.

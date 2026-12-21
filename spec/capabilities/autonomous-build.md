@@ -7,7 +7,7 @@ Runs one queued build at a time as a headless, harness-guided Claude session tha
 | Input | Type | Source | Required |
 |---|---|---|---|
 | Queued build (brief, scope, tenant) | record | `builds` | yes |
-| Claude credential for the tenant | owner's Pro login / OAuth token | credential provider (spec/architecture.md) | yes |
+| Claude credential for the tenant | owner's Pro login / OAuth token (Round 2 R2: the team's own login, else the shared owner login, as chosen by the Claude login policy) | credential provider (spec/architecture.md) | yes |
 | Answers to build questions | card answers | build page | no (timeout default) |
 | Cancel | action | build page (`editor`+) | no |
 
@@ -17,7 +17,7 @@ Runs one queued build at a time as a headless, harness-guided Claude session tha
 | Highlights (stage, subagent, progress, gate_pass, gate_fail, commit, needs_you, answered, assumed, paused, resumed, demo_ready, failed, done, status) | events | `events` |
 | Status and timestamps (queued/started/finished, paused seconds, current stage) | record | `builds` |
 | Build question cards | record | `question_cards` (source `build`) |
-| Claude usage status (ok / near limit / limited until HH:MM) | record | `claude_status` |
+| Claude usage status (ok / near limit / limited until HH:MM) | record | `claude_status` (Round 2 R2: `claude_pool_status`, one row per Claude login) |
 | Raw stream-json log | file | storage `builds/<id>/stream/…` |
 | Repo snapshot (git bundle) at every commit and at the end | file | storage `builds/<id>/repo.bundle` |
 | Failure kind, plain reason, output tail | record | `builds` |
@@ -30,7 +30,7 @@ Runs one queued build at a time as a headless, harness-guided Claude session tha
 | Demo launcher | verify the snapshot boots under `/apps/<id>/` | up to 2 repair resumes of the Claude session; then `failed` (`demo_boot_failed`) |
 
 ## Business Rules
-- One build runs per tenant at a time (statuses `running`, `waiting`, `paused` hold the slot); others stay `queued` FIFO and show their position.
+- One build runs per tenant at a time (statuses `running`, `waiting`, `paused` hold the slot); others stay `queued` FIFO and show their position. (Round 2 R2: one build per **Claude login** at a time — a team with its own login has its own slot; the owner tenant and every team on the shared owner login share one slot, FIFO across those teams; the position is the place in that login's queue; the usage-limit state is per login, so a limit on the shared login pauses every team on it.)
 - Default scope `phase1`: the build stops after the MVP's Phase 1 is committed and gated. `full`: continues through every phase in the MVP's roadmap.
 - The UI never shows raw agent text or thinking; only highlights derived by fixed rules from the stream (spec/agent.md §6).
 - When the agent asks a question: build status `waiting`, a "needs you" card appears; any `editor`+ may answer; "let code0 decide" or the `CODE0_ANSWER_TIMEOUT_MIN` timeout applies the default and records an `Assumed:` highlight; the build continues.

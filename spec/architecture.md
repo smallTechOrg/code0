@@ -8,7 +8,8 @@ code0 is one Python web service, one demos app and one worker entrypoint, sharin
 - **Service** (`uv run python -m code0`): serves the UI (static pages; Round 2 R1: a public landing page
   at `/` for signed-out visitors), the JSON + SSE API, the internal ask-bridge / worker / demos / tick API,
   and Zer0 sign-in. It runs the intake rounds (short `claude -p` calls) and the background work: the
-  **dispatcher** (one build at a time per tenant, worker watchdog), **intake advancing** (when a card is
+  **dispatcher** (one build at a time per tenant; Round 2 R2: per **Claude login pool** — "Multi-tenant
+  (Round 2 R2)"; worker watchdog), **intake advancing** (when a card is
   answered or times out) and the **outbox sweep**. Phase 5: that work runs from `POST /internal/tick`
   (Cloud Scheduler, every minute) and from a rate-limited per-request nudge, so nothing waits for a person
   to open code0 ("Hardening (Phase 5)" → "Background work while scaled to zero"). **Locally** it also runs
@@ -49,8 +50,9 @@ whether the worker is a local process or a cloud job.
 | Event log | `events.py` | `append(session, build_id, kind, title, detail) -> Event` (row-locks the build, `last_seq+1`), `since(session, build_id, seq, limit)`; logs `event=highlight` when the appending transaction commits |
 | Question cards | `questions.py` | create card, validate answers against options, `answer()`, `assume_defaults()`, `cancel_pending()`; pure validation helpers |
 | Storage | `storage/base.py`, `storage/local.py`, `storage/gcs.py` | `Storage` protocol + `validate_key`; `LocalBucket`; `GcsBucket` (see "Storage on GCS"); `get_storage()` selects by `CODE0_STORAGE` |
-| Claude CLI layer | `claude/cli.py`, `claude/limits.py`, `claude/credentials.py` | the only place that spawns `claude`: argv builders per call kind, env hygiene, `run_json()` (intake), `run_stream()` (build, line callback, cancel hook, process group), `event=claude_call` logging; limit detection + reset parsing; per-tenant credential seam |
-| Auth | `auth/sessions.py` (scaffold), `auth/oidc.py`, `auth/dev_login.py`, `auth/routes.py` (1A) | sessions + `require_role()` dependency + CSRF check; Zer0 OIDC client; dev login |
+| Claude CLI layer | `claude/cli.py`, `claude/limits.py`, `claude/credentials.py`, (R2) `claude/policy.py` | the only place that spawns `claude`: argv builders per call kind, env hygiene, `run_json()` (intake), `run_stream()` (build, line callback, cancel hook, process group), `event=claude_call` logging; limit detection + reset parsing (R2: pool-keyed status rows); per-tenant credential seam (R2: per-pool, `PoolCredentialProvider`); (R2) `ClaudeLoginPolicy` — which login a call runs on and whether it may |
+| Auth | `auth/sessions.py` (scaffold), `auth/oidc.py`, `auth/dev_login.py`, `auth/routes.py` (1A), (R2) `auth/scope.py` | sessions + `require_role()` dependency + CSRF check; Zer0 OIDC client (R2: tenant from the ID token); dev login (R2: optional tenant); (R2) `scope.load_build` — the one tenant-checked build loader |
+| Tenancy (R2) | `tenancy.py` | tenant slug rule (= zer0's), the owner tenant, pool names (`owner`, `tenant:<t>`) |
 | Intake | `intake/service.py`, `intake/schema.py`, `intake/loop.py`, `intake/routes.py` | create build, render prompt, run round, validate/repair, create cards, write brief, queue |
 | Builds API + queue | `builds/routes.py`, `builds/internal_routes.py`, `builds/queue.py`, `builds/runner.py`, `builds/runner_cloudrun.py`, `builds/timers.py` | list/detail/SSE/answer/cancel/Claude status; bridge endpoints + worker finished nudge; dispatcher + watchdog; `BuildRunner` + `LocalRunner` + `CloudRunJobRunner`; timers |
 | Worker | `worker/__main__.py`, `worker/session.py`, `worker/highlights.py`, `worker/checkpoint.py`, `worker/claude_session.py`, `worker/failures.py`, `worker/workspace.py`, `worker/token.py` | spec/agent.md §4–8 (resume from checkpoint: §4.6) |
@@ -241,6 +243,20 @@ def dispatch_soon() -> None: ...   # the nudge without its 5 s spacing: single-f
 class CanonicalHostMiddleware:     # pure ASGI; production only; GET/HEAD page requests on a host other than
     def __init__(self, app): ...   #   CODE0_PUBLIC_URL's → 302 there (exempt prefixes in "Custom domain and canonical host")
 def canonical_redirect(scope, settings: Settings) -> str | None: ...   # the Location, or None (pure; unit-tested)
+
+# ---- Round 2 R2 -------------------------------------------------------------------------------
+# tenancy.py, claude/policy.py (R2-A), auth/scope.py (R2-C), claude/credentials.py (R2-D, replaces the 4C
+#   TenantCredentialProvider with PoolCredentialProvider.env_for_pool): "Multi-tenant (Round 2 R2)".
+# claude/limits.py (R2-D): pool-keyed rows replace the tenant-keyed ones
+def read_pool_status(session: Session, pool: str, now: datetime | None = None) -> dict[str, Any]: ...
+def apply_pool_signal(session: Session, pool: str, signal: LimitSignal, tz: str | None = None
+                      ) -> ClaudePoolStatus | None: ...
+def set_pool_ok(session: Session, pool: str) -> ClaudePoolStatus: ...
+# builds/lifecycle.py (R2-D)
+def queue_positions(session: Session, pool: str) -> dict[str, int]: ...   # was (session, tenant)
+# builds/dispatcher.py (R2-D)
+class Dispatcher:
+    def dispatch_pool(self, pool: str) -> str | None: ...    # dispatch_tenant(t) = dispatch_pool(pools()[t])
 ```
 
 Demo launch commands (env scrubbed to `PATH`, `HOME`, `LANG`, `UV_CACHE_DIR` plus `ROOT_PATH`,
@@ -282,7 +298,7 @@ outside the base path is rewritten under it, `Clear-Site-Data` and `Service-Work
 2. `POST /api/builds {idea}` → `builds` row (`intake`) → background task `intake.service.run_round(build, 1)` → `claude/cli.run_json` → `IntakeReply` → `question_cards` row + `intake_round` event.
 3. Browser on `/b/<id>` opens `GET /api/builds/<id>/events` (SSE) → renders card → `POST …/questions/<card>/answer`.
 4. Intake loop (1 s tick; in production — Round 2 R1 — the answer request itself submits the next round, and the tick catches deadlines) sees the answered (or deadline-passed → assumed) card, marks it consumed, runs the next round → … → `BriefReply` → `builds.brief`, status `queued`, `brief_ready` event.
-5. Dispatcher (2 s tick locally; in production `tick.dispatch_soon()` right after the brief, the nudge and the scheduler tick) finds no build holding the tenant slot → claims the oldest `queued` (`FOR UPDATE SKIP LOCKED`) → `running`, bridge token → `LocalRunner.start`.
+5. Dispatcher (2 s tick locally; in production `tick.dispatch_soon()` right after the brief, the nudge and the scheduler tick) finds no build holding the tenant slot (Round 2 R2: the slot of the build's **Claude login pool**) → claims the oldest `queued` (`FOR UPDATE SKIP LOCKED`) → `running`, bridge token → `LocalRunner.start`.
 6. Worker: workspace + `.code0/mcp.json` → `claude -p` stream → each line → storage log, limit detector, highlight extractor → `events` (+ bundle on commit).
 7. `ask_user` → bridge → `POST /internal/builds/<id>/questions` → card + `needs_you` → person answers (step 3) → bridge poll returns answers → tool result.
 8. `result` success → manifest check → bundle → `demos.launcher.verify_snapshot` → `demo_status=ready`, `succeeded`, `demo_ready` event.
@@ -355,7 +371,8 @@ src/code0/
       env.py
       script.py.mako
       versions/0001_initial.py  0002_resume_attempts.py  0003_away_mode.py (3A)  0004_living_projects.py (4A)
-               0005_hardening.py (5A)
+               0005_hardening.py (5A)  0006_multi_tenant.py (Round 2 R2-A)
+  tenancy.py              # Round 2 R2-A: valid_slug (= zer0's), OWNER_POOL, tenant_pool(), owner_tenant()
   storage/
     __init__.py           # get_storage()
     base.py
@@ -372,7 +389,8 @@ src/code0/
     __init__.py
     cli.py
     limits.py
-    credentials.py
+    credentials.py        # R2-D: PoolCredentialProvider.env_for_pool (owner login / a tenant's own login)
+    policy.py             # Round 2 R2-A: ClaudeLoginPolicy seam, OwnerFallbackPolicy, require_login, describe
     onboarding.py         # close-out: ensure_onboarded(env) — the CLI's {"hasCompletedOnboarding":true} marker (see Deploy)
   timefmt.py              # 5I (M10): iso(), resume_label() — DB-free, shared by service and worker
   tokens.py               # 5I (M10): hash_token(), new_token() — DB-free
@@ -383,6 +401,7 @@ src/code0/
     dev_login.py          # 1A
     routes.py             # 1A (S0 stub)
     google_idtoken.py     # 5A stub → 5D: verify_internal_caller (Google ID tokens of code0-demos / code0-scheduler; local token)
+    scope.py              # Round 2 R2-C: load_build / tenant_build_or_none — the one tenant-checked build loader
   intake/                 # 1C
     __init__.py
     schema.py
@@ -469,14 +488,16 @@ tests/
     worker_harness.py     # 4B: WorkerHarness — runs the real worker as a DB-less subprocess against a live service (claim, scrubbed env, CODE0_STORAGE=service)
     worker_shim.py        # 4B: the subprocess entry (`worker_shim.py run <id>`): makes the DB engine unimportable, then runs code0.worker with test seams (verify/wait RPC, faults)
   unit/<area>/            # core (S0), auth, intake, builds, worker, demos, storage, deploy, notify, tenants, iterate, export, zer0, claude (close-out: test_onboarding.py)
-  integration/<area>/     # auth, intake, builds, worker, demos, notify, tenants (+ claude_env_probe.py), iterate, export, zer0
+  integration/<area>/     # auth, intake, builds, worker, demos, notify, tenants (+ claude_env_probe.py), iterate, export, zer0,
+                          #   tenancy (Round 2 R2-C: two-tenant world, route inventory, a cross-tenant test per route)
   e2e/
     conftest.py           # puts tests/e2e on sys.path (so tests import e2e_support)
     e2e_support.py        # 1F (3E, 4G extend it): dedicated DB, live `python -m code0` subprocess, api_factory, seeded builds/briefs, log + bundle helpers
     test_e2e_helpers.py   # 3E/4G: unit checks of e2e_support helpers (runs on every `pytest -q`)
     worker_env_probe.py   # 4G: CODE0_WORKER_CMD wrapper that records which env names a worker got (B3 proof), then execs the real worker
     test_ui_fake.py       # 1F (3E, 4G extend it)
-    test_real_build.py    # 1F (real CLI; CODE0_REAL_E2E=1); 2D: CODE0_E2E_BASE_URL → the deployed service
+    test_real_build.py    # 1F (real CLI; CODE0_REAL_E2E=1); 2D: CODE0_E2E_BASE_URL → the deployed service;
+                          #   Round 2 R2-F: CODE0_E2E_TENANT=<slug> → the build runs in a second tenant on the owner login
     test_hint_retry.py    # 3E (real CLI; CODE0_REAL_E2E=1)
     test_iterate.py       # 4G (real CLI; CODE0_REAL_E2E=1)
     test_real_build_iterate.py  # close-out (real CLI; CODE0_REAL_E2E=1): a real build, then one real change request on it
@@ -511,8 +532,8 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_ZER0_ISSUER` | unset (Zer0 sign-in off) | e.g. `http://localhost:8090` |
 | `CODE0_ZER0_CLIENT_ID` | `code0` | |
 | `CODE0_ZER0_CLIENT_SECRET` | — | secret |
-| `CODE0_ZER0_TENANT` | `smalltech` | |
-| `CODE0_DEV_LOGIN` | `0` | `1` allowed only with `CODE0_ENV=local` |
+| `CODE0_ZER0_TENANT` | `smalltech` | Round 2 R2: the **owner tenant** only — its Claude login is the owner login every tenant without its own builds on, and it is the dev login's default tenant; must be a valid tenant slug (config error otherwise). Before R2: the only tenant allowed to sign in |
+| `CODE0_DEV_LOGIN` | `0` | `1` allowed only with `CODE0_ENV=local` (R2: the dev form takes an optional tenant) |
 | `CODE0_CLAUDE_BIN` | `claude` | command string (shlex-split), e.g. a fake CLI in tests |
 | `CLAUDE_CODE_OAUTH_TOKEN` | unset locally | owner's `claude setup-token` value (cloud) |
 | `CODE0_INTAKE_MODEL` | `claude-sonnet-5-5` | usage policy (2026-12-06): Sonnet 5.5 for every Claude call |
@@ -743,7 +764,8 @@ metadata server — can reach only **its own build**.
   claim mints a fresh token. The claim itself refreshes
   `heartbeat_at`, and its `config.internal_url` is the URL the worker's ask bridge calls.
 - **Bounded tenant-wide effect.** `claude-status` and the `paused` transition act on the build's tenant
-  (its Claude status, hence its queue): the service clamps a reported `resets_at` / `paused_until` to
+  (its Claude status, hence its queue; Round 2 R2: on the build's **login pool**, and a shared-owner-pool
+  report from another tenant's build is clamped to 5 h for the pool — "Multi-tenant (Round 2 R2)"): the service clamps a reported `resets_at` / `paused_until` to
   `[now, now + 8 days]`, and a `limited` report without a reset time means now + 5 h — a build session
   can hold back its tenant's dispatch for a bounded time, never indefinitely. The `paused` highlight's
   title is written by the server, not taken from the worker.
@@ -765,6 +787,11 @@ metadata server — can reach only **its own build**.
   client secret, the GitHub token, the MCP token or other tenants' Claude logins.
 
 ### Tenant Claude logins (`tenants/`, `claude/credentials.py`, Phase 4, slice 4C)
+
+> **Round 2 R2 supersedes the resolution rules in this section** (the store, the token handling and "Test
+> login" stay): every tenant without its own login builds on the owner login, which login a call uses is
+> decided by `claude/policy.py`, and credentials are resolved per login pool — "Multi-tenant (Round 2 R2)"
+> → "The Claude login policy" and "Credentials". The text below is the Phase 4 design.
 
 - `get_credential_provider()` → `TenantCredentialProvider(store, OwnerLoginProvider())` with the store
   from `CODE0_CREDENTIALS_STORE`; `env` keeps the Phases 1–3 behaviour (`OwnerLoginProvider` only).
@@ -848,7 +875,8 @@ metadata server — can reach only **its own build**.
   so made-up `kid`s cannot hammer Zer0); `iss` = issuer; `aud` must **equal** `code0` (the agent's own
   name, `CODE0_ZER0_CLIENT_ID`) as a string — strict: a list containing it is refused;
   `exp`/`iat`/`sub`/`jti` required, leeway 60 s, `exp - iat ≤ 300`; `typ == "zer0-identity"`; `tenant ==
-  CODE0_ZER0_TENANT`; role = `roles[0]` only, mapped with the `viewer < editor < admin` order
+  CODE0_ZER0_TENANT` (Round 2 R2: any valid tenant slug — the tools then run in that tenant; "Multi-tenant
+  (Round 2 R2)"); role = `roles[0]` only, mapped with the `viewer < editor < admin` order
   (unknown/missing → no access). Extra claims: `linked` (only `true` counts — a missing claim means
   unlinked, and a `slack:` subject is never linked whatever the claim says), `slack_user_id`, `email`
   (read only for linked identities). `jti`s of accepted `start_build` calls are remembered for 10 min (in
@@ -1318,7 +1346,7 @@ belongs to the UI pass).
   cap + 1 bytes (then replayed). `/apps/` (the demo proxy) is not capped. Phase 4 (4B):
   `BODY_CAP_EXEMPT_PREFIXES = ("/internal/blob/",)` — that route (multi-MB log chunks and bundles)
   enforces its own 2 GiB per-object cap while streaming (spec/api.md); `/mcp` has its own 256 KiB cap.
-- **Logging:** one JSON object per line to stdout: `ts`, `level`, `event`, plus fields. Required events: `request` (method, path, status, latency_ms), `claude_call` (spec/agent.md §10), `highlight`, `limit`, `dispatch` (build_id, action), `demo` (build_id, action, port, ms), `auth` (sub, tenant, decision). Phase 5 (L6): every line logged while a request is handled carries `request_id` (from a valid incoming `X-Request-Id` — 1–64 chars of `[A-Za-z0-9._:-]` — else 16 random hex chars; a contextvar the `JsonFormatter` reads; echoed as the `X-Request-Id` response header) and, when Cloud Run sends `X-Cloud-Trace-Context`, `logging.googleapis.com/trace` = `projects/<CODE0_GCP_PROJECT>/traces/<trace id>` so Cloud Logging groups a request's lines. Work started from a request on another thread (intake rounds, nudge, export) copies the contextvar. The worker's internal-API client sends `X-Request-Id: <build_id>.<run uuid8>.<call n>`, logged on both sides. Phase 5 events: `tick` (counts, ms), `origin_refused` (path, sec_fetch_site, origin host — never the full Referer), `internal_auth` (role, decision; never the token), `demo` actions `queued`, `rate_limited`, `legacy_server`. Round 2 R1: `canonical_redirect` (host, path), and `startup` carries `background_loops` (`in_process` | `requests_only`). Never log tokens, cookies, prompts, or raw stream lines.
+- **Logging:** one JSON object per line to stdout: `ts`, `level`, `event`, plus fields. Required events: `request` (method, path, status, latency_ms), `claude_call` (spec/agent.md §10), `highlight`, `limit`, `dispatch` (build_id, action), `demo` (build_id, action, port, ms), `auth` (sub, tenant, decision). Phase 5 (L6): every line logged while a request is handled carries `request_id` (from a valid incoming `X-Request-Id` — 1–64 chars of `[A-Za-z0-9._:-]` — else 16 random hex chars; a contextvar the `JsonFormatter` reads; echoed as the `X-Request-Id` response header) and, when Cloud Run sends `X-Cloud-Trace-Context`, `logging.googleapis.com/trace` = `projects/<CODE0_GCP_PROJECT>/traces/<trace id>` so Cloud Logging groups a request's lines. Work started from a request on another thread (intake rounds, nudge, export) copies the contextvar. The worker's internal-API client sends `X-Request-Id: <build_id>.<run uuid8>.<call n>`, logged on both sides. Phase 5 events: `tick` (counts, ms), `origin_refused` (path, sec_fetch_site, origin host — never the full Referer), `internal_auth` (role, decision; never the token), `demo` actions `queued`, `rate_limited`, `legacy_server`. Round 2 R1: `canonical_redirect` (host, path), and `startup` carries `background_loops` (`in_process` | `requests_only`). Round 2 R2: `dispatch` and `limit` carry `pool` (`owner` | `tenant:<t>`) next to `tenant`; new `limit_clamped_shared` (build_id, tenant, pool); `auth` refusals for a bad tenant claim log decision `bad_tenant`. Never log tokens, cookies, prompts, or raw stream lines.
 - **Migrations (Phase 5, M9 — expand/contract, binding from `0005` on):** `migrate` runs before the
   service deploy while the previous revision keeps serving, and a rollback runs the previous image on the
   new schema. So a migration may only **expand**: new tables; new columns that are nullable or have a
@@ -1384,6 +1412,9 @@ belongs to the UI pass).
   > bounded tenant-wide Claude-status effect), its tenant's Claude token, the job SA's role-less
   > metadata token, the public internet, and — on Cloud Run, until redeemed — the one-time claim code
   > in the execution's overrides. **PENDING-HUMAN:** the owner accepts that remaining surface.
+- **Multi-tenant (Round 2 R2).** Tenant isolation, the owner-login exposure to fallback teams' build
+  sessions (ACCEPTED RISK, PENDING-HUMAN owner acceptance) and the bounded cross-tenant effects: "Multi-tenant
+  (Round 2 R2)" → "Security after R2".
 - **Custom domain (Round 2 R1).** On `code0.smalltech.in` other `*.smalltech.in` hosts are same-site: the
   origin guard refuses their API calls (`Sec-Fetch-Site: same-site`), and the accepted cookie-tossing
   surface is recorded in "Custom domain and canonical host". **Stale revisions:** a revision serving no
@@ -1511,7 +1542,7 @@ Changes to the Phase 2 plan above — the dry-run output must show exactly these
 | SA `code0-run` | `storage.objectAdmin` on the bucket; `secretAccessor` per service secret; run roles on the job; `serviceAccountUser` on `code0-worker` | unchanged **plus** `roles/iam.serviceAccountTokenCreator` on **itself** (`iam.serviceAccounts.signBlob` for V4 signed URLs); `secretAccessor` on `code0-github-token` and `code0-mcp-token`; `secretAccessor` + `secretVersionAdder` + `secretVersionManager` on each `code0-claude-token-<tenant>` |
 | Service `code0` secrets | session secret, Zer0 client secret, DB URL, Claude token | + `CODE0_MCP_TOKEN` ← `code0-mcp-token`; + `CODE0_GITHUB_TOKEN` ← `code0-github-token` **only once that secret has a version** (Cloud Run refuses a reference to a versionless secret; until then the service deploys without it and export stays off); env `CODE0_CREDENTIALS_STORE=secretmanager`, `CODE0_SERVICE_ACCOUNT_EMAIL=code0-run@…` |
 | New secrets (step `secrets`) | — | `code0-mcp-token` (generated, 64 hex), `code0-github-token` (created empty; value is PENDING-HUMAN), `code0-claude-token-<tenant>` for each tenant in `TENANTS` (default `smalltech`; created empty; value set from `/settings`) |
-| `code0-claude-oauth-token` | service + job | **service only** (owner fallback for the home tenant and intake) |
+| `code0-claude-oauth-token` | service + job | **service only** (owner fallback for the home tenant and intake; Round 2 R2: the owner login for every team without its own, unless the owner tenant saved a login) |
 | `code0-database-url` | service + job + migrate | service + migrate |
 | Migrate job `code0-migrate` | runs as `code0-worker` | runs as **`code0-run`** (the only SA that may still read `code0-database-url`); keeps the VPC for Cloud SQL |
 
@@ -1768,34 +1799,347 @@ image also needs `JOB_TIMEOUT_S=86400` and ignores the new env); `PUBLIC_URL=<ru
 there; the Zer0 client must still list the run.app callback); Terraform-owned resources are rolled back
 by reverting the infra PR.
 
+## Multi-tenant (Round 2 R2, slices R2-A … R2-F)
+
+The design **after** R2. Build plan: spec/roadmap.md → "R2 — Multi-tenant (SMA-252)". Before R2 code0
+served one tenant (`CODE0_ZER0_TENANT`) and refused everyone else at sign-in; the data was already keyed by
+tenant (`users (tenant, sub)`, `builds.tenant`, `tenant_settings.tenant`, `notifications.tenant`), and every
+build/card/export route already answered 404 for another tenant's row. R2 opens the door, proves the
+isolation with a test per route, and replaces "one build at a time per tenant" with "one build at a time
+per **Claude login**".
+
+### Tenants and the owner tenant
+- A **tenant** is a Zer0 tenant slug: `^[a-z0-9][a-z0-9-]{1,30}$` (exactly zer0's `Roles.validSlug`,
+  2–31 chars), checked by `tenancy.valid_slug`. code0 keeps no tenant table: a tenant exists for code0 once a
+  member signs in (a `users` row) or a Zer0 identity names it.
+- `CODE0_ZER0_TENANT` (default `smalltech`) keeps its name but now means only the **owner tenant**: the
+  tenant whose Claude login is the **owner login** (below) and the default tenant of the local dev login.
+  It must be a valid slug (config error at start otherwise). Nothing compares a signed-in person's tenant
+  with it any more.
+- Display: the header shows the **slug** (Zer0's ID token carries no tenant display name; zer0
+  `IdentityTokens` mints `tenant` only). > **Assumed:** the slug is enough for R2; a `tenant_name` claim
+  would be a zer0 change and is out of scope.
+- A person who belongs to several Zer0 tenants has one code0 `users` row **per tenant** (keyed
+  `(tenant, sub)`), one session at a time. Switching team = **Sign out** → **Sign in with Zer0**: with no
+  `tenant=` parameter Zer0 shows its tenant chooser to anyone with more than one membership
+  (zer0 `OidcProviderController`: one membership → used; several → chooser). > **Assumed:** no in-app team
+  switcher in R2.
+
+### Sign-in from any tenant (R2-B)
+- **Web (OIDC):** `/auth/zer0/start` no longer sends `tenant=` to the authorize endpoint. The callback takes
+  the tenant from the verified ID token's `tenant` claim: missing, not a string or not a valid slug →
+  refused "This sign-in could not be verified. Try again." (decision `bad_tenant`); no `code0` role →
+  "You don't have access to code0 in <tenant>. Ask a Zer0 admin." (`<tenant>` = the claim). Every other
+  ID-token rule is unchanged (spec/capabilities/sign-in.md). The `users` row and session are created in
+  that tenant.
+- **Dev login (local only):** `POST /auth/dev` gains an optional form field `tenant`: empty → the owner
+  tenant; otherwise it must be a valid slug (422 `validation`, `detail.field = "tenant"`, "Enter a team id:
+  2–31 lowercase letters, digits or dashes, starting with a letter or digit."). The user is `dev:<email>` in
+  that tenant. This is how tests and the R2 real e2e create a second-tenant person locally.
+- **Zer0 MCP identity:** `zer0/identity.verify_identity` accepts any valid-slug `tenant` claim (missing or
+  invalid → `INVALID`, decision `invalid:bad_tenant`); the "code0 here serves <tenant> only" refusal is
+  gone. Every tool then runs in the identity's tenant (below).
+
+### Isolation rules (R2-C)
+One helper, `auth/scope.py`, is the only way a route turns a client-supplied build id into a row:
+
+```python
+# auth/scope.py (R2-C)
+NOT_FOUND = "Build not found."
+def load_build(s: Session, tenant: str, build_id: str, *, for_update: bool = False) -> Build: ...
+    # AppError("not_found", NOT_FOUND) for an unknown id AND for another tenant's id — same status, same body
+def tenant_build_or_none(s: Session, tenant: str, build_id: str) -> Build | None: ...   # MCP tools
+```
+
+| Surface | Rule after R2 |
+|---|---|
+| `/api/builds…` (list, detail, SSE, answer, cancel, intake retry, retry, iterate, notify toggle, export, exports, download) | rows loaded through `scope.load_build(user.tenant, id)`; another tenant's build → 404 `not_found` "Build not found." exactly like an unknown id (checked **before** any role-independent work: no Claude-login check, no storage call, no CLI call). A card or export id that exists but belongs to another build → 404 as today. Lists filter `Build.tenant = user.tenant` |
+| SSE `/api/builds/{id}/events` | 404 before the stream opens; the 60-s re-check (`_still_authorized`) also requires the build's tenant = the session's |
+| `POST /api/builds` | the new build's tenant is the session's (never a body field) |
+| Queue positions | a build's `queue_position` counts the builds ahead of it **in its login pool** — on the shared owner pool that includes other tenants' queued builds (a number only; never their ids, titles or creators). > **Assumed:** acceptable — the shared slot is real and the position must be honest |
+| `/api/claude/status` | the state of the session tenant's **pool**; on the owner pool it is the shared state (intended) |
+| `/api/me`, `/api/me/prefs` | the session's own user row only |
+| `/api/tenant/claude*` | the session's tenant only (no tenant parameter exists) |
+| `/internal/builds/{id}/…` | unchanged: keyed by the per-build bridge token / one-time claim code; another build's token (any tenant) → 401, its claim code → 403; storage grants only under `builds/<id>/` (403 otherwise); local blob URLs are HMAC-bound to one key (404 on any edit) |
+| `/internal/tick`, `/internal/demos/{id}` | Google-signed caller tokens only (scheduler / demos SA); a session cookie → 401. `/internal/demos/{id}` returns `{build_id, ref, kind, bundle}` only — never tenant, title or creator |
+| Demos (`<CODE0_DEMOS_URL>/apps/<id>/`) | **public by link** for everyone, signed in or not, any tenant (unchanged) |
+| Pages `/b/{id}`, `/settings` | static shells with no data; `/b/{id}` of another tenant's build shows the page's existing "Build not found" state (its API calls 404) |
+| MCP `list_builds` / `get_build` / `start_build` | the identity's tenant: `WHERE tenant = identity.tenant`; `get_build` of another tenant's id → "No such build." like an unknown id; `start_build` creates the build in the identity's tenant, owned by the user keyed `(identity.tenant, sub)` |
+| Notifications | addressed to the build creator's `sub` **in the build's tenant** (unchanged); `notifications.tenant` = the build's tenant |
+| GitHub export | **owner tenant only in R2** (next row) |
+| Logs | every `auth`, `dispatch`, `limit` line carries `tenant` (and, R2-D, `pool`) |
+
+**GitHub export in R2 — owner tenant only.** Export pushes with `CODE0_GITHUB_TOKEN` into
+`CODE0_GITHUB_ORG` (`smallTechOrg`). Letting another tenant export would put its code into smallTech's
+org with smallTech's credential. So for any tenant other than the owner tenant `BuildDetail.github_available`
+is `false` and `POST /api/builds/{id}/export/github` answers 409 `conflict` "GitHub export for your team
+comes with GitHub via Zer0. Download the code instead." (`detail.reason = "export_owner_only"`), checked
+after the tenant 404 and before every other export rule. Download (`download.zip`) works for every tenant.
+R3 replaces this with the tenant's own org through Zer0.
+
+### The Claude login policy (the seam; R2-A writes it, R2-D wires every caller)
+Which Claude login a call runs on, and whether it may run at all, is decided in one place:
+
+```python
+# tenancy.py (R2-A)
+SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,30}")       # fullmatch; = zer0 Roles.validSlug
+def valid_slug(value: object) -> bool: ...
+OWNER_POOL = "owner"
+def tenant_pool(tenant: str) -> str: ...                 # "tenant:" + tenant
+def owner_tenant(settings: Settings | None = None) -> str: ...   # CODE0_ZER0_TENANT
+
+# claude/policy.py (R2-A)
+Kind = Literal["intake", "build", "iterate", "retry", "mcp", "check"]   # the claim never decides (below)
+NO_LOGIN_MESSAGE = "No Claude login for this team yet — a code0 admin can add one in Settings."   # moved from tenants/service
+CHECK_SHARED = "Test login checks your team's own Claude login. Your team uses smallTech's shared login."
+
+@dataclass(frozen=True)
+class LoginDecision:
+    tenant: str
+    source: Literal["tenant", "owner", "none"]   # the tenant's own login | the owner login | nothing usable
+    pool: str | None                             # OWNER_POOL | tenant_pool(tenant); None ⇔ source == "none"
+    shared: bool                                 # source == "owner" and tenant != owner tenant
+    allowed: bool
+    reason: str | None = None                    # the plain sentence when not allowed
+
+@dataclass(frozen=True)
+class LoginSummary:                              # what the UI shows (/api/me, /api/claude/status, Settings)
+    source: Literal["tenant", "owner", "none"]   # "tenant" whenever this tenant has its own saved login
+    shared: bool                                 #   (the owner tenant too); else the decision's source
+    default_for_others: bool                     # tenant == owner tenant
+
+class ClaudeLoginPolicy(Protocol):
+    name: str
+    def decide(self, tenant: str, kind: Kind, *, session: Session | None = None) -> LoginDecision: ...
+    def pools(self, session: Session, tenants: Collection[str]) -> dict[str, str]: ...
+        # tenant → the pool its NEW work runs on (queued builds, intake); DB only, never the store
+
+class OwnerFallbackPolicy:            # R2's only policy; name = "owner_fallback"
+    ...
+def get_policy() -> ClaudeLoginPolicy: ...          # process-wide OwnerFallbackPolicy()
+def set_policy(policy: ClaudeLoginPolicy | None) -> None: ...   # tests (None restores the default)
+def reset_policy() -> None: ...
+def require_login(tenant: str, kind: Kind) -> LoginDecision: ...
+    # not allowed → AppError("conflict", decision.reason, detail={"reason": "no_claude_login"} when
+    #   source == "none", else {"reason": "claude_login_refused"}); never reads a secret
+def describe(tenant: str, *, session: Session | None = None) -> LoginSummary: ...
+```
+
+`OwnerFallbackPolicy.decide(tenant, kind)`, in order:
+1. **Owner login configured?** = `CODE0_ENV=local` (the developer's logged-in CLI is the owner login), or
+   `CLAUDE_CODE_OAUTH_TOKEN` is set, or the store is not `env` and the owner tenant's
+   `tenant_settings.claude_token_set` is true.
+2. `tenant == owner tenant` → `source "owner"`, `pool OWNER_POOL`, `shared False`, allowed iff the owner
+   login is configured (else `source "none"`, `pool None`, `reason NO_LOGIN_MESSAGE`).
+3. the store is not `env` and the tenant's `tenant_settings.claude_token_set` is true → `source "tenant"`,
+   `pool tenant_pool(tenant)`, `shared False`, allowed.
+4. otherwise (the **fallback**) → `source "owner"`, `pool OWNER_POOL`, `shared True`, allowed iff the owner
+   login is configured (else as in 2) — **except** `kind == "check"`: allowed `False`, `reason CHECK_SHARED`
+   (a team on the shared login may not exercise the owner's login from its Settings page).
+
+It reads at most two `tenant_settings` rows (by primary key) and settings — never the credential store, never
+a secret value. `pools()` answers with one `SELECT tenant FROM tenant_settings WHERE tenant = ANY(:t) AND
+claude_token_set` (none of them when the store is `env`); the owner tenant always maps to `OWNER_POOL`.
+
+**Callers** (R2-D): `POST /api/builds` (`require_login(t, "build")`), intake rounds (`decide(t, "intake")`),
+`POST …/iterate` (`"iterate"`), `POST …/retry` (`"retry"`), MCP `start_build` (`"mcp"`, after the `jti`
+is consumed, as today), "Test login" (`"check"`), and the dispatcher / queue positions (`pools()`). The
+claim does not decide again: it uses the pool the dispatcher recorded (below). `tenants.service.
+require_claude_login` and `login_source` are deleted; their callers use `require_login`.
+
+**What the seam is for (not built in R2):** a `RateLimitedOwnerPolicy` returns `allowed=False` with a reason
+(e.g. "Your team has used today's share of smallTech's Claude login — try again tomorrow, or add your own
+login in Settings.") for `shared` decisions over a per-tenant quota; a `Zer0HostedPolicy` reports
+`source "tenant"` for tenants whose Claude setup lives in Zer0 and the credential provider fetches that
+credential from Zer0 for `tenant_pool(t)`. Either replaces `OwnerFallbackPolicy` in `get_policy()` with no
+caller change. > **Assumed:** no `CODE0_*` setting selects a policy until a second policy exists.
+
+### Login pools: slots, queue and usage-limit state (R2-D)
+A **pool** is one Claude login: `owner` (the owner login, shared by the owner tenant and every fallback
+tenant) or `tenant:<t>` (tenant `t`'s own login).
+
+- **One build at a time per pool.** A pool's slot is held by the builds in `running` / `waiting` / `paused`
+  (incl. parked) whose `builds.claude_pool` = the pool. A slot-holding build with `claude_pool IS NULL`
+  (dispatched by a pre-R2 image; `0006` backfills them to `owner`) counts for the pool its tenant maps to
+  now.
+- **`builds.claude_pool`** is written by the dispatcher in the transaction that moves the build `queued →
+  running` (= the pool it was dispatched on), kept through `running`/`waiting`/`paused`/parked and on the
+  terminal status (history), and set to NULL by every transition to `queued` (interruption requeue, hint &
+  retry). A revision is created `queued` with NULL. So a build keeps **the login it started on** for its
+  whole attempt, including a parked build's re-dispatch after a usage limit — saving or removing a login in
+  Settings affects builds dispatched afterwards.
+- **Dispatch** (`Dispatcher.dispatch()` → `dispatch_pool(pool)` per pool with work; `dispatch_tenant(t)`
+  stays as `dispatch_pool(pools[t])` for old callers): the pools with work are `{pools[t] for tenants with a
+  queued build} ∪ {pools of parked builds whose pause is over}`. `dispatch_pool(p)` takes
+  `pg_advisory_xact_lock(hashtext('code0.dispatch:' || p))`; a holder → the H3 parked re-dispatch rules
+  (unchanged, but "the tenant is not limited" becomes "the pool is not limited"); no holder → if the pool is
+  `limited`, nothing; else the queued builds in `(queued_at, created_at, id)` order are read with their
+  tenants, mapped through `pools()`, and the first one mapping to `p` that `SELECT … FOR UPDATE SKIP LOCKED`
+  can lock while still `queued` is dispatched (`claude_pool = p`). FIFO across tenants inside a pool; pools
+  are independent.
+- **Queue position** = 1-based place among the queued builds that map to the same pool, same order
+  (`lifecycle.queue_positions(session, pool)`; `queue_position(build)` uses `pools()[build.tenant]`). The
+  `Queued (#n)` event title written at enqueue uses the same number.
+- **Usage-limit state per pool:** a new table `claude_pool_status` (spec/data.md) replaces the
+  tenant-keyed `claude_status` (kept, no longer written — expand-only; a later contract migration drops
+  it). `limits.read_pool_status(session, pool, now)`, `limits.apply_pool_signal(session, pool, signal, tz)`,
+  `limits.set_pool_ok(session, pool)` replace `read_status` / `apply_signal` / `set_ok`; the watchdog's
+  `reset_expired_limits` sweeps `claude_pool_status`. Intake reads and writes the pool of its decision; a
+  worker's `claude-status` / `paused` report writes the pool of its build (`claude_pool`, else derived).
+- **Shared-pool bound.** A build session can report its pool `limited` (the B3 "bounded tenant-wide
+  effect"). On the shared owner pool that effect would cross tenants, so a report from a build whose pool is
+  `owner` and whose tenant is **not** the owner tenant has its `resets_at` clamped to `[now, now + 5 h]`
+  (`SHARED_RESET_AHEAD`; a `limited` report without a time → now + 5 h) **for the pool row**; the build's own
+  `paused_until` keeps the existing `[now, now + 8 days]` clamp. If the real limit is longer (a weekly
+  limit), the next owner-pool build after 5 h hits it, parks and reports again — one wasted worker start per
+  5 h, never a halted pool. Logged `limit_clamped_shared` (`build_id`, `tenant`, `pool`). Reports from the
+  owner tenant's builds and from own-login pools, and the service's own intake signals, are not clamped
+  beyond today's rules.
+- `GET /api/claude/status` → the session tenant's pool state plus `login` (`LoginSummary.source`) and
+  `shared`; a tenant whose decision is `none` gets `{state: "ok", resets_at: null, message: "", login:
+  "none", shared: false}`.
+
+### Credentials (R2-D)
+```python
+# claude/credentials.py (R2-D; replaces TenantCredentialProvider)
+class NoClaudeLogin(Exception): reason: str        # the pool's login is gone; reason = a plain sentence
+class ClaudeCredentialProvider(Protocol):
+    def env_for_pool(self, pool: str) -> dict[str, str]: ...   # raises NoClaudeLogin / CredentialStoreError
+class PoolCredentialProvider:
+    def __init__(self, store: TenantCredentialStore | None, settings: Settings | None = None): ...
+def get_credential_provider(settings: Settings | None = None) -> ClaudeCredentialProvider: ...
+# OwnerLoginProvider stays only as cli.child_env's default (the CLAUDE_CODE_OAUTH_TOKEN pass-through).
+```
+- `env_for_pool("owner")` = the **owner login**: the owner tenant's stored token (`store.get(owner tenant)`,
+  store ≠ `env`; read whatever `claude_token_set` says, so a version added by hand still counts) → else
+  `CLAUDE_CODE_OAUTH_TOKEN` → else locally `{}` (the logged-in CLI) → else (production) `NoClaudeLogin(
+  NO_LOGIN_MESSAGE)`. > **Assumed:** "the default owner token" (brief) = whatever the owner tenant builds
+  with today; so a smallTech admin who saves a login in Settings changes the default for every fallback
+  team, and the Settings page says so.
+- `env_for_pool("tenant:<t>")` = `{"CLAUDE_CODE_OAUTH_TOKEN": store.get(t)}`; no stored value (removed after
+  dispatch, or a flag/secret drift) → `NoClaudeLogin("This team's saved Claude login is missing — a code0
+  admin can save it again in Settings; then retry the build.")`.
+- **At the claim** (`worker_ops.claim`): env = `env_for_pool(build.claude_pool)`. `NoClaudeLogin` → the build
+  fails `auth` with that reason, committed, claim refused 403 (the 4C rule, generalised); a
+  `CredentialStoreError` → 503, rolled back (unchanged). The claim response shape is unchanged; the worker
+  never learns its pool.
+- **Intake:** `decide(build.tenant, "intake")`; not allowed → the round's error card with the reason, no CLI
+  call; else `env_for_pool(decision.pool)` (`NoClaudeLogin` → error card with its reason).
+- **Test login:** `decide(t, "check")`; not allowed → 409 `conflict` with the reason, no CLI call; else
+  `env_for_pool(decision.pool)` (the owner tenant tests the owner login).
+
+### Tenant settings for any tenant (R2-E)
+- Every tenant's admins have Settings (the routes were already session-tenant-scoped). Status gains
+  `shared` and `default_for_others` (spec/api.md); `source` is `"tenant"` whenever the tenant has its own
+  saved login, else the policy's `owner` / `none`.
+- Removing a non-owner tenant's login moves its **new** work to the shared owner pool (never "can't start"
+  while an owner login exists). Removing the owner tenant's stored login makes the operator's
+  `CLAUDE_CODE_OAUTH_TOKEN` the owner login again.
+- **Secret creation:** with the `secretmanager` store, `SecretManagerStore.put(t, token)` adds a version to
+  `code0-claude-token-<t>`; when the secret does not exist (`NotFound`) it first creates it —
+  `create_secret(parent="projects/<CODE0_GCP_PROJECT>", secret_id="code0-claude-token-<t>",
+  secret={"replication": {"automatic": {}}, "labels": {"product": "code0", "env": <CODE0_ENV>,
+  "code0_tenant": <t>}})` — then adds the version once. `AlreadyExists` on create (a concurrent save) →
+  add the version anyway. `PermissionDenied` on create (the infra grant below is missing) →
+  `CredentialStoreError("missing_secret", "code0 can't create this team's secret yet — ask the code0
+  operator to allow it.")` → 409 (`detail.reason = "missing_secret"`). Valid slugs are already valid secret
+  ids, so `secret_id(t)` is `code0-claude-token-` + the slug verbatim. Secrets code0 creates are **not** in
+  Terraform (their names are only known at runtime); `code0-claude-token-smalltech` stays declared there.
+  The `db` store needs nothing new (a `tenant_settings` row per tenant).
+
+**Infra change (R2-E; a PR on `smallTechOrg/infra`, never merged by the build).** Append to
+`gcp/ai-agent-boilerplate0/product_code0.tf`, after the existing `code0_run_tenant_token` block:
+
+```hcl
+# ---- Tenant Claude logins created at runtime (Round 2 R2) ---------------------------------------
+# Any Zer0 tenant member with a code0 role can sign in, so teams appear at runtime: code0-run creates
+# code0-claude-token-<tenant> on a team admin's first save, then reads and versions it. Those secrets are
+# not declared here (their names are unknown to Terraform); the condition limits this role to that prefix.
+# code0-claude-token-smalltech stays declared above with its own grants.
+resource "google_project_iam_custom_role" "code0_tenant_tokens" {
+  project     = local.project
+  role_id     = "code0TenantTokens"
+  title       = "code0 tenant Claude tokens"
+  description = "Create, read and version code0-claude-token-<tenant> secrets (code0-run, condition-limited)."
+  permissions = [
+    "secretmanager.secrets.create",
+    "secretmanager.secrets.get",
+    "secretmanager.versions.access",
+    "secretmanager.versions.add",
+    "secretmanager.versions.disable",
+    "secretmanager.versions.get",
+    "secretmanager.versions.list",
+  ]
+}
+
+resource "google_project_iam_member" "code0_run_tenant_tokens" {
+  project = local.project
+  role    = google_project_iam_custom_role.code0_tenant_tokens.id
+  member  = "serviceAccount:${google_service_account.code0_run.email}"
+  condition {
+    title       = "code0-claude-token-only"
+    description = "Only secrets named code0-claude-token-<tenant> and their versions."
+    expression  = "resource.name.startsWith(\"projects/${local.project_number}/secrets/code0-claude-token-\")"
+  }
+}
+```
+The header comment of `product_code0.tf` gains one sentence: "code0-run also creates
+code0-claude-token-<tenant> secrets at runtime (Round 2 R2); those are not declared here." Expected plan:
+`Plan: 0 to import, 2 to add, 0 to change, 0 to destroy.` Merging applies it; nothing else changes.
+> **Assumed (the builder confirms against Google's "IAM Conditions for Secret Manager" documentation
+> before opening the PR and cites it in the PR body):** for `secretmanager.secrets.create` the condition's
+> `resource.name` is the name of the secret being created, and Secret Manager evaluates `resource.name` with
+> the **project number** (`projects/870371939888/secrets/…`). **Fallback if the documentation says create
+> cannot be conditioned this way:** the PR instead removes `secretmanager.secrets.create` from the custom
+> role and adds a `code0_tenant_secrets` list in `locals` (initially empty) from which
+> `google_secret_manager_secret.code0` also creates `code0-claude-token-<t>` containers — onboarding a team
+> with its own login is then one infra PR, and until it is merged the team's save answers the 409 above (the
+> team keeps building on the shared owner login meanwhile). The PR body says which variant it is.
+
+### Security after R2
+- **The owner login is visible to fallback tenants' build sessions.** A build session can read its own
+  Claude token (inherent: the CLI needs it — "What a build session can still reach after B3"). Before R2 the
+  owner token reached only smallTech's own builds; after R2 **every build of every tenant on the shared
+  owner pool** can read the owner's `claude setup-token` value and use it outside code0 until it is revoked.
+  > **ACCEPTED RISK — PENDING-HUMAN owner acceptance** (the brief asks for the owner login to be used "for
+  > EVERYTHING by tenants without their own login"). Mitigations in R2: the owner can rotate the token
+  > (`claude setup-token` → a new version of the owner tenant's secret or of `code0-claude-oauth-token`);
+  > a tenant with its own login never receives the owner token. The structural fix is the policy seam's
+  > `Zer0HostedPolicy` / per-tenant logins becoming mandatory.
+- **Cross-tenant effects are bounded:** a shared-pool build can mark the owner pool `limited` for ≤ 5 h
+  (above); it holds the shared slot for at most one build's active-time cap (`CODE0_BUILD_MAX_HOURS`) plus
+  its pauses (≤ 24 h, `usage_limit_stuck`). Unlimited queueing by one tenant on the shared pool is the
+  known fairness gap the `RateLimitedOwnerPolicy` seam exists for (Known limitations).
+- Unchanged: a build session reaches only its own build's API and objects; the internal API is keyed by
+  per-build tokens, so tenancy adds no new path there.
+
+### R2 deploy plan (applying it is PENDING-DEPLOY)
+No `deploy/deploy.sh` change: no new env var, secret mount or resource; `CODE0_ZER0_TENANT=smalltech`
+stays. Order: (1) merge the R2 infra PR (only needed before the first non-owner team saves its own login;
+harmless before); (2) `deploy/deploy.sh --apply` from the R2 commit — `migrate` applies `0006_multi_tenant`
+(expand-only: the R1 image keeps working on it), then job, demos, service, verify; (3) smallTech regression
+(a smallTech member signs in and a build runs on the owner pool); (4) only then open the door in Zer0
+(PENDING-HUMAN: the `code0` OIDC client's tenant scope cleared, roles granted in other tenants); (5) the
+deployed second-tenant e2e. Rollback = redeploy the R1 image: it ignores `claude_pool` /
+`claude_pool_status`, refuses new non-smalltech sign-ins again (`wrong_tenant`) and treats other tenants
+without their own login as "no Claude login" (409 on new builds; a queued one fails `auth` at its claim);
+existing sessions of other tenants keep working until they expire (≤ 12 h). Data stays and is served again
+by the next R2 deploy.
+
+### Known limitations (R2)
+- **Fairness on the shared owner pool:** FIFO across tenants, no per-tenant cap ("uncapped for now", brief);
+  one busy tenant can make others wait. The fix is a `RateLimitedOwnerPolicy` behind the seam.
+- **One instance:** the per-pool advisory lock serialises dispatch across processes, but the SSE caps,
+  the MCP `jti` cache and the tick lock still assume one service instance (`--max-instances 1`, as before).
+- **Tenant display name** is the slug; **switching team** is sign out + sign in.
+- **Watchdog liveness calls (L3, deferred at Phase 5):** still one serial `is_alive` call per slot-holding
+  build, now ≤ one per pool (the owner pool + one per team with its own login), cached 10 s; revisit when
+  own-login teams number in the dozens.
+
 ## Round 2 design seams (R2–R4; detailed contracts come with each phase's spec pass)
 
-**R2 — multi-tenant (SMA-252).**
-- *Tenant source:* `auth/oidc.py` takes `tenant` from the verified ID token (claim present, a slug
-  `^[a-z0-9][a-z0-9-]{0,40}$`); the authorize request drops `tenant=`; `CODE0_ZER0_TENANT` becomes the
-  **owner tenant** only. Users are already keyed (`tenant`, `sub`); sessions already carry the tenant;
-  `builds.tenant`, `claude_status.tenant`, `tenant_settings.tenant` exist — R2 is mostly an isolation audit,
-  not a schema change.
-- *Isolation:* one helper (`auth.scope.require_same_tenant(user, row)`) used by every route that loads a
-  row by id (builds, cards, events/SSE, retry, iterate, export, download, notify toggle, settings), MCP
-  tools (tenant from `X-Zer0-Identity`), and list queries (`WHERE tenant = :t`); internal routes stay keyed
-  by the per-build token; demos stay public by link (the demos endpoint never returns tenant data).
-- *Claude login policy* (`claude/policy.py`, the seam for a later rate limit or Zer0-hosted Claude setup):
-  ```python
-  @dataclass(frozen=True)
-  class LoginDecision: source: Literal["tenant", "owner", "none"]; pool: str; allowed: bool; reason: str | None
-  class ClaudeLoginPolicy(Protocol):
-      def decide(self, tenant: str, kind: Literal["intake", "build", "iterate", "retry", "mcp", "check"]) -> LoginDecision: ...
-  class OwnerFallbackPolicy:   # R2 default: tenant's own login, else the owner login, uncapped (pool "owner")
-  ```
-  Called where `require_claude_login` and `TenantCredentialProvider` are called today (create build,
-  intake rounds, claim, iterate, retry, MCP `start_build`, "Test login"). `pool` is the slot and
-  Claude-status key: `tenant:<t>` for a tenant's own login, `owner` for everyone on the owner login — so
-  "one build at a time" is per Claude login and the owner login's usage-limit state is shared by every
-  tenant using it. A future `RateLimitedOwnerPolicy` (per-tenant quota on the owner pool) or
-  `Zer0HostedPolicy` (credentials fetched from Zer0) replaces the default without touching callers.
-- *Secrets for new tenants:* `SecretManagerStore` creates `code0-claude-token-<tenant>` on first save;
-  infra grants `code0-run` `secretmanager.secrets.create` under an IAM condition on that name prefix.
+**R2 — multi-tenant (SMA-252).** Detailed above in "Multi-tenant (Round 2 R2)" (the R2 spec pass replaced
+the seam notes that stood here).
 
 **R3 — GitHub via Zer0 (SMA-250).**
 - *Borrowed token* (`github/borrow.py`): `Zer0TokenExchange.token(tenant, sub, scopes, repo=None) ->
