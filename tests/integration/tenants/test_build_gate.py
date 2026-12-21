@@ -1,7 +1,8 @@
-"""4C — per-tenant Claude logins reach the CLI: ``POST /api/builds`` refuses a tenant without a login
-(409), intake calls and the worker's claim carry the tenant's token as ``CLAUDE_CODE_OAUTH_TOKEN``, the
-home tenant falls back to the owner, local dev (no token anywhere) keeps the logged-in CLI, and the
-sentinel token never shows up in logs, responses or the database in plaintext."""
+"""4C, rewritten for R2-D — per-tenant Claude logins reach the CLI: ``POST /api/builds`` is refused (409) only
+when there is no owner login at all (a team without its own login builds on the owner login), intake calls
+and the worker's claim carry the pool's token as ``CLAUDE_CODE_OAUTH_TOKEN``, local dev (no token anywhere)
+keeps the logged-in CLI, and the sentinel token never shows up in logs, responses or the database in
+plaintext."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from sqlalchemy import func, select, text
 
 from code0.builds import queue, worker_ops
@@ -17,7 +19,6 @@ from code0.db.engine import session_scope
 from code0.db.models import Build, utcnow
 from code0.intake import service as intake
 from code0.tenants import service
-from code0.tenants.store import get_store
 
 SENTINEL = "sk-ant-oat01-SENTINEL" + "Zq7" * 12
 OWNER = "sk-ant-oat01-OWNER" + "Ow9" * 12
@@ -73,15 +74,30 @@ def _quiet_dispatch(app):
 # ---- POST /api/builds gate ------------------------------------------------------------------------------
 
 
-async def test_other_tenant_without_a_login_gets_409_and_nothing_is_created(client, sign_in_tenant,
-                                                                           db_store, fake_claude):
+async def test_no_owner_login_gets_409_and_nothing_is_created(client, sign_in_tenant, use_store,
+                                                              fake_claude):
+    use_store("db", CODE0_CREDENTIALS_KEY=Fernet.generate_key().decode(), CODE0_ENV="production",
+              CODE0_SESSION_SECRET="p" * 40,
+              CODE0_DEMOS_URL="https://demos.example.test")
     e = sign_in_tenant("editor", tenant="acme")
     r = await create(client, e)
     assert r.status_code == 409
     err = r.json()["error"]
     assert err["code"] == "conflict"
     assert err["message"] == "No Claude login for this team yet — a code0 admin can add one in Settings."
+    assert err["detail"] == {"reason": "no_claude_login"}
     assert build_count() == 0 and fake_claude.calls() == []
+
+
+async def test_other_tenant_without_its_own_login_builds_on_the_owner_login(client, sign_in_tenant,
+                                                                           use_store, probe, fake_claude):
+    use_store("db", CLAUDE_CODE_OAUTH_TOKEN=OWNER)
+    e = sign_in_tenant("editor", tenant="acme")
+    r = await create(client, e)
+    assert r.status_code == 201, r.text         # R2-D: was a 409 before the owner fallback
+    fake_claude.use(FIX / "intake" / "e2e")
+    assert intake.run_round(r.json()["id"]) == "questions"
+    assert probe.calls()[0]["token_sha256"] == sha(OWNER)
 
 
 async def test_other_tenant_with_its_login_builds_with_its_token(client, sign_in_tenant, db_store,
@@ -133,15 +149,31 @@ async def test_default_env_store_is_unchanged(client, sign_in_tenant, fake_claud
     assert (await create(client, e)).status_code == 201
 
 
-async def test_login_removed_after_creation_fails_the_round_without_a_cli_call(
-        client, sign_in_tenant, db_store, fake_claude):
+async def test_login_removed_after_creation_moves_the_round_to_the_owner_login(
+        client, sign_in_tenant, use_store, fake_claude, probe):
+    use_store("db", CLAUDE_CODE_OAUTH_TOKEN=OWNER)
+    admin = sign_in_tenant("admin", tenant="acme")
+    editor = sign_in_tenant("editor", tenant="acme")
+    await client.put("/api/tenant/claude", json={"token": SENTINEL}, headers=admin.h)
+    bid = (await create(client, editor)).json()["id"]
+    await client.delete("/api/tenant/claude", headers=admin.h)
+    fake_claude.use(FIX / "intake" / "e2e")
+    assert intake.run_round(bid) == "questions"     # new work falls back to the shared owner pool
+    assert probe.calls()[0]["token_sha256"] == sha(OWNER)
+
+
+async def test_intake_with_no_owner_login_left_is_an_error_card_without_a_cli_call(
+        client, sign_in_tenant, use_store, fake_claude):
+    use_store("db", CODE0_CREDENTIALS_KEY=Fernet.generate_key().decode(), CODE0_ENV="production",
+              CODE0_SESSION_SECRET="p" * 40,
+              CODE0_DEMOS_URL="https://demos.example.test")
     admin = sign_in_tenant("admin", tenant="acme")
     editor = sign_in_tenant("editor", tenant="acme")
     await client.put("/api/tenant/claude", json={"token": SENTINEL}, headers=admin.h)
     bid = (await create(client, editor)).json()["id"]
     await client.delete("/api/tenant/claude", headers=admin.h)
     assert intake.run_round(bid) == "error"
-    assert fake_claude.calls() == []          # locally that call would have used the owner's login
+    assert fake_claude.calls() == []
     with session_scope() as s:
         [card] = intake.intake_cards(s, bid)
         assert service.NO_LOGIN_MESSAGE in card.error
@@ -152,7 +184,7 @@ async def test_login_removed_after_creation_fails_the_round_without_a_cli_call(
 
 @pytest.mark.usefixtures("_quiet_dispatch")
 async def test_claim_carries_the_tenant_token(client, make_build, make_user, db_store):
-    get_store().put("acme", SENTINEL)
+    service.save_token("acme", SENTINEL, None)          # the flag + the store: acme has its own pool
     b, code = slot_build(make_build, make_user, "acme")
     body = await claim(client, b.id, code)
     assert body["claude_env"] == {"CLAUDE_CODE_OAUTH_TOKEN": SENTINEL}
@@ -164,7 +196,7 @@ async def test_claim_home_tenant_falls_back_to_owner_then_own_token_wins(client,
     use_store("db", CLAUDE_CODE_OAUTH_TOKEN=OWNER)
     b, code = slot_build(make_build, make_user, "smalltech")
     assert (await claim(client, b.id, code))["claude_env"] == {"CLAUDE_CODE_OAUTH_TOKEN": OWNER}
-    get_store().put("smalltech", SENTINEL)
+    service.save_token("smalltech", SENTINEL, None)
     b2, code2 = slot_build(make_build, make_user, "smalltech")
     assert (await claim(client, b2.id, code2))["claude_env"] == {"CLAUDE_CODE_OAUTH_TOKEN": SENTINEL}
 

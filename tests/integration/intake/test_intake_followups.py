@@ -13,6 +13,7 @@ from sqlalchemy import update
 from code0.builds import queue
 from code0.db.engine import session_scope
 from code0.db.models import Build, utcnow
+from code0.claude import policy
 from code0.intake import loop, service
 
 
@@ -23,7 +24,7 @@ def _lease(build_id: str):
 
 async def test_ten_concurrent_creates_by_one_user_give_no_5xx(client, sign_in, monkeypatch):
     monkeypatch.setattr(queue, "ON_BUILD_CREATED", [])
-    monkeypatch.setattr(service, "require_claude_login", lambda tenant: None)
+    monkeypatch.setattr(policy, "require_login", lambda tenant, kind: None)
     e = sign_in("editor")
     headers = e.cookie_header | e.headers
 

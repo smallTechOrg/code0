@@ -23,15 +23,15 @@ NOT_FOUND = "Build not found."
 def tenant_build_or_none(s: Session, tenant: str, build_id: str, *,
                          for_update: bool = False) -> Build | None:
     """The build with this id if it belongs to ``tenant``, else None (unknown id and another tenant's
-    id are indistinguishable). ``for_update`` takes the row lock (``lifecycle.lock_build``)."""
+    id are indistinguishable). ``for_update`` takes the row lock (``lifecycle.lock_build``) — only after a
+    plain read has shown the row is the tenant's, so another tenant's id is never locked."""
+    build = s.get(Build, build_id)
+    if build is None or build.tenant != tenant:
+        return None
     if for_update:
         from code0.builds.lifecycle import lock_build
 
-        build = lock_build(s, build_id)
-    else:
-        build = s.get(Build, build_id)
-    if build is None or build.tenant != tenant:
-        return None
+        return lock_build(s, build_id)   # populate_existing: the locked row is the current one
     return build
 
 

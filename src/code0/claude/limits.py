@@ -1,4 +1,4 @@
-"""Usage-limit detection + reset-time parsing (spec/agent.md §7) and the ``claude_status`` row.
+"""Usage-limit detection + reset-time parsing (spec/agent.md §7) and the ``claude_pool_status`` row.
 
 ``detect(event)`` and ``parse_reset(text, now, tz)`` are pure. Shapes, checked in order:
 1. ``rate_limit_event`` (``rejected`` → limit, ``allowed_warning`` → near_limit)
@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy.orm import Session
 
-from code0.db.models import ClaudeState, ClaudeStatus, utcnow
+from code0.db.models import ClaudePoolStatus, ClaudeState, utcnow
 from code0.logging import get_logger
 
 log = get_logger("code0.limits")
@@ -161,17 +161,18 @@ def format_resume(resets_at: datetime | None, tz: str | None = None) -> str:
     return f"Usage limit hit, resumes ~{local:%H:%M}"
 
 
-# ---- claude_status row -------------------------------------------------------------------------
+# ---- claude_pool_status row ----------------------------------------------------------------------
 
 
-def apply_signal(session: Session, tenant: str, signal: LimitSignal, tz: str | None = None
-                 ) -> ClaudeStatus | None:
-    """Update ``claude_status`` for a limit/near-limit signal (transient signals are ignored)."""
+def apply_pool_signal(session: Session, pool: str, signal: LimitSignal, tz: str | None = None, *,
+                      tenant: str | None = None) -> ClaudePoolStatus | None:
+    """Update the pool's ``claude_pool_status`` row for a limit/near-limit signal (transient signals are
+    ignored). ``tenant`` is only for the log line."""
     if signal.kind == "transient":
         return None
-    row = session.get(ClaudeStatus, tenant, with_for_update=True)
+    row = session.get(ClaudePoolStatus, pool, with_for_update=True)
     if row is None:
-        row = ClaudeStatus(tenant=tenant)
+        row = ClaudePoolStatus(pool=pool)
         session.add(row)
     if signal.kind == "limit":
         row.state = ClaudeState.limited.value
@@ -182,25 +183,25 @@ def apply_signal(session: Session, tenant: str, signal: LimitSignal, tz: str | N
     row.resets_at = signal.resets_at
     row.updated_at = utcnow()
     session.flush()
-    log.info("limit", extra={"tenant": tenant, "status": row.state,
+    log.info("limit", extra={"tenant": tenant, "pool": pool, "status": row.state,
                              "resets_at": row.resets_at.isoformat() if row.resets_at else None,
                              "shape": signal.shape})
     return row
 
 
-def set_ok(session: Session, tenant: str) -> ClaudeStatus:
-    row = session.get(ClaudeStatus, tenant, with_for_update=True)
+def set_pool_ok(session: Session, pool: str) -> ClaudePoolStatus:
+    row = session.get(ClaudePoolStatus, pool, with_for_update=True)
     if row is None:
-        row = ClaudeStatus(tenant=tenant)
+        row = ClaudePoolStatus(pool=pool)
         session.add(row)
     row.state, row.resets_at, row.message, row.updated_at = ClaudeState.ok.value, None, "", utcnow()
     session.flush()
     return row
 
 
-def read_status(session: Session, tenant: str, now: datetime | None = None) -> dict[str, Any]:
+def read_pool_status(session: Session, pool: str, now: datetime | None = None) -> dict[str, Any]:
     """``{state, resets_at, message}``; ``limited`` with a past ``resets_at`` reads as ``ok``."""
-    row = session.get(ClaudeStatus, tenant)
+    row = session.get(ClaudePoolStatus, pool)
     now = now or utcnow()
     if row is None:
         return {"state": ClaudeState.ok.value, "resets_at": None, "message": ""}

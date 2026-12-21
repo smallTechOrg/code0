@@ -109,7 +109,7 @@ async def test_retry_cross_tenant_calls_nothing_writes_nothing(client, world, sn
         gate_calls.append(tenant)
         raise AppError("conflict", "gate reached")
 
-    monkeypatch.setattr(retry, "require_claude_login", gate)
+    monkeypatch.setattr(retry, "require_login", gate)
     unknown = await call(client, "POST", f"/api/builds/{UNKNOWN_ID}/retry", world.B.editor, BODY["retry"])
     before, n = snap(world.A.failed.id), build_count()
     r = await call(client, "POST", f"/api/builds/{world.A.failed.id}/retry", world.B.editor, BODY["retry"])
@@ -122,7 +122,6 @@ async def test_retry_cross_tenant_calls_nothing_writes_nothing(client, world, sn
 async def test_iterate_cross_tenant_calls_nothing_writes_nothing(client, world, snap, build_count,
                                                                   fake_claude, monkeypatch):
     from code0.builds import iterate
-    from code0.tenants import service
 
     gate_calls, storage_calls = [], []
 
@@ -133,7 +132,7 @@ async def test_iterate_cross_tenant_calls_nothing_writes_nothing(client, world, 
         storage_calls.append(1)
         raise AssertionError("storage must not be read")
 
-    monkeypatch.setattr(service, "require_claude_login", gate)
+    monkeypatch.setattr(iterate, "require_login", gate)
     monkeypatch.setattr(iterate, "get_storage", storage)
     unknown = await call(client, "POST", f"/api/builds/{UNKNOWN_ID}/iterate", world.B.editor,
                          BODY["iterate"])

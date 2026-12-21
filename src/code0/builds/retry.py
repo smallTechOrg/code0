@@ -10,7 +10,7 @@ answers 202 with the BuildDetail. The dispatcher starts it like any queued build
 Errors: 404 ``not_found`` (other tenant / unknown id), 403 for a viewer (``require_editor``), 422
 ``validation`` for a hint outside 3–2000 characters after trimming and tag stripping, 409 ``conflict``
 when the build is not ``failed`` or has used ``CODE0_MAX_RETRIES`` retries, or the tenant has no
-Claude login (``tenants.service.require_claude_login``, checked before the transition), or (Phase 4)
+Claude login (``claude.policy.require_login``, checked before the row lock and the transition), or (Phase 4)
 another revision of the same lineage (same ``root_build_id``) is not terminal yet ("Another revision of
 this build is still running: <id>" — the same rule and lock as iterate's, so a lineage never has two
 revisions running at once), or (Phase 5, L2) the build is not its lineage's latest revision ("Retry the
@@ -34,7 +34,7 @@ from code0.auth.sessions import CurrentUser
 from code0.db.engine import session_scope
 from code0.db.models import TERMINAL_STATUSES, Build, BuildStatus, BundleKind
 from code0.errors import AppError
-from code0.tenants.service import require_claude_login
+from code0.claude.policy import require_login
 
 from . import queue
 
@@ -81,8 +81,9 @@ def retry_build(build_id: str, body: RetryBody, user: CurrentUser = Depends(requ
         raise AppError("validation", f"Write a hint of {queue.HINT_MIN}–{queue.HINT_MAX} characters.",
                        detail={"field": "hint", "length": len(body.hint)})
     with session_scope() as s:
+        build = scope.load_build(s, user.tenant, build_id)          # 404 for another tenant, no lock yet
+        require_login(build.tenant, "retry")   # 409 before the transition (no row lock held meanwhile)
         build = scope.load_build(s, user.tenant, build_id, for_update=True)
-        require_claude_login(build.tenant)   # 4C: 409 "No Claude login…" before the transition
         _lineage_busy_conflict(s, build)     # 4E (spec gap from 4D): one running revision per lineage
         queue.retry(s, build, body.hint, user_id=user.user_id, user_name=user.name or user.email)
         if build.bundle_kind == BundleKind.none:

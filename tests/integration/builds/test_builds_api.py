@@ -168,15 +168,17 @@ async def test_cancel_queued_now_running_later_terminal_conflict(client, sign_in
 async def test_claude_status(client, sign_in):
     v = sign_in("viewer")
     r = await client.get("/api/claude/status", headers=v.cookie_header)
-    assert r.json() == {"state": "ok", "resets_at": None, "message": ""}
+    assert r.json() == {"state": "ok", "resets_at": None, "message": "", "login": "owner",
+                      "shared": False}
     resets = utcnow() + timedelta(hours=2)
     with session_scope() as s:
-        limits.apply_signal(s, "smalltech", limits.LimitSignal("limit", 1, resets), tz="UTC")
+        limits.apply_pool_signal(s, "owner", limits.LimitSignal("limit", 1, resets), tz="UTC")
     body = (await client.get("/api/claude/status", headers=v.cookie_header)).json()
     assert body["state"] == "limited" and body["resets_at"] == resets.isoformat()
+    assert (body["login"], body["shared"]) == ("owner", False)
     assert body["message"].startswith("Usage limit hit, resumes ~")
     with session_scope() as s:
-        limits.apply_signal(s, "smalltech", limits.LimitSignal("limit", 1, utcnow() - timedelta(seconds=1)))
+        limits.apply_pool_signal(s, "owner", limits.LimitSignal("limit", 1, utcnow() - timedelta(seconds=1)))
     assert (await client.get("/api/claude/status", headers=v.cookie_header)).json()["state"] == "ok"
     assert (await client.get("/api/claude/status")).status_code == 401
 

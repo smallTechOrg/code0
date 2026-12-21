@@ -24,7 +24,8 @@ from sqlalchemy import select, update
 from code0.db.engine import session_scope
 from code0.db.models import (
     Build,
-    ClaudeStatus,
+    ClaudePoolStatus,
+    TenantSettings,
     NotificationRow,
     QuestionCard,
     WebSession,
@@ -156,7 +157,7 @@ def test_a_limited_tenant_s_queued_build_is_dispatched_by_the_tick_after_the_res
         live_off, google, stub_worker, make_build, h):
     reset_at = utcnow() + timedelta(seconds=2)
     with session_scope() as s:
-        s.add(ClaudeStatus(tenant="smalltech", state="limited", resets_at=reset_at, message="limit"))
+        s.add(ClaudePoolStatus(pool="owner", state="limited", resets_at=reset_at, message="limit"))
     b = _queued(make_build)
     with httpx.Client(base_url=live_off, timeout=30) as c:
         r = c.post("/internal/tick", headers=scheduler(google, live_off))
@@ -172,7 +173,7 @@ def test_a_limited_tenant_s_queued_build_is_dispatched_by_the_tick_after_the_res
                      timeout=20)
     assert rec["claimed"] is True                     # the stub worker claimed it from this server
     with session_scope() as s:
-        status = s.get(ClaudeStatus, "smalltech")
+        status = s.get(ClaudePoolStatus, "owner")
         assert status.state == "ok" and status.resets_at is None          # reset_expired_limits ran
 
 
@@ -395,6 +396,13 @@ def test_overlapping_ticks_and_the_dispatcher_loop_never_double_dispatch(make_bu
     tick.start(App)
     try:
         tenants = [f"t{i}" for i in range(4)]
+        monkeypatch.setenv("CODE0_CREDENTIALS_STORE", "db")      # R2-D: one slot per login pool
+        from code0.config import reset_settings
+
+        reset_settings()
+        with session_scope() as s:
+            for t in tenants:
+                s.add(TenantSettings(tenant=t, claude_token_set=True))
         builds = [_queued(make_build, tenant=t) for t in tenants for _ in range(2)]
 
         class NoLock:

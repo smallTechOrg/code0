@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import update
 
 from code0.builds import queue
+from code0.claude import policy
 from code0.db.engine import get_engine, reset_engine, session_scope
 from code0.db.models import Build, utcnow
 from code0.intake import loop, routes, service
@@ -93,7 +94,7 @@ async def test_post_builds_and_mcp_rounds_run_on_intake_threads(client, sign_in,
         return "noop"
 
     monkeypatch.setattr(service, "run_round", fake_round)
-    monkeypatch.setattr(service, "require_claude_login", lambda tenant: None)
+    monkeypatch.setattr(policy, "require_login", lambda tenant, kind: None)
     routes.register_hook()
     try:
         e = sign_in("editor")

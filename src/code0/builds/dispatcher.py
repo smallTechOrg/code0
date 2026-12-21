@@ -1,13 +1,15 @@
-"""The dispatcher: one build at a time per tenant, the worker watchdog, recovery after a restart, and
+"""The dispatcher: one build at a time per Claude login pool (R2-D), the worker watchdog, recovery after a restart, and
 (Phase 5, H3) the re-dispatch of builds parked by a usage-limit pause — moved out of
 ``builds/queue.py`` in slice 5F (M10 split; ``queue.Dispatcher`` still works).
 
 ``Dispatcher(runner)`` — ``recover()`` once at startup, then ``tick()`` every ``DISPATCH_INTERVAL_S``
 (locally; in production the scheduler tick / nudge call the same steps): persist expired usage limits
 as ``ok``, watchdog (cancel backstop, stale heartbeat / dead worker → ``interrupted`` or a resume from
-the checkpoint, active-time cap → ``timeout``), then per tenant: re-dispatch its parked slot holder
-when the pause is over, else start its oldest ``queued`` build when the slot (``running`` /
-``waiting`` / ``paused``) is free and the tenant's Claude status is not ``limited``.
+the checkpoint, active-time cap → ``timeout``), then per login pool (``owner``, shared by every tenant without its own
+login, or ``tenant:<t>``): re-dispatch its parked slot holder when the pause is over, else start the
+oldest ``queued`` build (FIFO across the tenants mapped to the pool) when the slot (``running`` /
+``waiting`` / ``paused``) is free and the pool's Claude status is not ``limited``. The dispatcher records
+the pool in ``builds.claude_pool``; the build keeps it for the whole attempt.
 
 Phase 4 (slice 4B, B3): dispatch issues a **one-time claim code** (``worker_ops.issue_claim``: only its
 SHA-256 + a 15-min expiry are stored) and starts the runner with ``CODE0_BUILD_CLAIM``,
@@ -20,14 +22,14 @@ execution / stale heartbeat) with a checkpoint (``state.json`` + ``repo.bundle``
 pause accounted. No checkpoint, or attempts used up → ``failed interrupted``.
 
 **Parked builds (Phase 5, H3; spec/architecture.md → "Usage-limit pause = checkpoint and exit"):** a
-``paused`` build with ``parked_at`` set has no worker and keeps its tenant's slot. The watchdog skips
+``paused`` build with ``parked_at`` set has no worker and keeps its pool's slot. The watchdog skips
 its heartbeat / liveness / active-time checks; ``cancel_requested`` → ``cancelled`` at once; total
 paused time over ``MAX_PAUSED_S`` → ``failed usage_limit_stuck``. ``recover()`` leaves it alone. The
 liveness check races the worker's own park (snapshot → the worker parks and exits → ``is_alive`` is
 False): the interruption paths re-check ``is_parked`` on the locked row and leave a parked build
 alone; likewise a build whose locked row names another ``runner_ref`` than the one found dead (another
 process re-dispatched it since the snapshot) is not requeued or failed. Once
-``paused_until`` has passed and the tenant is not ``limited``, ``dispatch_tenant`` re-dispatches that
+``paused_until`` has passed and the pool is not ``limited``, ``dispatch_pool`` re-dispatches that
 build (open pause accounted, ``resumed`` "Resumed after the usage limit", ``running`` "Resuming after
 the usage limit", a fresh claim). Parking and re-dispatching never touch ``resume_attempts``.
 ``parked_at`` stays set until the claim — also across an interruption requeue of the re-dispatched
@@ -52,6 +54,7 @@ from sqlalchemy.orm import Session
 
 from code0 import events, questions
 from code0.claude import limits
+from code0.claude.policy import get_policy
 from code0.config import get_settings
 from code0.db.engine import session_scope
 from code0.db.models import (
@@ -59,7 +62,7 @@ from code0.db.models import (
     Build,
     BuildStatus,
     ClaudeState,
-    ClaudeStatus,
+    ClaudePoolStatus,
     EventKind,
     FailureKind,
     utcnow,
@@ -100,7 +103,7 @@ def total_paused_seconds(session: Session, build: Build, now: datetime) -> float
 
 
 class Dispatcher:
-    """One build at a time per tenant; worker watchdog; recovery after a server restart."""
+    """One build at a time per login pool; worker watchdog; recovery after a server restart."""
 
     def __init__(self, runner: BuildRunner, storage: Any = None):
         self.runner = runner
@@ -178,9 +181,9 @@ class Dispatcher:
     def reset_expired_limits(self) -> None:
         now = utcnow()
         with session_scope() as s:
-            s.execute(update(ClaudeStatus).where(
-                ClaudeStatus.state != ClaudeState.ok.value, ClaudeStatus.resets_at.is_not(None),
-                ClaudeStatus.resets_at <= now,
+            s.execute(update(ClaudePoolStatus).where(
+                ClaudePoolStatus.state != ClaudeState.ok.value, ClaudePoolStatus.resets_at.is_not(None),
+                ClaudePoolStatus.resets_at <= now,
             ).values(state=ClaudeState.ok.value, resets_at=None, message="", updated_at=now))
 
     def watchdog(self) -> None:
@@ -324,47 +327,70 @@ class Dispatcher:
     # -- dispatch -------------------------------------------------------------------------------
     def dispatch_next(self) -> list[str]:
         """A worker finished: start the next queued build(s) now (safe alongside the tick loop —
-        ``dispatch_tenant`` serialises per tenant with an advisory lock)."""
+        ``dispatch_pool`` serialises per pool with an advisory lock)."""
         self.reset_expired_limits()
         return self.dispatch()
 
     def dispatch(self) -> list[str]:
-        """Per tenant with a queued build or a parked build whose pause is over: one dispatch."""
+        """Per login pool with work (a tenant with a queued build, or a parked build whose pause is
+        over): one dispatch. Pools are independent; the owner pool is shared by every tenant without
+        its own login."""
         now = utcnow()
         with session_scope() as s:
-            tenants = s.execute(select(Build.tenant).where(or_(
-                Build.status == BuildStatus.queued.value, _parked_due(now))).distinct()).scalars().all()
+            queued = set(s.execute(select(Build.tenant).where(
+                Build.status == BuildStatus.queued.value).distinct()).scalars())
+            parked = list(s.execute(select(Build.tenant, Build.claude_pool).where(
+                _parked_due(now))).all())
+            mapping = get_policy().pools(s, queued | {t for t, _ in parked})
+            pools = {mapping[t] for t in queued}
+            pools |= {p or mapping[t] for t, p in parked}
         started = []
-        for tenant in tenants:
-            bid = self.dispatch_tenant(tenant)
+        for pool in sorted(pools):
+            bid = self.dispatch_pool(pool)
             if bid:
                 started.append(bid)
         return started
 
     def dispatch_tenant(self, tenant: str) -> str | None:
+        """The pool this tenant's new work runs on (old callers)."""
         with session_scope() as s:
-            # One dispatcher at a time per tenant, across processes.
-            s.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"code0.dispatch:{tenant}"))))
-            holder = s.execute(select(Build).where(
-                Build.tenant == tenant, Build.status.in_([st.value for st in SLOT_STATUSES])
-            ).limit(1)).scalar_one_or_none()
+            pool = get_policy().pools(s, {tenant})[tenant]
+        return self.dispatch_pool(pool)
+
+    def _holder(self, s: Session, pool: str) -> Build | None:
+        """The build holding the pool's slot (``running`` / ``waiting`` / ``paused``): its recorded pool,
+        or — a pre-R2 holder with NULL — the pool its tenant maps to now."""
+        rows = s.execute(select(Build).where(
+            Build.status.in_([st.value for st in SLOT_STATUSES]),
+            or_(Build.claude_pool == pool, Build.claude_pool.is_(None))).order_by(Build.created_at)
+        ).scalars().all()
+        if not rows:
+            return None
+        null_tenants = {b.tenant for b in rows if b.claude_pool is None}
+        mapping = get_policy().pools(s, null_tenants) if null_tenants else {}
+        for b in rows:
+            if (b.claude_pool or mapping[b.tenant]) == pool:
+                return b
+        return None
+
+    def dispatch_pool(self, pool: str) -> str | None:
+        with session_scope() as s:
+            # One dispatcher at a time per login pool, across processes.
+            s.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"code0.dispatch:{pool}"))))
+            holder = self._holder(s, pool)
             if holder is not None:
                 # The slot is held. Only a parked holder whose pause is over is (re)started (H3);
                 # any other holder's row is never locked here.
                 if not lifecycle.is_parked(holder):
                     return None
-                started = self._redispatch_parked(s, holder.id, tenant)
+                started = self._redispatch_parked(s, holder.id, pool)
                 if started is None:
                     return None
                 build_id, claim = started
             else:
-                if limits.read_status(s, tenant)["state"] == ClaudeState.limited:
+                if limits.read_pool_status(s, pool)["state"] == ClaudeState.limited:
                     return None
-                build = s.execute(
-                    select(Build).where(Build.tenant == tenant, Build.status == BuildStatus.queued.value)
-                    .order_by(Build.queued_at, Build.created_at, Build.id).limit(1)
-                    .with_for_update(skip_locked=True)
-                ).scalar_one_or_none()
+                build = self._next_queued(s, pool)
                 if build is None:
                     return None
                 now = utcnow()
@@ -377,10 +403,33 @@ class Dispatcher:
                     title = RETRY_DISPATCH_TITLE
                 else:
                     title = "Resuming the build" if resuming else "Build starting"
+                build.claude_pool = pool    # the login this attempt keeps (cleared again by any requeue)
                 lifecycle.transition(s, build, BuildStatus.running, title=title)   # queued → running
                 claim = self._prepare_start(build, now)
                 build_id = build.id
-        return self._start(build_id, claim)
+                log.info("dispatch", extra={"build_id": build_id, "action": "pool_start",
+                                            "tenant": build.tenant, "pool": pool})
+        return self._start(build_id, claim, pool)
+
+    @staticmethod
+    def _next_queued(s: Session, pool: str) -> Build | None:
+        """FIFO across tenants inside the pool: the first queued build (queued_at, created_at, id) whose
+        tenant maps to ``pool`` that can be locked while still queued."""
+        rows = s.execute(select(Build.id, Build.tenant).where(Build.status == BuildStatus.queued.value)
+                         .order_by(Build.queued_at, Build.created_at, Build.id)).all()
+        if not rows:
+            return None
+        mapping = get_policy().pools(s, {t for _, t in rows})
+        for bid, tenant in rows:
+            if mapping.get(tenant) != pool:
+                continue
+            build = s.execute(select(Build).where(Build.id == bid,
+                                                  Build.status == BuildStatus.queued.value)
+                              .with_for_update(skip_locked=True)
+                              .execution_options(populate_existing=True)).scalar_one_or_none()
+            if build is not None:
+                return build
+        return None
 
     def _prepare_start(self, build: Build, now: datetime) -> str:
         # The token is minted at the claim; until then no bridge token is valid for this build.
@@ -391,8 +440,8 @@ class Dispatcher:
         build.runner_ref = None
         return claim
 
-    def _redispatch_parked(self, s: Session, build_id: str, tenant: str) -> tuple[str, str] | None:
-        """The slot holder is parked, its pause is over and the tenant is not limited → that build goes
+    def _redispatch_parked(self, s: Session, build_id: str, pool: str) -> tuple[str, str] | None:
+        """The slot holder is parked, its pause is over and the pool is not limited → that build goes
         ``paused → running`` with a fresh claim (``parked_at`` stays until the claim, which then says
         ``after_limit: true``). None when it isn't due."""
         now = utcnow()
@@ -401,23 +450,26 @@ class Dispatcher:
             return None
         if build.paused_until is not None and build.paused_until > now:
             return None
-        if limits.read_status(s, tenant)["state"] == ClaudeState.limited:
+        if limits.read_pool_status(s, pool)["state"] == ClaudeState.limited:
             return None
+        if build.claude_pool is None:
+            build.claude_pool = pool      # a pre-R2 holder keeps the pool it was counted on
         lifecycle.account_open_pause(s, build, now)
         events.append(s, build.id, EventKind.resumed, PARKED_RESUMED_TITLE, {"from": "usage_limit"})
         lifecycle.transition(s, build, BuildStatus.running, title=PARKED_RUNNING_TITLE,  # paused → running
                              reason="usage_limit")
         claim = self._prepare_start(build, now)
-        log.info("dispatch", extra={"build_id": build.id, "action": "parked_redispatch"})
+        log.info("dispatch", extra={"build_id": build.id, "action": "parked_redispatch",
+                                    "tenant": build.tenant, "pool": pool})
         return build.id, claim
 
-    def _start(self, build_id: str, claim: str) -> str | None:
+    def _start(self, build_id: str, claim: str, pool: str | None = None) -> str | None:
         env = {"CODE0_BUILD_CLAIM": claim, "CODE0_STORAGE": "service",
                "CODE0_INTERNAL_URL": get_settings().effective_internal_url}
         try:
             ref = self.runner.start(build_id, env)
         except (RunnerError, OSError) as e:
-            log.error("dispatch_failed", extra={"build_id": build_id, "error": str(e)})
+            log.error("dispatch_failed", extra={"build_id": build_id, "error": str(e), "pool": pool})
             self._fail_if_active(build_id, FailureKind.internal, SERVER_FAILURES[FailureKind.internal])
             return None
         # Record the execution right away (the claim is redeemed only for an unset or matching
@@ -425,5 +477,6 @@ class Dispatcher:
         with session_scope() as s:
             s.execute(update(Build).where(Build.id == build_id, Build.runner_ref.is_(None))
                       .values(runner_ref=ref))
-        log.info("dispatch", extra={"build_id": build_id, "action": "started", "runner_ref": ref})
+        log.info("dispatch", extra={"build_id": build_id, "action": "started", "runner_ref": ref,
+                                    "pool": pool})
         return build_id

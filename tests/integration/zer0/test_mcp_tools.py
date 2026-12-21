@@ -168,7 +168,7 @@ async def test_tenant_without_a_claude_login_is_refused_plainly(zer0, signer, no
     assert result.is_error is True
     assert text_of(result) == NO_LOGIN_MESSAGE
     assert _builds() == [] and _user_count() == 0
-    assert auth_lines(all_logs)[-1].decision == "no_claude_login"
+    assert auth_lines(all_logs)[-1].decision == "refused_no_claude_login"
 
 
 async def test_start_build_argument_errors_are_plain_and_store_nothing(zer0, signer):
@@ -365,3 +365,54 @@ async def test_tokens_never_appear_in_logs_or_results(zer0, signer, make_build, 
         assert {"sub", "tenant", "tool", "decision"} <= set(line.__dict__)
     assert {line.decision for line in lines} >= {"allowed", "below_editor", "invalid:bad_tenant",
                                                  "invalid:wrong_aud", "unlinked"}
+
+
+async def test_mcp_start_build_on_the_owner_fallback_and_under_a_refusing_policy(zer0, signer, all_logs):
+    """R2-D: a team without its own login starts on the owner login (was "No Claude login"); a policy that
+    refuses shared decisions answers its sentence, the ``jti`` is consumed (a replay → "already used")."""
+    from code0.claude import policy
+
+    ok = await zer0.call("start_build", {"idea": IDEA}, identity=signer.mint_identity(tenant="acme"))
+    assert ok.is_error is False and _builds()[0].tenant == "acme"
+
+    class Quota:
+        name = "quota"
+
+        def decide(self, tenant, kind, *, session=None):
+            return policy.LoginDecision(tenant, "owner", "owner", True, False, "Quota used")
+
+        def pools(self, session, tenants):
+            return {t: "owner" for t in tenants}
+
+    policy.set_policy(Quota())
+    count = len(_builds())
+    token = signer.mint_identity(tenant="acme")
+    refused = await zer0.call("start_build", {"idea": IDEA}, identity=token)
+    assert refused.is_error is True and text_of(refused) == "Quota used"
+    assert len(_builds()) == count
+    assert auth_lines(all_logs)[-1].decision == "refused_claude_login_refused"
+    again = await zer0.call("start_build", {"idea": IDEA}, identity=token)
+    assert text_of(again) == "That request was already used once. Ask Zer0 again."
+
+
+async def test_get_build_queue_position_is_per_login_pool(zer0, signer, make_build, make_user,
+                                                          monkeypatch):
+    from cryptography.fernet import Fernet
+
+    from code0.config import reset_settings
+    from code0.db.models import TenantSettings
+
+    monkeypatch.setenv("CODE0_CREDENTIALS_STORE", "db")
+    monkeypatch.setenv("CODE0_CREDENTIALS_KEY", Fernet.generate_key().decode())
+    reset_settings()
+
+    smalltech_first = make_build(status="queued", queued_at=utcnow() - timedelta(minutes=3))
+    acme = make_build(status="queued", tenant="acme", queued_at=utcnow() - timedelta(minutes=2),
+                      user=make_user(email="a@acme.example", tenant="acme"))
+    r = await zer0.call("get_build", {"build_id": acme.id}, identity=signer.mint_identity(tenant="acme"))
+    assert r.structured_content["queue_position"] == 2          # behind smalltech's build on the owner pool
+    assert smalltech_first
+    with session_scope() as s:
+        s.merge(TenantSettings(tenant="acme", claude_token_set=True))
+    r = await zer0.call("get_build", {"build_id": acme.id}, identity=signer.mint_identity(tenant="acme"))
+    assert r.structured_content["queue_position"] == 1          # its own login → its own pool

@@ -97,14 +97,14 @@ async def test_admin_save_read_delete_round_trip_home_tenant(client, sign_in_ten
     assert saved.claude_token_set is False and saved.claude_token_ciphertext is None
 
 
-async def test_other_tenant_falls_to_none_after_delete(client, sign_in_tenant, db_store):
+async def test_other_tenant_falls_to_the_owner_login_after_delete(client, sign_in_tenant, db_store):
     a = sign_in_tenant("admin", tenant="acme")
-    assert (await client.get("/api/tenant/claude", headers=a.h)).json()["source"] == "none"
+    assert (await client.get("/api/tenant/claude", headers=a.h)).json()["source"] == "owner"   # R2-D
     r = await client.put("/api/tenant/claude", json={"token": "  " + SENTINEL + "\n"}, headers=a.h)
     assert r.json()["source"] == "tenant"
     assert row("smalltech") is None                                          # tenant-scoped
     r = await client.delete("/api/tenant/claude", headers=a.h)
-    assert r.json()["source"] == "none"
+    assert r.json()["source"] == "owner"
 
 
 @pytest.mark.parametrize("body", [{"token": "short"}, {"token": "x" * 1001},
@@ -170,7 +170,7 @@ async def test_secretmanager_store_over_the_api(client, sign_in_tenant, sm_store
     saved = row("acme")
     assert saved.claude_token_set is True and saved.claude_token_ciphertext is None  # not in the DB
     r = await client.delete("/api/tenant/claude", headers=a.h)
-    assert r.json()["source"] == "none"
+    assert r.json()["source"] == "owner"            # removing a team's login moves new work to the owner
     assert {st for _, st, _ in fake_sm.versions("test-project", "code0-claude-token-acme")} == {"DISABLED"}
 
 
@@ -232,8 +232,23 @@ async def test_check_with_no_answer(client, sign_in_tenant, db_store, fake_claud
     assert r.json() == {"ok": False, "message": "Claude didn't answer"}
 
 
-async def test_check_without_any_login_is_409_and_makes_no_call(client, sign_in_tenant, db_store,
-                                                                fake_claude):
+async def test_check_on_the_shared_login_is_409_and_makes_no_call(client, sign_in_tenant, db_store,
+                                                                  fake_claude):
+    """R2-D (was "without any login"): a team on the shared owner login may not exercise it."""
+    from code0.claude.policy import CHECK_SHARED
+
+    a = sign_in_tenant("admin", tenant="acme")
+    r = await client.post("/api/tenant/claude/check", headers=a.h)
+    assert r.status_code == 409 and r.json()["error"]["message"] == CHECK_SHARED
+    assert fake_claude.calls() == [] and row("acme") is None
+
+
+async def test_check_with_no_owner_login_at_all_is_the_no_login_409(client, sign_in_tenant, use_store,
+                                                                    fake_claude):
+    from cryptography.fernet import Fernet
+
+    use_store("db", CODE0_CREDENTIALS_KEY=Fernet.generate_key().decode(), CODE0_ENV="production",
+              CODE0_SESSION_SECRET="p" * 40, CODE0_DEMOS_URL="https://demos.example.test")
     a = sign_in_tenant("admin", tenant="acme")
     r = await client.post("/api/tenant/claude/check", headers=a.h)
     assert r.status_code == 409 and r.json()["error"]["message"] == service.NO_LOGIN_MESSAGE

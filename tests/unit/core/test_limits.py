@@ -101,13 +101,13 @@ def test_parse_reset_variants():
 def test_status_row_lifecycle():
     sig = limits.LimitSignal("limit", 1, NOW + timedelta(hours=2))
     with session_scope() as s:
-        assert limits.read_status(s, "smalltech")["state"] == "ok"
-        limits.apply_signal(s, "smalltech", sig, tz="UTC")
+        assert limits.read_pool_status(s, "owner")["state"] == "ok"
+        limits.apply_pool_signal(s, "owner", sig, tz="UTC")
     with session_scope() as s:
-        st = limits.read_status(s, "smalltech", now=NOW)
+        st = limits.read_pool_status(s, "owner", now=NOW)
         assert st["state"] == "limited" and st["message"] == "Usage limit hit, resumes ~12:00"
         # past reset reads as ok
-        assert limits.read_status(s, "smalltech", now=NOW + timedelta(hours=3))["state"] == "ok"
-        assert limits.apply_signal(s, "smalltech", limits.LimitSignal("transient", 5)) is None
-        limits.set_ok(s, "smalltech")
-        assert limits.read_status(s, "smalltech", now=NOW)["state"] == "ok"
+        assert limits.read_pool_status(s, "owner", now=NOW + timedelta(hours=3))["state"] == "ok"
+        assert limits.apply_pool_signal(s, "owner", limits.LimitSignal("transient", 5)) is None
+        limits.set_pool_ok(s, "owner")
+        assert limits.read_pool_status(s, "owner", now=NOW)["state"] == "ok"

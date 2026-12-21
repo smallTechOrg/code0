@@ -1,37 +1,55 @@
-"""Per-tenant Claude credential seam (spec/agent.md §4.2; spec/architecture.md → "Tenant Claude logins").
+"""Claude credentials per login pool (spec/architecture.md → "Credentials (R2-D)"; spec/agent.md §4.2).
 
-- ``OwnerLoginProvider`` (Phases 1–3, and ``CODE0_CREDENTIALS_STORE=env``): the owner's Pro login.
-  Locally the logged-in CLI uses its own credentials (empty env); in the cloud
-  ``CLAUDE_CODE_OAUTH_TOKEN`` (from ``claude setup-token``) is passed through.
-- ``TenantCredentialProvider`` (Phase 4, slice 4C; stores ``db``/``secretmanager``): for tenant T,
-  T's stored token → ``{"CLAUDE_CODE_OAUTH_TOKEN": token}`` (source ``tenant``); else, for the home
-  tenant (``CODE0_ZER0_TENANT``) the owner provider (source ``owner``; locally ``{}`` = the logged-in
-  CLI); else ``{}`` with source ``none`` — callers refuse with 409 before any CLI call
-  (``code0.tenants.service.require_claude_login``).
+A **pool** is one Claude login (``tenancy.OWNER_POOL`` or ``tenant:<t>``). Which pool a call runs on is the
+policy's decision (``claude.policy``) or, for a running build, the pool the dispatcher recorded in
+``builds.claude_pool``; this module only turns a pool into the credential env.
+
+- ``PoolCredentialProvider.env_for_pool("owner")`` = the **owner login**: the owner tenant's stored token
+  (store ≠ ``env``; read whatever ``claude_token_set`` says) → else ``CLAUDE_CODE_OAUTH_TOKEN`` → else, locally,
+  ``{}`` (the developer's logged-in CLI) → else ``NoClaudeLogin``.
+- ``env_for_pool("tenant:<t>")`` = ``{"CLAUDE_CODE_OAUTH_TOKEN": store.get(t)}``; a missing value →
+  ``NoClaudeLogin`` (the login was removed after dispatch).
+- ``OwnerLoginProvider`` stays only as ``cli.child_env``'s default (the ``CLAUDE_CODE_OAUTH_TOKEN``
+  pass-through, no store).
 
 Values are never logged.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from code0.config import Settings, get_settings
+from code0.tenancy import OWNER_POOL
 
 if TYPE_CHECKING:  # pragma: no cover
     from code0.tenants.store import TenantCredentialStore
 
-Source = Literal["tenant", "owner", "none"]
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+TENANT_PREFIX = "tenant:"
+MISSING_LOGIN = ("This team's saved Claude login is missing — a code0 admin can save it again in "
+                 "Settings; then retry the build.")
+
+
+class NoClaudeLogin(Exception):
+    """The pool's login is gone. ``reason`` is a plain sentence fit for a card / failure reason."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class ClaudeCredentialProvider(Protocol):
-    def env_for(self, tenant: str) -> dict[str, str]: ...
+    def env_for_pool(self, pool: str) -> dict[str, str]: ...   # raises NoClaudeLogin / CredentialStoreError
 
-    def source(self, tenant: str) -> Source: ...
+
+class TenantEnvProvider(Protocol):
+    def env_for(self, tenant: str) -> dict[str, str]: ...
 
 
 class OwnerLoginProvider:
+    """``CLAUDE_CODE_OAUTH_TOKEN`` pass-through (``cli.child_env``'s default)."""
+
     def __init__(self, settings: Settings | None = None):
         self._settings = settings
 
@@ -45,46 +63,43 @@ class OwnerLoginProvider:
             return {TOKEN_ENV: token.get_secret_value()}
         return {}
 
-    def source(self, tenant: str) -> Source:
-        return "owner"
 
-
-class TenantCredentialProvider:
-    """Tenant store → else the owner login for the home tenant → else nothing."""
-
-    def __init__(self, store: "TenantCredentialStore", owner: OwnerLoginProvider,
-                 settings: Settings | None = None):
+class PoolCredentialProvider:
+    def __init__(self, store: "TenantCredentialStore | None", settings: Settings | None = None):
         self.store = store
-        self.owner = owner
         self._settings = settings
 
     def __repr__(self) -> str:
-        return f"TenantCredentialProvider(store={self.store.name!r})"
+        return f"PoolCredentialProvider(store={getattr(self.store, 'name', None)!r})"
 
-    def _home(self, tenant: str) -> bool:
-        return tenant == (self._settings or get_settings()).zer0_tenant
+    def _owner_env(self, settings: Settings) -> dict[str, str]:
+        if self.store is not None:
+            stored = self.store.get(settings.owner_tenant)
+            if stored:
+                return {TOKEN_ENV: stored}
+        token = settings.claude_code_oauth_token
+        if token is not None and token.get_secret_value():
+            return {TOKEN_ENV: token.get_secret_value()}
+        if settings.is_local:
+            return {}
+        from code0.claude.policy import NO_LOGIN_MESSAGE
 
-    def source(self, tenant: str) -> Source:
-        if self.store.get(tenant):
-            return "tenant"
-        return "owner" if self._home(tenant) else "none"
+        raise NoClaudeLogin(NO_LOGIN_MESSAGE)
 
-    def env_for(self, tenant: str) -> dict[str, str]:
-        token = self.store.get(tenant)
-        if token:
-            return {TOKEN_ENV: token}
-        if self._home(tenant):
-            return self.owner.env_for(tenant)
-        return {}
+    def env_for_pool(self, pool: str) -> dict[str, str]:
+        settings = self._settings or get_settings()
+        if pool == OWNER_POOL:
+            return self._owner_env(settings)
+        if pool.startswith(TENANT_PREFIX) and len(pool) > len(TENANT_PREFIX):
+            token = self.store.get(pool[len(TENANT_PREFIX):]) if self.store is not None else None
+            if token:
+                return {TOKEN_ENV: token}
+        raise NoClaudeLogin(MISSING_LOGIN)
 
 
 def get_credential_provider(settings: Settings | None = None) -> ClaudeCredentialProvider:
-    """By ``CODE0_CREDENTIALS_STORE``: ``env`` → ``OwnerLoginProvider`` (Phases 1–3 behaviour);
-    ``db`` / ``secretmanager`` → ``TenantCredentialProvider`` over the process-wide store."""
+    """``PoolCredentialProvider`` over the process-wide store (``None`` for ``CODE0_CREDENTIALS_STORE=env``)."""
     from code0.tenants.store import get_store
 
     settings = settings or get_settings()
-    store = get_store(settings)
-    if store is None:
-        return OwnerLoginProvider(settings)
-    return TenantCredentialProvider(store, OwnerLoginProvider(settings), settings)
+    return PoolCredentialProvider(get_store(settings), settings)

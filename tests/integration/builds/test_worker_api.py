@@ -10,11 +10,11 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from code0.builds import queue, worker_ops
 from code0.db.engine import session_scope
-from code0.db.models import Build, utcnow
+from code0.db.models import Build, ClaudePoolStatus, utcnow
 from code0.storage import get_storage
 
 pytestmark = pytest.mark.usefixtures("_quiet_dispatch")
@@ -330,7 +330,7 @@ async def test_server_only_event_kinds_are_refused(client, claimed, kind):
     assert load(b.id).last_seq == 0
 
 
-async def test_session_and_claude_status_apply_to_the_builds_own_tenant(client, claimed):
+async def test_session_and_claude_status_apply_to_the_builds_own_pool(client, claimed):
     from code0.claude import limits
 
     b, token, _ = await claimed(tenant="acme")
@@ -346,8 +346,11 @@ async def test_session_and_claude_status_apply_to_the_builds_own_tenant(client, 
                                 "tenant": "smalltech"})
     assert r.status_code == 200
     with session_scope() as s:
-        assert limits.read_status(s, "acme")["state"] == "near_limit"
-        assert limits.read_status(s, "smalltech")["state"] == "ok"   # the worker can't name a tenant
+        # acme has no login of its own: its build runs on (and reports to) the shared owner pool
+        assert limits.read_pool_status(s, "owner")["state"] == "near_limit"
+        # a worker can't name a pool: no tenant:acme row exists and only the owner row was written
+        assert s.get(ClaudePoolStatus, "tenant:acme") is None
+        assert [r.pool for r in s.execute(select(ClaudePoolStatus)).scalars()] == ["owner"]
 
 
 # ---- transitions ---------------------------------------------------------------------------------------
@@ -624,15 +627,15 @@ async def test_slot_holding_builds_can_still_write(client, claimed, status):
     (timedelta(hours=3), timedelta(hours=3)),       # a real reset → kept
 ])
 async def test_claude_status_limited_resets_at_is_clamped(client, claimed, ahead, expect):
-    from code0.claude.limits import ClaudeStatus
+    from code0.db.models import ClaudePoolStatus
 
-    b, token, _ = await claimed(tenant="clamp")
+    b, token, _ = await claimed()          # an owner-tenant build: today's 8-day bound (no shared clamp)
     before = utcnow()
     r = await client.post(f"/internal/builds/{b.id}/claude-status", headers=bearer(token),
                           json={"state": "limited", "resets_at": (before + ahead).isoformat(), "shape": 1})
     assert r.status_code == 200, r.text
     with session_scope() as s:
-        row = s.get(ClaudeStatus, "clamp")
+        row = s.get(ClaudePoolStatus, "owner")
         assert row.state == "limited"
         got = row.resets_at - before
     assert expect - timedelta(seconds=5) <= got <= expect + timedelta(seconds=5), got
@@ -641,22 +644,22 @@ async def test_claude_status_limited_resets_at_is_clamped(client, claimed, ahead
 async def test_claude_status_limited_without_resets_at_still_ends(client, claimed):
     from code0.claude import limits
 
-    b, token, _ = await claimed(tenant="noreset")
+    b, token, _ = await claimed()
     r = await client.post(f"/internal/builds/{b.id}/claude-status", headers=bearer(token),
                           json={"state": "limited", "resets_at": None, "shape": 1})
     assert r.status_code == 200
     with session_scope() as s:
-        row = s.get(limits.ClaudeStatus, "noreset")
+        row = s.get(limits.ClaudePoolStatus, "owner")
         assert row.state == "limited" and row.resets_at is not None
         assert row.resets_at - utcnow() <= limits.FALLBACK_MAX
         # once that time has passed the tenant reads as ok again (dispatch resumes)
-        assert limits.read_status(s, "noreset", now=row.resets_at + timedelta(seconds=1))["state"] == "ok"
+        assert limits.read_pool_status(s, "owner", now=row.resets_at + timedelta(seconds=1))["state"] == "ok"
 
 
 async def test_pause_resets_at_and_paused_until_are_clamped(client, claimed):
-    from code0.claude.limits import ClaudeStatus
+    from code0.db.models import ClaudePoolStatus
 
-    b, token, _ = await claimed(tenant="pauseclamp")
+    b, token, _ = await claimed()
     before = utcnow()
     far = before + timedelta(days=3650)
     r = await client.post(f"/internal/builds/{b.id}/transition", headers=bearer(token), json={
@@ -666,9 +669,9 @@ async def test_pause_resets_at_and_paused_until_are_clamped(client, claimed):
     limit = timedelta(days=8, seconds=5)
     assert row.status == "paused" and row.paused_until - before <= limit
     with session_scope() as s:
-        assert s.get(ClaudeStatus, "pauseclamp").resets_at - before <= limit
+        assert s.get(ClaudePoolStatus, "owner").resets_at - before <= limit
     # a past paused_until → now (the build resumes at once instead of waiting on a bogus value)
-    b2, token2, _ = await claimed(tenant="pauseclamp2")
+    b2, token2, _ = await claimed()
     past = utcnow() - timedelta(days=2)
     r = await client.post(f"/internal/builds/{b2.id}/transition", headers=bearer(token2), json={
         "to": "paused", "resets_at": past.isoformat(), "paused_until": past.isoformat(), "shape": 1})

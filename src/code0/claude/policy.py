@@ -3,7 +3,7 @@
 
 R2's only policy is ``OwnerFallbackPolicy``: a tenant with its own saved login uses it; every other tenant
 (and the owner tenant) uses the **owner login**. Reads at most two ``tenant_settings`` rows and the
-settings — never the credential store, never a secret value. R2-D wires the callers.
+settings — never the credential store, never a secret value. Every start path calls ``require_login`` (R2-D).
 """
 
 from __future__ import annotations
@@ -99,7 +99,9 @@ class OwnerFallbackPolicy:
             return self._owner(tenant, owner_ok, shared=False)
         if own:
             return LoginDecision(tenant, "tenant", tenant_pool(tenant), False, True)
-        if kind == "check":   # a team on the shared login may not exercise the owner's login
+        if kind == "check" and owner_ok:
+            # a team on the shared login may not exercise the owner's login (only when there is one;
+            # with no owner login at all the fallback team gets ``none`` like everyone else)
             return LoginDecision(tenant, "owner", OWNER_POOL, True, False, CHECK_SHARED)
         return self._owner(tenant, owner_ok, shared=True)
 

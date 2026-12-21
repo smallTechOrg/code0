@@ -248,7 +248,7 @@ def test_intake_ensures_the_file_before_its_cli_call(monkeypatch, tmp_path):
 
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "fresh-cfg"))
     seen = _seen_by_run_json(monkeypatch, service)
-    assert service._call("p", kind="intake", build_id="b_onboard001", tenant="smalltech") == "OK"
+    assert service._call("p", kind="intake", build_id="b_onboard001", tenant="smalltech", pool="owner") == "OK"
     assert seen == {"kind": "intake", "existed": True}
 
 

@@ -18,7 +18,7 @@ from code0 import events
 from code0.builds import dispatcher as dispatcher_mod
 from code0.builds import lifecycle, queue, worker_ops
 from code0.db.engine import session_scope
-from code0.db.models import Build, ClaudeStatus, Event, utcnow
+from code0.db.models import Build, ClaudePoolStatus, Event, utcnow
 
 
 class FakeRunner:
@@ -79,11 +79,11 @@ def parked_build(make_build, *, tenant="smalltech", resets_in=timedelta(minutes=
     return b
 
 
-def end_limit(tenant="smalltech", build_id=None):
-    """The reset has passed (test-shortened): the tenant's limit and the build's paused_until."""
+def end_limit(pool="owner", build_id=None):
+    """The reset has passed (test-shortened): the pool's limit and the build's paused_until."""
     past = utcnow() - timedelta(seconds=1)
     with session_scope() as s:
-        s.execute(update(ClaudeStatus).where(ClaudeStatus.tenant == tenant).values(resets_at=past))
+        s.execute(update(ClaudePoolStatus).where(ClaudePoolStatus.pool == pool).values(resets_at=past))
         if build_id:
             s.execute(update(Build).where(Build.id == build_id).values(paused_until=past))
 

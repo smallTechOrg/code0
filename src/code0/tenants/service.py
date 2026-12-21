@@ -1,8 +1,7 @@
 """Tenant Claude login logic (spec/api.md → Tenant settings; spec/capabilities/tenant-settings.md).
 
-- ``require_claude_login(tenant)`` — the single "this team can use Claude" gate: 409 ``conflict``
-  ``NO_LOGIN_MESSAGE`` when the tenant has no credentials (source ``none``). Called by
-  ``POST /api/builds`` (4C), ``builds.iterate.create_revision`` (4D) and MCP ``start_build`` (4F).
+- The "this team can use Claude" gate is ``claude.policy.require_login`` (R2-D; ``require_claude_login``
+  and ``login_source`` are gone).
 - ``status`` / ``save_token`` / ``delete_token`` / ``check_login`` — the admin settings API.
 
 The token is accepted only here, stored only through the configured ``TenantCredentialStore`` and never
@@ -20,13 +19,15 @@ from typing import Any
 
 from code0.claude import cli, onboarding
 from code0.timefmt import iso
-from code0.claude.credentials import Source, get_credential_provider
-from code0.claude.policy import NO_LOGIN_MESSAGE
+from code0.claude import policy
+from code0.claude.credentials import NoClaudeLogin, get_credential_provider
+from code0.claude.policy import NO_LOGIN_MESSAGE  # noqa: F401 — one definition (re-exported)
 from code0.config import Settings, get_settings
 from code0.db.engine import session_scope
 from code0.db.models import TenantSettings, User, utcnow
 from code0.errors import AppError
 from code0.logging import get_logger
+from code0.tenancy import tenant_pool
 
 from .store import CredentialStoreError, get_store
 
@@ -51,26 +52,6 @@ def store_error(e: CredentialStoreError) -> AppError:
     return AppError("unavailable", e.message, status=503, detail={"reason": e.code})
 
 
-# ---- the gate --------------------------------------------------------------------------------------
-
-
-def login_source(tenant: str) -> Source:
-    try:
-        return get_credential_provider().source(tenant)
-    except CredentialStoreError as e:
-        raise store_error(e) from None
-
-
-def require_claude_login(tenant: str) -> Source:
-    """409 ``conflict`` (``NO_LOGIN_MESSAGE``) unless the tenant has a Claude login (its own, or the
-    owner's for the home tenant); 503 when the store can't be read. Returns the source."""
-    source = login_source(tenant)
-    if source == "none":
-        log.info("claude_login_missing", extra={"tenant": tenant})
-        raise AppError("conflict", NO_LOGIN_MESSAGE, detail={"reason": "no_claude_login"})
-    return source
-
-
 # ---- status ----------------------------------------------------------------------------------------
 
 
@@ -91,11 +72,14 @@ def status(tenant: str, settings: Settings | None = None) -> dict[str, Any]:
                       if row is not None and row.check_ok is not None else None),
         }
     problem = None
-    try:
-        source = get_credential_provider(settings).source(tenant)
-    except CredentialStoreError as e:
-        problem = e.message
-        source = "tenant" if meta["set"] else ("owner" if tenant == settings.zer0_tenant else "none")
+    source = policy.describe(tenant).source
+    if meta["set"] and settings.credentials_store != "env":
+        try:     # can the saved login still be read? (a wrong credentials key → "save again")
+            get_credential_provider(settings).env_for_pool(tenant_pool(tenant))
+        except CredentialStoreError as e:
+            problem = e.message
+        except NoClaudeLogin:
+            pass
     return {"store": settings.credentials_store, "source": source,
             "updated_at": meta["updated_at"], "updated_by": meta["updated_by"],
             "check": meta["check"], "problem": problem}
@@ -208,11 +192,11 @@ def check_login(tenant: str, settings: Settings | None = None) -> dict[str, Any]
     """One ``claude -p "Reply with exactly: OK"`` (kind ``credential_check``, no tools, 60 s) with the
     tenant's credential env — the token travels in the child's env only, never on argv or stdin."""
     settings = settings or get_settings()
+    decision = policy.require_login(tenant, "check")   # a shared-login team is refused here (409)
     try:
-        provider = get_credential_provider(settings)
-        if provider.source(tenant) == "none":
-            raise AppError("conflict", NO_LOGIN_MESSAGE, detail={"reason": "no_claude_login"})
-        cred_env = provider.env_for(tenant)
+        cred_env = get_credential_provider(settings).env_for_pool(decision.pool)
+    except NoClaudeLogin as e:
+        raise AppError("conflict", e.reason, detail={"reason": "no_claude_login"}) from None
     except CredentialStoreError as e:
         raise store_error(e) from None
     _claim_check_slot(tenant)

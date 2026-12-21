@@ -242,9 +242,12 @@ async def test_unknown_field_is_422(client, sign_in_tenant, seed_parent):
 # ---- Claude login (4C) ------------------------------------------------------------------------------------
 
 
-async def test_tenant_without_a_claude_login_gets_409_and_nothing_is_written(
+async def test_no_owner_login_gets_409_and_nothing_is_written(
         client, sign_in_tenant, seed_parent, make_user, use_store):
-    use_store("db")
+    from cryptography.fernet import Fernet
+
+    use_store("db", CODE0_CREDENTIALS_KEY=Fernet.generate_key().decode(), CODE0_ENV="production",
+              CODE0_SESSION_SECRET="p" * 40, CODE0_DEMOS_URL="https://demos.example.test")
     acme_owner = make_user(email="o@acme.example", tenant="acme")
     p = seed_parent(tenant="acme", user=acme_owner)
     editor = sign_in_tenant("editor", tenant="acme")

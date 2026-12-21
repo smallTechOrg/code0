@@ -16,7 +16,7 @@ from sqlalchemy import func, select, update
 from code0.builds import queue
 from code0.claude import limits
 from code0.db.engine import get_engine, session_scope
-from code0.db.models import Build, ClaudeStatus, QuestionCard
+from code0.db.models import Build, ClaudePoolStatus, QuestionCard
 from code0.intake import loop, routes, service
 from code0.intake.schema import QuestionsReply, parse_intake_reply
 
@@ -39,7 +39,7 @@ def test_usage_limit_marks_card_and_auto_resumes(new_build, scenario, fake_claud
     b = h.load(bid)
     assert b.status == "intake"  # intake waits; the build is never put in a slot state
     with session_scope() as s:
-        st = limits.read_status(s, b.tenant)
+        st = limits.read_pool_status(s, "owner")
     assert st["state"] == "limited"
     assert any(ev["kind"] == "note" and ev["title"].startswith("Claude is at its usage limit")
                for ev in h.evs(bid))
@@ -48,7 +48,7 @@ def test_usage_limit_marks_card_and_auto_resumes(new_build, scenario, fake_claud
     # Reset passes (status row's time + the card's resume time in the past) → retried by the loop.
     past = datetime.now(UTC) - timedelta(minutes=1)
     with session_scope() as s:
-        s.execute(update(ClaudeStatus).values(resets_at=past))
+        s.execute(update(ClaudePoolStatus).values(resets_at=past))
         s.execute(update(QuestionCard).where(QuestionCard.build_id == bid).values(deadline_at=past))
     shutil.copy(FIX / "e2e" / "round_1.json", d / "call_2.json")
     assert loop.tick() == [bid]
@@ -69,7 +69,7 @@ def test_limit_without_time_backs_off_doubling(new_build, scenario, fake_claude,
     assert timedelta(minutes=29) < first <= timedelta(minutes=31)
     past = datetime.now(UTC) - timedelta(minutes=1)
     with session_scope() as s:
-        s.execute(update(ClaudeStatus).values(resets_at=past))
+        s.execute(update(ClaudePoolStatus).values(resets_at=past))
         s.execute(update(QuestionCard).where(QuestionCard.build_id == bid).values(deadline_at=past))
     t1 = datetime.now(UTC)
     assert loop.tick() == [bid]
@@ -78,7 +78,7 @@ def test_limit_without_time_backs_off_doubling(new_build, scenario, fake_claude,
     second = c.deadline_at - t1 - timedelta(seconds=60)
     assert timedelta(minutes=59) < second <= timedelta(minutes=61)
     with session_scope() as s:
-        s.execute(update(ClaudeStatus).values(resets_at=past))
+        s.execute(update(ClaudePoolStatus).values(resets_at=past))
         s.execute(update(QuestionCard).where(QuestionCard.build_id == bid).values(deadline_at=past))
     shutil.copy(FIX / "e2e" / "round_1.json", d / "call_3.json")
     assert loop.tick() == [bid]
@@ -91,7 +91,7 @@ def test_tenant_already_limited_makes_no_call(new_build, scenario, fake_claude, 
     bid = new_build()
     resets = datetime.now(UTC) + timedelta(hours=2)
     with session_scope() as s:
-        limits.apply_signal(s, "smalltech", limits.LimitSignal("limit", 1, resets))
+        limits.apply_pool_signal(s, "owner", limits.LimitSignal("limit", 1, resets))
     assert service.run_round(bid) == "limited"
     assert fake_claude.calls() == []
     [c] = h.cards(bid)

@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from code0.claude.credentials import ClaudeCredentialProvider, OwnerLoginProvider
+from code0.claude.credentials import OwnerLoginProvider, TenantEnvProvider
 from code0.claude.onboarding import ensure_onboarded
 from code0.config import Settings, effective_answer_timeout_min, get_settings
 from code0.logging import get_logger
@@ -130,7 +130,7 @@ def _scrubbed(env: dict[str, str]) -> dict[str, str]:
 def child_env(tenant: str, settings: Settings | None = None,
               base: Mapping[str, str] | None = None,
               extra: Mapping[str, str] | None = None,
-              provider: ClaudeCredentialProvider | None = None, *,
+              provider: TenantEnvProvider | None = None, *,
               credential_env: Mapping[str, str] | None = None) -> dict[str, str]:
     """code0's env minus API-key vars, every ``CODE0_*`` var and code0's own Python env (``VIRTUAL_ENV``
     & co. and its venv ``bin`` on PATH), + credential env (e.g.

@@ -17,11 +17,12 @@ from pathlib import Path
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 from sqlalchemy import select
 
 from code0.builds import queue
 from code0.db.engine import session_scope
-from code0.db.models import Build, NotificationRow, QuestionCard, utcnow
+from code0.db.models import Build, NotificationRow, QuestionCard, TenantSettings, utcnow
 
 FIX = Path(__file__).resolve().parents[2] / "fixtures"
 AUD = "http://testserver"
@@ -152,6 +153,10 @@ def production(monkeypatch, google, fake_claude):
     monkeypatch.setenv("CODE0_DEMOS_SA_EMAIL", G.DEMOS_SA)
     monkeypatch.setenv("CODE0_SCHEDULER_SA_EMAIL", G.SCHEDULER_SA)
     monkeypatch.setenv("CODE0_NOTIFIER", "log")
+    # R2-D: production-shaped settings need an owner login (rule 1), and a team's own login is a pool
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "owner-token-" + "x" * 20)
+    monkeypatch.setenv("CODE0_CREDENTIALS_STORE", "db")
+    monkeypatch.setenv("CODE0_CREDENTIALS_KEY", Fernet.generate_key().decode())
     reset_settings()
 
 
@@ -193,6 +198,9 @@ def _seed(make_build, queued_build, scenario_ready: bool = True):
                        started_at=utcnow(), heartbeat_at=utcnow() - timedelta(seconds=5),
                        runner_ref="stub:dead")
     with session_scope() as s:
+        # R2-D: "other-team" has its own saved login, i.e. its own pool, so its dead build doesn't hold the
+        # owner pool's slot (it did hold "the first tenant's slot" before: one slot per tenant)
+        s.merge(TenantSettings(tenant="other-team", claude_token_set=True))
         s.add(NotificationRow(id=uuid.uuid4(), build_id=queued.id, event_seq=1, tenant="smalltech",
                               recipient_sub="s", kind="succeeded", status="pending",
                               next_attempt_at=utcnow() - timedelta(seconds=1)))

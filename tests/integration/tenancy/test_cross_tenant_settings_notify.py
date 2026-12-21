@@ -94,15 +94,16 @@ async def test_claude_status_is_the_session_tenants_only(client, world):
 
     service.save_token("beta", "sk-ant-oat01-BETA-" + "Lm5" * 10, None)    # a third tenant with a login
     limit = limits.LimitSignal(kind="limit", shape=1, resets_at=utcnow() + timedelta(hours=3))
-    with session_scope() as s:
-        for tenant in ("beta", A_TENANT):
-            limits.apply_signal(s, tenant, limit)
-    b = await client.get("/api/claude/status", headers=world.B.viewer.h)
-    assert b.status_code == 200 and b.json() == {"state": "ok", "resets_at": None, "message": ""}
+    with session_scope() as s:      # R2-D: the pool API — beta's own login pool and the shared owner pool
+        for pool in ("tenant:beta", "owner"):
+            limits.apply_pool_signal(s, pool, limit)
+    b = await client.get("/api/claude/status", headers=world.B.viewer.h)   # B has its own login (tenant:acme)
+    assert b.status_code == 200 and b.json() == {"state": "ok", "resets_at": None, "message": "",
+                                                 "login": "tenant", "shared": False}
     a = await client.get("/api/claude/status", headers=world.A.viewer.h)
     assert a.json()["state"] == "limited"
     with session_scope() as s:
-        limits.apply_signal(s, B_TENANT, limits.LimitSignal(kind="near_limit", shape=1))
+        limits.apply_pool_signal(s, "tenant:acme", limits.LimitSignal(kind="near_limit", shape=1))
     assert (await client.get("/api/claude/status", headers=world.B.viewer.h)).json()["state"] == "near_limit"
     assert (await client.get("/api/claude/status", headers=world.A.viewer.h)).json()["state"] == "limited"
 

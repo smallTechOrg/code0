@@ -1,16 +1,17 @@
-"""4C — ``TenantCredentialProvider`` resolution (spec/architecture.md → "Tenant Claude logins") and the
-token validation / ``require_claude_login`` gate."""
+"""4C / R2-D — the credential seam's gate behaviour and token validation.
+
+R2-D rewrote the per-tenant provider cases (``TenantCredentialProvider`` + ``require_claude_login`` are gone):
+their replacements are ``tests/unit/claude/test_pool_credentials.py`` (pool → env) and
+``tests/unit/claude/test_policy.py`` (``require_login``). What stays here: the ``env`` store's
+pass-through default, the gate through the policy, and the 503 on an unreadable store."""
 
 from __future__ import annotations
 
 import pytest
 from cryptography.fernet import Fernet
 
-from code0.claude.credentials import (
-    OwnerLoginProvider,
-    TenantCredentialProvider,
-    get_credential_provider,
-)
+from code0.claude.credentials import OwnerLoginProvider, get_credential_provider
+from code0.claude.policy import NO_LOGIN_MESSAGE, require_login
 from code0.errors import AppError
 from code0.tenants import service
 from code0.tenants.store import CredentialKeyError, get_store
@@ -19,65 +20,26 @@ SENTINEL = "sk-ant-oat01-SENTINEL" + "Zq7" * 12
 OWNER = "sk-ant-oat01-OWNER" + "Ow9" * 12
 
 
-@pytest.fixture
-def db_store(use_store):
-    use_store("db", CODE0_CREDENTIALS_KEY=Fernet.generate_key().decode())
-    return get_store()
-
-
-def test_env_store_keeps_the_phase_1_to_3_owner_login(use_store, monkeypatch):
+def test_env_store_keeps_the_phase_1_to_3_owner_login(use_store):
     use_store("env", CLAUDE_CODE_OAUTH_TOKEN=OWNER)
-    p = get_credential_provider()
-    assert isinstance(p, OwnerLoginProvider)
-    assert p.env_for("acme") == {"CLAUDE_CODE_OAUTH_TOKEN": OWNER} and p.source("acme") == "owner"
-    service.require_claude_login("acme")                     # never refuses with the env store
+    assert OwnerLoginProvider().env_for("acme") == {"CLAUDE_CODE_OAUTH_TOKEN": OWNER}
+    assert get_credential_provider().env_for_pool("owner") == {"CLAUDE_CODE_OAUTH_TOKEN": OWNER}
+    assert require_login("acme", "build").pool == "owner"      # the env store never refuses a fallback team
 
 
-def test_tenant_token_wins_over_the_owner(db_store, use_store):
-    use_store("db", CLAUDE_CODE_OAUTH_TOKEN=OWNER)
-    store = get_store()
-    store.put("smalltech", SENTINEL)
-    p = get_credential_provider()
-    assert isinstance(p, TenantCredentialProvider)
-    assert p.env_for("smalltech") == {"CLAUDE_CODE_OAUTH_TOKEN": SENTINEL}
-    assert p.source("smalltech") == "tenant"
-    assert SENTINEL not in repr(p)
+def test_a_team_without_its_own_login_is_no_longer_refused(use_store):
+    use_store("db", CODE0_CREDENTIALS_KEY=Fernet.generate_key().decode(), CLAUDE_CODE_OAUTH_TOKEN=OWNER)
+    d = require_login("acme", "build")                          # R2-D: was a 409 before the owner fallback
+    assert (d.source, d.pool, d.shared) == ("owner", "owner", True)
 
 
-def test_home_tenant_without_its_own_token_falls_back_to_the_owner(use_store):
-    use_store("db", CODE0_CREDENTIALS_KEY=Fernet.generate_key().decode(),
-              CLAUDE_CODE_OAUTH_TOKEN=OWNER)
-    p = get_credential_provider()
-    assert p.source("smalltech") == "owner"
-    assert p.env_for("smalltech") == {"CLAUDE_CODE_OAUTH_TOKEN": OWNER}
-    assert service.require_claude_login("smalltech") == "owner"
-
-
-def test_local_dev_home_tenant_with_no_token_anywhere_uses_the_logged_in_cli(db_store, settings):
-    from code0.config import get_settings
-
-    assert get_settings().claude_code_oauth_token is None
-    p = get_credential_provider()
-    assert p.source("smalltech") == "owner" and p.env_for("smalltech") == {}
-    assert service.require_claude_login("smalltech") == "owner"
-
-
-def test_other_tenant_without_a_token_has_none_and_is_refused(db_store):
-    p = get_credential_provider()
-    assert p.source("acme") == "none" and p.env_for("acme") == {}
+def test_no_owner_login_in_production_is_the_409_sentence(use_store, monkeypatch):
+    use_store("db", CODE0_CREDENTIALS_KEY=Fernet.generate_key().decode(), CODE0_ENV="production",
+              CODE0_SESSION_SECRET="p" * 40, CODE0_DEMOS_URL="https://demos.example.test")
     with pytest.raises(AppError) as e:
-        service.require_claude_login("acme")
-    assert e.value.status == 409 and e.value.code == "conflict"
-    assert e.value.message == service.NO_LOGIN_MESSAGE
+        require_login("acme", "build")
+    assert e.value.status == 409 and e.value.message == NO_LOGIN_MESSAGE
     assert e.value.message.startswith("No Claude login for this team yet")
-    db_store.put("acme", SENTINEL)
-    assert service.require_claude_login("acme") == "tenant"
-
-
-def test_home_tenant_follows_code0_zer0_tenant(use_store):
-    use_store("db", CODE0_CREDENTIALS_KEY=Fernet.generate_key().decode(), CODE0_ZER0_TENANT="acme")
-    p = get_credential_provider()
-    assert p.source("acme") == "owner" and p.source("smalltech") == "none"
 
 
 def test_store_failure_is_a_503_not_a_leak(use_store):
@@ -85,10 +47,7 @@ def test_store_failure_is_a_503_not_a_leak(use_store):
     get_store().put("acme", SENTINEL)
     use_store("db", CODE0_CREDENTIALS_KEY=Fernet.generate_key().decode())
     with pytest.raises(CredentialKeyError):
-        get_credential_provider().env_for("acme")
-    with pytest.raises(AppError) as e:
-        service.require_claude_login("acme")
-    assert e.value.status == 503 and "credentials key" in e.value.message
+        get_credential_provider().env_for_pool("tenant:acme")
 
 
 @pytest.mark.parametrize("raw,ok", [

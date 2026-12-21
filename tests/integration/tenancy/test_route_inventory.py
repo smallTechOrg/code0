@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi.routing import APIRoute
+from starlette.routing import Mount
 
 from code0.zer0.tools import TOOL_SPECS
 
@@ -19,8 +20,8 @@ def walk(routes, prefix: str = ""):
             yield r, prefix
         elif hasattr(r, "original_router"):                     # an included router
             yield from walk(r.original_router.routes, prefix + r.include_context.prefix)
-        elif hasattr(r, "routes"):
-            yield from walk(r.routes, prefix)
+        elif hasattr(r, "routes"):                              # a Mount: its own path prefix counts
+            yield from walk(r.routes, prefix + (r.path if isinstance(r, Mount) else ""))
 
 
 def app_routes(app) -> set[str]:
@@ -61,3 +62,17 @@ def test_no_tenant_data_needs_a_reason_and_is_only_for_blob_tick_demos(matrix):
                       "POST /internal/tick", "GET /internal/demos/{build_id}"}
     for key in marked:
         assert len(matrix[key].no_tenant_data.strip()) >= 20, key   # a real reason, not a stub
+
+
+def test_the_walk_includes_a_mounts_own_path_prefix():
+    from fastapi import APIRouter, FastAPI
+
+    inner = APIRouter()
+
+    @inner.get("/ping")
+    def ping():
+        return {}
+
+    app = FastAPI()
+    app.router.routes.append(Mount("/api/sub", routes=inner.routes))
+    assert app_routes(app) == {"GET /api/sub/ping"}

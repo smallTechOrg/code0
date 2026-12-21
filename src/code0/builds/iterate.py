@@ -4,7 +4,7 @@
 ``POST /api/builds/{id}/iterate {request}`` (editor) → 201 ``BuildDetail`` of the **new** revision,
 status ``queued`` (no intake: the change request is final). ``create_revision`` holds the rules:
 
-- the tenant has a Claude login (``tenants.service.require_claude_login``; 409 before any write);
+- the tenant has a Claude login (``claude.policy.require_login``; 409 before any write and before the row lock);
 - the parent is terminal (``succeeded``/``failed``/``cancelled``) — 409 otherwise;
 - only the lineage's latest revision ("Iterate on the latest revision: <id>") — 409;
 - one non-terminal revision per lineage ("Another revision of this build is still running: <id>") — 409;
@@ -43,6 +43,7 @@ from code0 import events
 from code0.auth import scope
 from code0.auth.routes import require_editor
 from code0.auth.sessions import CurrentUser
+from code0.claude.policy import require_login
 from code0.config import get_settings
 from code0.db.engine import session_scope
 from code0.db.models import (
@@ -131,9 +132,6 @@ def create_revision(session: Session, parent: Build, user: User | CurrentUser, r
                     storage: Storage, *, origin: str = Origin.web.value) -> Build:
     """Create the next revision of ``parent``'s lineage (see module doc). ``parent`` should be locked
     by the caller; ``request`` is validated/cleaned here again (idempotent). Raises ``AppError``."""
-    from code0.tenants.service import require_claude_login
-
-    require_claude_login(parent.tenant)
     request = validate_request(request)
     root = parent.root_build_id or parent.id
     _lock_lineage(session, root)
@@ -201,14 +199,13 @@ def create_revision(session: Session, parent: Build, user: User | CurrentUser, r
 
 @router.post("/api/builds/{build_id}/iterate")
 def iterate_build(build_id: str, body: IterateBody, user: CurrentUser = Depends(require_editor)):
-    from code0.tenants.service import require_claude_login
-
     from .routes import detail_dict
 
     request = validate_request(body.request)     # 422 before any lock or storage call
     with session_scope() as s:
-        parent = scope.load_build(s, user.tenant, build_id, for_update=True)   # R2: 404 first
-        require_claude_login(user.tenant)        # 409 before any write
+        scope.load_build(s, user.tenant, build_id)                # R2: 404 first, no lock yet
+        require_login(user.tenant, "iterate")    # 409 before any write (no row lock held meanwhile)
+        parent = scope.load_build(s, user.tenant, build_id, for_update=True)
         storage = get_storage()
         child = create_revision(s, parent, user, request, storage)
         s.flush()

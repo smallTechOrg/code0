@@ -126,6 +126,8 @@ def _set_status(session: Session, build: Build, status: BuildStatus | str, title
     status = BuildStatus(status)
     old = build.status
     build.status = status.value
+    if status == BuildStatus.queued:
+        build.claude_pool = None   # R2-D: the next dispatch picks the pool again
     build.updated_at = utcnow()
     return events.append(session, build.id, EventKind.status, title or STATUS_TITLES[status],
                          {"status": status.value, "from": old, **detail})
@@ -199,18 +201,36 @@ def create_build(session: Session, user: Any, idea: str, scope: str = Scope.phas
     return build
 
 
-def queue_positions(session: Session, tenant: str) -> dict[str, int]:
-    ids = session.execute(
-        select(Build.id).where(Build.tenant == tenant, Build.status == BuildStatus.queued.value)
-        .order_by(Build.queued_at, Build.created_at, Build.id)
-    ).scalars().all()
-    return {bid: i for i, bid in enumerate(ids, start=1)}
+def _queued_in_pool(session: Session, pool: str, *extra: Any) -> list[Any]:
+    """Queued builds ``(id, tenant)`` in FIFO order whose tenant's NEW work runs on ``pool``."""
+    from code0.claude.policy import get_policy
+
+    rows = session.execute(
+        select(Build.id, Build.tenant).where(Build.status == BuildStatus.queued.value, *extra)
+        .order_by(Build.queued_at, Build.created_at, Build.id)).all()
+    if not rows:
+        return []
+    mapping = get_policy().pools(session, {t for _, t in rows})
+    return [r for r in rows if mapping.get(r.tenant) == pool]
+
+
+def queue_positions(session: Session, pool: str) -> dict[str, int]:
+    """1-based place of each queued build among the queued builds of its login pool (R2-D: on the shared
+    owner pool that includes other teams' builds — a number only)."""
+    return {r.id: i for i, r in enumerate(_queued_in_pool(session, pool), start=1)}
+
+
+def build_pool(session: Session, build: Build) -> str:
+    """The pool a NEW start of this build's tenant runs on (``policy.pools``)."""
+    from code0.claude.policy import get_policy
+
+    return get_policy().pools(session, {build.tenant})[build.tenant]
 
 
 def queue_position(session: Session, build: Build) -> int | None:
     if build.status != BuildStatus.queued:
         return None
-    return queue_positions(session, build.tenant).get(build.id)
+    return queue_positions(session, build_pool(session, build)).get(build.id)
 
 
 def enqueue(session: Session, build_id: str) -> int:
@@ -222,17 +242,16 @@ def enqueue(session: Session, build_id: str) -> int:
         raise AppError("conflict", "Only a build in intake can be queued.",
                        detail={"status": build.status})
     now = utcnow()
-    # 1-based position among the tenant's queued builds once this one joins (queue_positions' order)
-    ahead = session.execute(
-        select(func.count()).select_from(Build).where(
-            Build.tenant == build.tenant, Build.status == BuildStatus.queued.value, Build.id != build.id,
-            tuple_(Build.queued_at, Build.created_at, Build.id) < tuple_(now, build.created_at, build.id))
-    ).scalar_one()
-    position = int(ahead) + 1
+    # 1-based position among the queued builds of its login pool once this one joins (queue_positions' order)
+    ahead = _queued_in_pool(
+        session, build_pool(session, build), Build.id != build.id,
+        tuple_(Build.queued_at, Build.created_at, Build.id) < tuple_(now, build.created_at, build.id))
+    position = len(ahead) + 1
     build.queued_at = now
     build.stage = Stage.queued.value
     transition(session, build, BuildStatus.queued, title=f"Queued (#{position})", position=position)
-    log.info("dispatch", extra={"build_id": build_id, "action": "queued", "position": position})
+    log.info("dispatch", extra={"build_id": build_id, "action": "queued", "position": position,
+                                "pool": build_pool(session, build)})
     return position
 
 

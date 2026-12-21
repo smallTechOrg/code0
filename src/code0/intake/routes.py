@@ -5,9 +5,9 @@
   ``answer_timeout_min``; ``intake.service.apply_create_options``) and runs every callable in
   ``code0.builds.queue.ON_BUILD_CREATED`` on the intake executor (no ``BackgroundTasks``). ``start(app)`` registers
   ``on_build_created`` there (and ``stop`` removes it), so the live app asks round 1 (or, for
-  "Just build it", the brief) right after the build is created. Phase 4 (4C): a tenant without a
-  Claude login gets 409 ``conflict`` "No Claude login for this team yet…" before any row is written
-  (``code0.tenants.service.require_claude_login``).
+  "Just build it", the brief) right after the build is created. Round 2 R2: when the Claude login policy
+  refuses (no owner login at all, or a policy refusal) it answers 409 ``conflict`` before any row is written
+  (``code0.claude.policy.require_login``).
 - ``POST /api/builds/{id}/intake/retry`` (editor) re-runs the round whose card is in ``error`` → 202.
 - Answers to intake cards go through 1D's public answer endpoint; the intake loop (``loop.py``,
   started here) notices them and runs the next round.
@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from code0.auth import scope
 from code0.auth.routes import require_editor
 from code0.auth.sessions import CurrentUser
+from code0.claude import policy
 from code0.config import get_settings
 from code0.builds import queue
 from code0.builds import routes as builds_routes
@@ -78,7 +79,7 @@ class CreateBody(BaseModel):
 
 @router.post("/api/builds", status_code=201)
 def create_build(body: CreateBody, user: CurrentUser = Depends(require_editor)):
-    service.require_claude_login(user.tenant)   # 4C: 409 before anything is stored
+    policy.require_login(user.tenant, "build")   # 409 before anything is stored
     with session_scope() as s:
         build = queue.create_build(s, user, body.idea, Scope(body.scope).value, body.skip_intake)
         service.apply_create_options(s, build, user.user_id, notify=body.notify,

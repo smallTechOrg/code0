@@ -8,7 +8,7 @@
   streamable HTTP to the ASGI app through ``httpx2.ASGITransport``, as Zer0's ``McpClient`` does:
   ``await zer0.call(tool, args, identity=<token>)`` → ``CallToolResult``. Each call carries the bearer
   and the given ``X-Zer0-Identity`` (omitted when ``identity=None``);
-- ``no_claude_login`` — makes every tenant read as having no Claude login (source ``none``).
+- ``no_claude_login`` — installs a policy under which every tenant has no Claude login (source ``none``).
 """
 
 from __future__ import annotations
@@ -125,17 +125,20 @@ def zer0(mcp_app) -> Zer0:
 
 
 @pytest.fixture
-def no_claude_login(monkeypatch):
-    from code0.tenants import service
+def no_claude_login():
+    """R2-D: a policy under which no tenant has a usable login (source ``none``)."""
+    from code0.claude import policy
 
     class NoLogin:
-        def source(self, tenant):
-            return "none"
+        name = "no_login"
 
-        def env_for(self, tenant):
-            return {}
+        def decide(self, tenant, kind, *, session=None):
+            return policy.LoginDecision(tenant, "none", None, False, False, policy.NO_LOGIN_MESSAGE)
 
-    monkeypatch.setattr(service, "get_credential_provider", lambda settings=None: NoLogin())
+        def pools(self, session, tenants):
+            return {t: "owner" for t in tenants}
+
+    policy.set_policy(NoLogin())
 
 
 @pytest.fixture

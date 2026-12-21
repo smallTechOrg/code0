@@ -285,7 +285,7 @@ def test_retry_cap_is_max_retries(make_build, settings):
     assert r.status == "failed" and r.retry_count == 3 and r.failure_kind == "crashed"
 
 
-def test_retry_goes_to_the_back_of_the_tenant_queue(make_build):
+def test_retry_goes_to_the_back_of_the_pool_queue(make_build):
     first = make_build(status="intake")
     second = make_build(status="intake")
     with session_scope() as s:
@@ -294,7 +294,7 @@ def test_retry_goes_to_the_back_of_the_tenant_queue(make_build):
     b = _failed(make_build)  # its original queued_at is older than both
     _retry(b.id)
     with session_scope() as s:
-        positions = queue.queue_positions(s, "smalltech")
+        positions = queue.queue_positions(s, "owner")
     assert positions == {first.id: 1, second.id: 2, b.id: 3}
 
 

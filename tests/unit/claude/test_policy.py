@@ -131,6 +131,29 @@ def test_production_without_an_owner_login_refuses_everyone(production, spy):
     assert spy.calls == []
 
 
+def test_check_on_a_fallback_team_with_no_owner_login_is_none_not_shared(production, spy):
+    d = decide("acme", "check")
+    assert (d.source, d.pool, d.shared, d.allowed, d.reason) == ("none", None, False, False,
+                                                                  NO_LOGIN_MESSAGE)
+    with pytest.raises(AppError) as e:
+        require_login("acme", "check")
+    assert e.value.message == NO_LOGIN_MESSAGE and e.value.detail == {"reason": "no_claude_login"}
+    flag("smalltech")                             # an owner login exists again: the shared refusal returns
+    d = decide("acme", "check")
+    assert d.allowed is False and d.reason == CHECK_SHARED and d.source == "owner" and d.shared
+    assert spy.calls == []
+
+
+def test_production_env_store_with_the_owner_flag_set_is_still_none(production, monkeypatch, spy):
+    monkeypatch.setenv("CODE0_CREDENTIALS_STORE", "env")
+    reset_settings()
+    flag("smalltech")                             # rule 1: the flag counts only when the store is not env
+    for tenant, kind in (("smalltech", "build"), ("acme", "build"), ("acme", "check")):
+        d = decide(tenant, kind)
+        assert (d.source, d.pool, d.allowed, d.reason) == ("none", None, False, NO_LOGIN_MESSAGE)
+    assert spy.calls == []
+
+
 def test_production_with_the_owner_flag_allows_fallback(production, spy):
     flag("smalltech")
     assert decide("smalltech").allowed

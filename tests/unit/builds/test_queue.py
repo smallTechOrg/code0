@@ -13,7 +13,7 @@ from code0.builds import queue
 from code0.claude import limits
 from code0.config import reset_settings
 from code0.db.engine import session_scope
-from code0.db.models import Build, ClaudeStatus, Event, QuestionCard, utcnow
+from code0.db.models import Build, ClaudePoolStatus, Event, QuestionCard, utcnow
 from code0.errors import AppError
 
 
@@ -174,22 +174,33 @@ def test_two_dispatchers_racing_on_one_tenant_start_only_one_build(queued):
     assert statuses == ["running", "queued", "queued"]
 
 
-def test_tenants_have_independent_slots(queued, dispatcher):
+def test_login_pools_have_independent_slots(queued, dispatcher, monkeypatch):
+    """R2-D (was ``test_tenants_have_independent_slots``): the slot is per Claude login pool — a tenant with
+    its own login runs next to the owner pool; a tenant without one shares the owner pool's slot."""
+    from code0.db.models import TenantSettings
+
+    monkeypatch.setenv("CODE0_CREDENTIALS_STORE", "db")
+    reset_settings()
+    with session_scope() as s:
+        s.add(TenantSettings(tenant="othertenant", claude_token_set=True))
     a = queued(tenant="smalltech")
     b = queued(tenant="othertenant")
+    c = queued(tenant="fallbackteam")
     assert sorted(dispatcher.tick()) == sorted([a.id, b.id])
+    assert (load(a.id).claude_pool, load(b.id).claude_pool) == ("owner", "tenant:othertenant")
+    assert load(c.id).status == "queued"            # the fallback team waits behind the owner slot
 
 
 def test_limited_tenant_holds_dispatch_until_reset(queued, dispatcher):
     b = queued()
     with session_scope() as s:
-        limits.apply_signal(s, "smalltech", limits.LimitSignal("limit", 1, utcnow() + timedelta(hours=1)))
+        limits.apply_pool_signal(s, "owner", limits.LimitSignal("limit", 1, utcnow() + timedelta(hours=1)))
     assert dispatcher.tick() == []
     with session_scope() as s:
-        s.get(ClaudeStatus, "smalltech").resets_at = utcnow() - timedelta(seconds=1)
+        s.get(ClaudePoolStatus, "owner").resets_at = utcnow() - timedelta(seconds=1)
     assert dispatcher.tick() == [b.id]
     with session_scope() as s:  # the expired limit was persisted back to ok
-        row = s.get(ClaudeStatus, "smalltech")
+        row = s.get(ClaudePoolStatus, "owner")
         assert (row.state, row.resets_at, row.message) == ("ok", None, "")
 
 
@@ -239,7 +250,12 @@ def test_dead_worker_fails_interrupted(queued, dispatcher, runner):
 def test_active_time_cap_fails_timeout_but_paused_time_does_not_count(queued, dispatcher, runner,
                                                                       monkeypatch):
     monkeypatch.setenv("CODE0_BUILD_MAX_HOURS", "1")
+    monkeypatch.setenv("CODE0_CREDENTIALS_STORE", "db")     # R2-D: t2 has its own login = its own slot
     reset_settings()
+    from code0.db.models import TenantSettings
+
+    with session_scope() as s:
+        s.add(TenantSettings(tenant="t2", claude_token_set=True))
     paused_b, busy_b = queued(), queued(tenant="t2")
     dispatcher.tick()
     with session_scope() as s:

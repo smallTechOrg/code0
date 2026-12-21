@@ -38,7 +38,8 @@ from code0.timefmt import iso
 from code0.auth import scope
 from code0.auth.routes import require_editor, require_viewer
 from code0.auth.sessions import CurrentUser
-from code0.claude import limits
+from code0.claude import limits, policy
+from code0.claude.policy import get_policy
 from code0.config import Settings, effective_answer_timeout_min, get_settings
 from code0.db.engine import session_scope
 from code0.db.models import (
@@ -279,7 +280,7 @@ def list_builds(status: str | None = None, limit: int = Query(50, ge=1, le=200),
         pending = set(s.execute(select(QuestionCard.build_id).where(
             QuestionCard.build_id.in_(ids), QuestionCard.status == CardStatus.pending.value)
         ).scalars()) if ids else set()
-        positions = queue.queue_positions(s, user.tenant)
+        positions = queue.queue_positions(s, get_policy().pools(s, {user.tenant})[user.tenant])
         # 5H (M7): one events query for every partial-eligible row (not one per row)
         gated = partial.gated_commits(s, [b.id for b, _ in rows if partial.partial_eligible(b)])
         return {"builds": [summary_dict(b, u, positions.get(b.id), b.id in pending,
@@ -340,7 +341,12 @@ def cancel(build_id: str, user: CurrentUser = Depends(require_editor)):
 @router.get("/api/claude/status")
 def claude_status(user: CurrentUser = Depends(require_viewer)):
     with session_scope() as s:
-        status = limits.read_status(s, user.tenant)
+        summary = policy.describe(user.tenant, session=s)
+        if summary.source == "none":
+            return {"state": "ok", "resets_at": None, "message": "", "login": "none", "shared": False}
+        pool = get_policy().pools(s, {user.tenant})[user.tenant]
+        status = limits.read_pool_status(s, pool)
+    status["login"], status["shared"] = summary.source, summary.shared
     if status.get("resets_at"):
         status["resets_at"] = iso(datetime.fromisoformat(status["resets_at"]))
     return status
@@ -419,8 +425,7 @@ def _still_authorized(user: CurrentUser, build_id: str) -> bool:
         ws = s.get(WebSession, user.session_hash)
         if ws is None or ws.expires_at <= utcnow() or ROLE_ORDER[Role(ws.role)] < ROLE_ORDER[Role.viewer]:
             return False
-        build = s.get(Build, build_id)
-        return build is not None and build.tenant == user.tenant
+        return scope.tenant_build_or_none(s, user.tenant, build_id) is not None
 
 
 async def event_stream(build_id: str, start_seq: int, request: Request | None = None,

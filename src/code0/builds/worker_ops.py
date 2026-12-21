@@ -2,7 +2,7 @@
 worker's whole interface", spec/agent.md §4.9).
 
 Everything the build worker used to do in SQL — mint its token, load its build, append highlights,
-save its session id, update the tenant's Claude status, pause/resume, succeed/fail/cancel, heartbeat,
+save its session id, update the pool's Claude status, pause/resume, succeed/fail/cancel, heartbeat,
 read its own state — now happens here, in the service, behind ``builds/internal_routes.py``. The rules
 are the Phase 1–3 worker's, unchanged in effect.
 
@@ -11,12 +11,12 @@ passed in is already locked (``lifecycle.lock_build``) by the route for writes.
 
 **Claim (one-time code → bridge token).** ``issue_claim(build)`` at dispatch stores only the SHA-256
 of a fresh 32-byte code (+ 15-min expiry). ``claim(s, build_id, code, execution)`` is valid only while
-the build holds its tenant slot, the code matches and is unexpired, and ``runner_ref`` is unset or names
+the build holds its pool's slot, the code matches and is unexpired, and ``runner_ref`` is unset or names
 ``execution`` (the 2B ``worker/token.py`` guard, now server-side). It mints the bridge token (hash
 stored), clears the claim (single use), clears ``retry_pending`` (returned as ``build.retry``) and
-returns the build, the Claude env (``ClaudeCredentialProvider.env_for(tenant)`` — the only way Claude
+returns the build, the Claude env (``ClaudeCredentialProvider.env_for_pool(build.claude_pool)``` — the only way Claude
 credentials reach a worker) and the config. Anything else → ``ClaimRefused`` (the route answers 403
-without saying which check failed). A tenant with no Claude login (source ``none``) is refused too,
+without saying which check failed). A pool whose login is gone (``NoClaudeLogin``) is refused too,
 after the build is failed (``auth``) and committed — the one place here that commits itself; a
 credential store that can't be read → 503 (rolled back, the claim stays redeemable).
 """
@@ -147,6 +147,8 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
                                                    else None})
         raise ClaimRefused(reason)
     claude_env = _claude_env_or_refuse(s, build, execution)
+    if build.claude_pool is None:
+        build.claude_pool = build_pool(s, build)   # a pre-R2 holder: later reports go to the same pool
     token = new_token()
     build.bridge_token_hash = lifecycle.hash_token(token)
     clear_claim(build)
@@ -183,37 +185,47 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
     return payload
 
 
-NO_LOGIN_FAILURE = ("This team has no Claude login, so the build couldn't start. A code0 admin can add "
-                    "one in Settings; then retry the build.")
+from code0.tenancy import OWNER_POOL  # noqa: E402
+
+SHARED_RESET_AHEAD = timedelta(hours=5)   # a shared-pool report can mark the owner pool limited ≤ 5 h
+
+
+def build_pool(s: Session, build: Build) -> str:
+    """The login pool the build runs on: the one the dispatcher recorded, else (a pre-R2 build) the pool
+    its tenant maps to now."""
+    if build.claude_pool:
+        return build.claude_pool
+    from code0.claude.policy import get_policy
+
+    return get_policy().pools(s, {build.tenant})[build.tenant]
 
 
 def _claude_env_or_refuse(s: Session, build: Build, execution: str) -> dict[str, str]:
-    """The tenant's Claude credential env for the claim (4C audit follow-up).
+    """The Claude credential env of the build's pool for the claim (spec/architecture.md → "Credentials").
 
-    - A tenant without a login (source ``none`` — exactly what ``tenants.service.require_claude_login``
-      refuses; the home tenant's owner fallback is a login) never gets ``{}`` handed to a worker,
-      which locally would fall through to the developer's own logged-in CLI: the build is failed
-      (``auth``, plain reason) and **committed here**, then the claim is refused (403; the worker exits
-      without touching the build).
+    - The pool's login is gone (``NoClaudeLogin`` — e.g. the team removed its saved login between dispatch
+      and claim) never hands ``{}`` to a worker, which locally would fall through to the developer's own
+      logged-in CLI: the build is failed (``auth``, the plain reason) and **committed here**, then the
+      claim is refused (403; the worker exits without touching the build).
     - The credential store can't be read (``CredentialStoreError``) → 503 ``unavailable``; the
       transaction rolls back, so the claim stays unused and the worker's retrying client can try again.
     """
-    from code0.claude.credentials import get_credential_provider
+    from code0.claude.credentials import NoClaudeLogin, get_credential_provider
     from code0.tenants.store import CredentialStoreError
 
+    pool = build_pool(s, build)
     try:
-        provider = get_credential_provider()
-        if provider.source(build.tenant) == "none":
-            lifecycle.finish(s, build, BuildStatus.failed, failure_kind=FailureKind.auth,
-                             reason=NO_LOGIN_FAILURE)
-            s.commit()
-            log.warning("worker_claim_refused", extra={"build_id": build.id, "reason": "no_claude_login",
-                                                       "tenant": build.tenant, "execution": execution})
-            raise ClaimRefused("no_claude_login")
-        return dict(provider.env_for(build.tenant))
+        return dict(get_credential_provider().env_for_pool(pool))
+    except NoClaudeLogin as e:
+        lifecycle.finish(s, build, BuildStatus.failed, failure_kind=FailureKind.auth, reason=e.reason)
+        s.commit()
+        log.warning("worker_claim_refused", extra={"build_id": build.id, "reason": "no_claude_login",
+                                                   "tenant": build.tenant, "pool": pool,
+                                                   "execution": execution})
+        raise ClaimRefused("no_claude_login") from None
     except CredentialStoreError as e:
         log.error("worker_claim_store_error", extra={"build_id": build.id, "tenant": build.tenant,
-                                                     "reason": e.code})
+                                                     "pool": pool, "reason": e.code})
         raise AppError("unavailable", "code0 couldn't read this team's Claude login. Try again shortly.",
                        status=503, detail={"reason": e.code}) from None
 
@@ -349,8 +361,26 @@ def clamp_reset(value: datetime | None, now: datetime | None = None) -> datetime
     return min(max(value, now), now + MAX_RESET_AHEAD)
 
 
+def pool_reset(s: Session, build: Build, resets_at: datetime | None, now: datetime,
+               kind: str = "limit") -> datetime | None:
+    """The ``resets_at`` written to the **pool row** for a worker's report. On the shared owner pool a
+    report from another tenant's build is clamped to ``[now, now + SHARED_RESET_AHEAD]`` (logged
+    ``limit_clamped_shared``); everything else keeps today's rules."""
+    pool = build_pool(s, build)
+    if pool != OWNER_POOL or build.tenant == get_settings().owner_tenant:
+        return resets_at
+    ceiling = now + SHARED_RESET_AHEAD
+    if resets_at is None:
+        return ceiling if kind == "limit" else None
+    if resets_at > ceiling:
+        log.info("limit_clamped_shared", extra={"build_id": build.id, "tenant": build.tenant,
+                                                "pool": pool})
+        return ceiling
+    return resets_at
+
+
 def claude_status(s: Session, build: Build, payload: Any) -> None:
-    """``limits.apply_signal`` for the **build's** tenant (the worker cannot name a tenant).
+    """``limits.apply_pool_signal`` for the **build's** pool (the worker cannot name a pool or tenant).
 
     ``resets_at`` is clamped to ``[now, now + MAX_RESET_AHEAD]``; a ``limited`` report without one
     gets ``now + limits.FALLBACK_MAX`` — a worker can never mark its tenant limited with no end."""
@@ -362,10 +392,11 @@ def claude_status(s: Session, build: Build, payload: Any) -> None:
         resets_at = now + limits.FALLBACK_MAX
     sig = limits.LimitSignal("limit" if payload["state"] == "limited" else "near_limit",
                              int(payload.get("shape") or 0),
-                             resets_at,
+                             pool_reset(s, build, resets_at, now,
+                                        "limit" if payload["state"] == "limited" else "near_limit"),
                              _str(payload.get("rate_limit_type"), 60) or None,
                              _str(payload.get("message"), 300))
-    limits.apply_signal(s, build.tenant, sig, get_settings().tz)
+    limits.apply_pool_signal(s, build_pool(s, build), sig, get_settings().tz, tenant=build.tenant)
 
 
 def _str(value: Any, limit: int) -> str:
@@ -420,15 +451,23 @@ def _pause(s: Session, build: Build, payload: dict[str, Any]) -> dict[str, Any]:
     if budget <= 0:
         return _refused(build, paused_budget_s=0)
     settings = get_settings()
+    if build_pool(s, build) == OWNER_POOL and build.tenant != settings.owner_tenant:
+        ceiling = now + SHARED_RESET_AHEAD     # a fallback team never parks on the shared slot for days
+        if paused_until > ceiling:
+            paused_until = ceiling
+            log.info("paused_until_clamped_shared", extra={"build_id": build.id, "tenant": build.tenant,
+                                                           "pool": OWNER_POOL})
     build.paused_until = paused_until
     lifecycle.transition(s, build, BuildStatus.paused, resets_at=resets_at.isoformat())
     events.append(s, build.id, EventKind.paused,
                   PAUSE_TITLE.format(label=resume_label(paused_until, settings.tz)),
                   {"resets_at": resets_at.isoformat(), "paused_until": paused_until.isoformat(),
                    "shape": shape, "rate_limit_type": rate_limit_type})
-    limits.apply_signal(s, build.tenant, limits.LimitSignal("limit", shape, resets_at, rate_limit_type,
-                                                            _str(payload.get("message"), 300)),
-                        settings.tz)
+    limits.apply_pool_signal(
+        s, build_pool(s, build),
+        limits.LimitSignal("limit", shape, pool_reset(s, build, resets_at, now), rate_limit_type,
+                           _str(payload.get("message"), 300)),
+        settings.tz, tenant=build.tenant)
     return {"applied": True, "status": build.status, "paused_budget_s": int(budget), "exit": True}
 
 

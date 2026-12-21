@@ -23,7 +23,7 @@ is in flight, so correctness no longer depends on them:
 runs only while a request reaches this revision, which Cloud Run does only for serving revisions.
 ``dispatch_soon()`` is the nudge without its spacing, called when an intake round queues a build.
 
-Safe to run concurrently with itself and with the in-process loops: dispatch serialises per tenant with
+Safe to run concurrently with itself and with the in-process loops: dispatch serialises per Claude login pool with
 a Postgres advisory lock and re-checks the slot under it; card expiry and idle cancel re-check under the
 build's row lock; intake rounds are single-flight (``intake.loop.submit`` + ``service.round_guard``); the
 outbox claims rows with a lease (``FOR UPDATE SKIP LOCKED``); pruning is an idempotent ``DELETE``. The

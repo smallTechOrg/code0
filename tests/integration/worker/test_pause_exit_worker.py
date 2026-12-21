@@ -83,7 +83,7 @@ def test_limit_parks_the_build_and_a_tick_resumes_it_with_the_uncommitted_work(
     from code0.builds import queue, tick
     from code0.builds.runner import LocalRunner, get_runner
     from code0.db.engine import session_scope
-    from code0.db.models import Build, ClaudeStatus, utcnow
+    from code0.db.models import Build, ClaudePoolStatus, utcnow
     from code0.storage import get_storage
     from code0.worker import claude_session
     from code0.worker.workspace import workspace_dir
@@ -137,7 +137,7 @@ def test_limit_parks_the_build_and_a_tick_resumes_it_with_the_uncommitted_work(
         past = utcnow() - timedelta(seconds=1)
         with session_scope() as s:
             s.execute(update(Build).where(Build.id == b.id).values(paused_until=past))
-            s.execute(update(ClaudeStatus).where(ClaudeStatus.tenant == b.tenant)
+            s.execute(update(ClaudePoolStatus).where(ClaudePoolStatus.pool == "owner")
                       .values(resets_at=past))
         assert tick.run_tick(budget_s=5, wait_intake=False).dispatched == 1
         second_ref = h.wait_for(lambda: h.build_row(b.id).runner_ref, timeout=10)

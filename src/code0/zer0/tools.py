@@ -9,7 +9,7 @@ a tool result with ``isError: true`` and one plain sentence — never a JSON-RPC
 - ``get_build`` (viewer, read-only) — a build of the identity's tenant; anything else "No such build".
 - ``start_build`` (editor; Zer0 asks the person to confirm since it is not read-only) — refused for
   ``linked: false`` identities, below editor, a replayed ``jti`` (remembered 10 min) and a tenant
-  without a Claude login (``tenants.service.require_claude_login``'s 409 sentence). Creates the build
+  without a Claude login (``claude.policy.require_login``'s 409 sentence). Creates the build
   like the web form's "Just build it": ``skip_intake``, ``notify = true``, ``origin = 'mcp'``,
   ``created_by`` = the user keyed by (``tenant``, ``sub``), created if absent.
 
@@ -427,12 +427,13 @@ def make_tools(env: ToolEnv) -> dict[str, Callable[..., Any]]:
             return error_result(ident.REPLAYED)
         settings = env.settings()
         try:
-            from code0.tenants.service import require_claude_login
+            from code0.claude.policy import require_login
 
-            await anyio.to_thread.run_sync(require_claude_login, who.tenant)
+            await anyio.to_thread.run_sync(require_login, who.tenant, "mcp")
             out = await anyio.to_thread.run_sync(_start, settings, who, idea_, scope_)
         except AppError as exc:
-            decision = "no_claude_login" if exc.status == 409 else f"refused_{exc.code}"
+            reason = (exc.detail or {}).get("reason") if isinstance(exc.detail, dict) else None
+            decision = f"refused_{reason}" if exc.status == 409 and reason else f"refused_{exc.code}"
             _auth_log(tool, decision, sub=who.sub, tenant=who.tenant)
             return error_result(exc.message)
         except Exception:  # noqa: BLE001

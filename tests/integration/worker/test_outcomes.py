@@ -18,12 +18,12 @@ def _statuses(h, build_id):
     return [e["detail"]["status"] for e in h.build_events(build_id) if e["kind"] == "status"]
 
 
-def _claude_status(tenant="smalltech"):
+def _claude_status(pool="owner"):
     from code0.db.engine import session_scope
-    from code0.db.models import ClaudeStatus
+    from code0.db.models import ClaudePoolStatus
 
     with session_scope() as s:
-        row = s.get(ClaudeStatus, tenant)
+        row = s.get(ClaudePoolStatus, pool)
         return (row.state, row.resets_at, row.message) if row else None
 
 

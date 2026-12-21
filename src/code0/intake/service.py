@@ -17,7 +17,7 @@ Failure handling:
 - invalid reply → one repair call (``prompts/intake_repair.md``) → still invalid → card ``error``
   ("code0 couldn't prepare the next questions: …"), Retry re-runs the round;
 - CLI error (missing, timeout, auth, overloaded, …) → card ``error`` with a plain-English reason;
-- usage limit (spec/agent.md §7, ``claude.limits``) → ``claude_status`` = limited, card ``error``
+- usage limit (spec/agent.md §7, ``claude.limits``) → ``claude_pool_status`` = limited (the decision's pool), card ``error``
   "Claude is at its usage limit, intake continues ~HH:MM" whose ``deadline_at`` is the resume time;
   the intake loop re-runs the round once that time passes (survives a restart: it's all in the DB).
   The build stays in status ``intake`` (spec/data.md lifecycle: ``paused`` is a running-build state).
@@ -41,6 +41,7 @@ from sqlalchemy.orm import Session
 from code0 import events, prompts, questions
 from code0.builds import lifecycle, queue
 from code0.claude import cli, limits, onboarding
+from code0.claude.policy import NO_LOGIN_MESSAGE, get_policy
 from code0.config import ANSWER_TIMEOUT_CHOICES, Settings, get_settings
 from code0.db.engine import session_scope
 from code0.db.models import (
@@ -357,36 +358,26 @@ def _limit_of(res: cli.JsonResult) -> limits.LimitSignal | None:
     return None
 
 
-def claude_env_for(tenant: str, settings: Settings) -> dict[str, str] | CallFailure:
-    """The tenant's Claude credential env (slice 4C: ``claude.credentials.get_credential_provider``).
-    A tenant without a login (source ``none``) gets no CLI call at all — locally an empty env would
-    otherwise fall through to the developer's own logged-in CLI."""
-    from code0.claude.credentials import get_credential_provider
-    from code0.tenants.service import NO_LOGIN_MESSAGE
+def claude_env_for(pool: str, settings: Settings) -> dict[str, str] | CallFailure:
+    """The Claude credential env of the login pool the policy chose (R2-D:
+    ``PoolCredentialProvider.env_for_pool``). A pool whose login is gone gets no CLI call at all — locally
+    an empty env would otherwise fall through to the developer's own logged-in CLI."""
+    from code0.claude.credentials import NoClaudeLogin, get_credential_provider
     from code0.tenants.store import CredentialStoreError
 
     try:
-        provider = get_credential_provider(settings)
-        if provider.source(tenant) == "none":
-            return CallFailure(NO_LOGIN_MESSAGE)
-        return provider.env_for(tenant)
+        return get_credential_provider(settings).env_for_pool(pool)
+    except NoClaudeLogin as e:
+        return CallFailure(e.reason)
     except CredentialStoreError as e:
         return CallFailure(e.message)
 
 
-def require_claude_login(tenant: str) -> None:
-    """``POST /api/builds`` (spec/api.md, 4C): 409 ``conflict`` "No Claude login for this team yet…"
-    before the build row exists or any CLI call is made."""
-    from code0.tenants.service import require_claude_login as _require
-
-    _require(tenant)
-
-
-def _call(prompt: str, *, kind: str, build_id: str, tenant: str) -> str | CallFailure:
+def _call(prompt: str, *, kind: str, build_id: str, tenant: str, pool: str) -> str | CallFailure:
     settings = get_settings()
-    cred_env = claude_env_for(tenant, settings)
+    cred_env = claude_env_for(pool, settings)
     if isinstance(cred_env, CallFailure):
-        log.info("intake_no_claude_login", extra={"build_id": build_id, "tenant": tenant})
+        log.info("intake_no_claude_login", extra={"build_id": build_id, "tenant": tenant, "pool": pool})
         return cred_env
     cwd = settings.data_path / "tmp" / f"intake-{build_id}"
     env = cli.child_env(tenant, settings, credential_env=cred_env)
@@ -404,10 +395,10 @@ def _call(prompt: str, *, kind: str, build_id: str, tenant: str) -> str | CallFa
     return CallFailure(cli_failure_reason(res))
 
 
-def _ask_claude(prompt: str, plan: RoundPlan, build_id: str, tenant: str
+def _ask_claude(prompt: str, plan: RoundPlan, build_id: str, tenant: str, pool: str
                 ) -> QuestionsReply | BriefReply | CallFailure:
     settings = get_settings()
-    text = _call(prompt, kind="intake", build_id=build_id, tenant=tenant)
+    text = _call(prompt, kind="intake", build_id=build_id, tenant=tenant, pool=pool)
     if isinstance(text, CallFailure):
         return text
     try:
@@ -416,7 +407,7 @@ def _ask_claude(prompt: str, plan: RoundPlan, build_id: str, tenant: str
         log.info("intake_repair", extra={"build_id": build_id, "round": plan.round})
         problem = e.message
     text2 = _call(render_repair(prompt, text, problem), kind="intake_repair", build_id=build_id,
-                  tenant=tenant)
+                  tenant=tenant, pool=pool)
     if isinstance(text2, CallFailure):
         return text2
     try:
@@ -557,7 +548,15 @@ def _run_round(build_id: str, *, retry: bool) -> Outcome:
         tenant = build.tenant
         prompt = render_prompt(build.idea, cards, plan, settings, build.skip_intake)
         skip = build.skip_intake
-        status = limits.read_status(s, tenant, now)
+        decision = get_policy().decide(tenant, "intake", session=s)
+        if not decision.allowed:
+            locked = queue.lock_build(s, build_id)
+            log.info("intake_no_claude_login", extra={"build_id": build_id, "tenant": tenant})
+            _set_error(s, locked, plan.round,
+                       f"{ERROR_PREFIX}: {decision.reason or NO_LOGIN_MESSAGE}")
+            return "error"
+        pool = decision.pool
+        status = limits.read_pool_status(s, pool, now)
         if status["state"] == ClaudeState.limited and status["resets_at"]:
             resume = datetime.fromisoformat(status["resets_at"]) + LIMIT_GRACE
             locked = queue.lock_build(s, build_id)
@@ -567,7 +566,7 @@ def _run_round(build_id: str, *, retry: bool) -> Outcome:
 
     log.info("intake_round", extra={"build_id": build_id, "round": plan.round,
                                     "must_brief": plan.must_brief})
-    reply = _ask_claude(prompt, plan, build_id, tenant)
+    reply = _ask_claude(prompt, plan, build_id, tenant, pool)
 
     with session_scope() as s:
         build = queue.lock_build(s, build_id)
@@ -580,7 +579,7 @@ def _run_round(build_id: str, *, retry: bool) -> Outcome:
                     # §7 shape 4: no parsable reset time → 30 min, doubling per attempt, ≤ 5 h.
                     sig = replace(sig, resets_at=utcnow() + limits.fallback_delay(attempts))
                     attempts += 1
-                limits.apply_signal(s, tenant, sig, settings.tz)
+                limits.apply_pool_signal(s, pool, sig, settings.tz, tenant=tenant)
                 resume = sig.resets_at + LIMIT_GRACE
                 message = limit_message(resume, settings.tz)
                 _set_error(s, build, plan.round, message, resume, marker=limit_marker(attempts))
