@@ -62,7 +62,13 @@ def world(monkeypatch, app):
 
     runner = Runner()
     app.state.dispatcher = queue.Dispatcher(runner)
+    # tick.run_tick builds its own dispatcher when the lifespan did not run; never with the real LocalRunner
+    from code0.builds import runner as runner_mod, tick
+
+    monkeypatch.setattr(runner_mod, "get_runner", lambda: runner)
+    tick.reset_state()
     yield SimpleNamespace(runner=runner, dispatcher=app.state.dispatcher)
+    tick.reset_state()
     reset_store()
 
 
