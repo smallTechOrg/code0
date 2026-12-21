@@ -620,3 +620,29 @@ def test_export_rows_survive_a_fresh_engine(sign_in_tenant, lineage, github_on):
         assert (row.status, row.pushed_sha) == ("done", r1.head)
         count = s.execute(select(func.count()).select_from(Export)).scalar_one()
     assert count == 1
+
+
+# ---- Round 2 R2-C: GitHub export is the owner tenant's only ---------------------------------------------
+
+
+async def test_acme_export_is_refused_owner_only_and_download_still_works(
+        client, sign_in_tenant, lineage, github_on, git_calls):
+    acme = sign_in_tenant("editor", tenant="acme")
+    r1 = lineage.root(tenant="acme")
+    before = len(_rows())
+    resp = await _export(client, acme, r1.build.id)
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"] == {
+        "code": "conflict",
+        "message": "GitHub export for your team comes with GitHub via Zer0. Download the code instead.",
+        "detail": {"reason": "export_owner_only"}}
+    assert github_on.requests == [] and git_calls == [] and len(_rows()) == before
+    detail = await client.get(f"/api/builds/{r1.build.id}", headers=acme.h)
+    assert detail.json()["github_available"] is False
+    assert detail.json()["download_url"] == f"/api/builds/{r1.build.id}/download.zip"
+    zipped = await client.get(detail.json()["download_url"], headers=acme.h)
+    assert zipped.status_code == 200 and zipped.headers["content-type"] == "application/zip"
+    # the owner tenant's own build is unaffected
+    owner = sign_in_tenant("editor")
+    mine = lineage.root()
+    assert (await _export(client, owner, mine.build.id)).status_code == 202

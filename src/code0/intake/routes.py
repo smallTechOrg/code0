@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from code0.auth import scope
 from code0.auth.routes import require_editor
 from code0.auth.sessions import CurrentUser
 from code0.config import get_settings
@@ -95,9 +96,7 @@ def create_build(body: CreateBody, user: CurrentUser = Depends(require_editor)):
 @router.post("/api/builds/{build_id}/intake/retry", status_code=202)
 def retry(build_id: str, user: CurrentUser = Depends(require_editor)):
     with session_scope() as s:
-        build = queue.lock_build(s, build_id)
-        if build is None or build.tenant != user.tenant:
-            raise AppError("not_found", "Build not found.")
+        build = scope.load_build(s, user.tenant, build_id, for_update=True)
         service.request_retry(s, build)
     if service.in_flight(build_id):
         raise AppError("conflict", "code0 is already preparing these questions.")

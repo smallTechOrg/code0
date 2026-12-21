@@ -7,7 +7,9 @@
   pushed_sha, error, created_at, finished_at}``; the export must belong to the build's lineage.
 - ``GET /api/builds/{id}/download.zip`` (viewer) → a streamed zip of HEAD (``download.py``).
 
-All three are tenant-isolated: a build of another tenant is 404 ``not_found`` (``builds.routes._load``).
+All three are tenant-isolated: a build of another tenant is 404 ``not_found`` (``auth.scope.load_build``
+via ``builds.routes._load``). R2: GitHub export is the owner tenant's only (409 ``export_owner_only`` for
+any other tenant, ``service.start_export``); the download works for every tenant.
 Responses never carry the token (the service never reads it outside ``make_client``).
 """
 

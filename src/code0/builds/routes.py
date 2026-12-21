@@ -35,6 +35,7 @@ from starlette.concurrency import run_in_threadpool
 
 from code0 import events, questions
 from code0.timefmt import iso
+from code0.auth import scope
 from code0.auth.routes import require_editor, require_viewer
 from code0.auth.sessions import CurrentUser
 from code0.claude import limits
@@ -61,6 +62,7 @@ from code0.demos import urls as demo_urls
 from code0.errors import AppError
 from code0.logging import get_logger
 from code0.storage import StorageError, get_storage
+from code0.tenancy import owner_tenant
 
 from . import code, internal_routes, queue, timers
 from .runner import get_runner
@@ -210,7 +212,8 @@ def phase4_detail(s, build: Build, settings: Settings | None = None) -> dict[str
         "can_iterate": (build.status in TERMINAL_STATUSES and latest_id == build.id
                         and not lineage_busy and bundle),
         "exports": [export_dict(e) for e in exports],
-        "github_available": settings.github_available,
+        # R2: GitHub export is the owner tenant's only (spec/architecture.md → "GitHub export in R2")
+        "github_available": settings.github_available and build.tenant == owner_tenant(settings),
         "download_url": f"/api/builds/{build.id}/download.zip" if bundle else None,
     }
 
@@ -249,10 +252,7 @@ def detail_dict(s, build: Build) -> dict[str, Any]:
 
 
 def _load(s, user: CurrentUser, build_id: str, *, for_update: bool = False) -> Build:
-    build = queue.lock_build(s, build_id) if for_update else s.get(Build, build_id)
-    if build is None or build.tenant != user.tenant:
-        raise AppError("not_found", "Build not found.")
-    return build
+    return scope.load_build(s, user.tenant, build_id, for_update=for_update)
 
 
 # ---- list / detail (``POST /api/builds`` lives in ``code0.intake.routes`` since 3A) ----------------

@@ -30,6 +30,7 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from code0.auth import scope
 from code0.auth.oidc import OidcClient
 from code0.builds import queue
 from code0.config import Settings, get_settings
@@ -282,8 +283,8 @@ def _get(settings: Settings, who: ident.Zer0Identity, build_id: str) -> dict[str
     from code0.demos import partial
 
     with session_scope() as s:
-        build = s.get(Build, build_id)
-        if build is None or build.tenant != who.tenant:
+        build = scope.tenant_build_or_none(s, who.tenant, build_id)
+        if build is None:
             return None
         needs_you = s.execute(select(QuestionCard.id).where(
             QuestionCard.build_id == build.id,

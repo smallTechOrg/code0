@@ -12,11 +12,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, FastAPI
 from pydantic import BaseModel, ConfigDict, StrictBool
 
+from code0.auth import scope
 from code0.auth.routes import require_editor, require_viewer
 from code0.auth.sessions import CurrentUser
 from code0.config import get_settings
 from code0.db.engine import session_scope
-from code0.db.models import Build, Role, User
+from code0.db.models import Role, User
 from code0.errors import AppError
 from code0.logging import get_logger
 
@@ -50,9 +51,7 @@ def put_prefs(body: PrefsBody, user: CurrentUser = Depends(require_viewer)):
 @router.post("/api/builds/{build_id}/notify")
 def toggle_notify(build_id: str, body: NotifyBody, user: CurrentUser = Depends(require_editor)):
     with session_scope() as s:
-        build = s.get(Build, build_id, with_for_update=True, populate_existing=True)
-        if build is None or build.tenant != user.tenant:
-            raise AppError("not_found", "Build not found.")
+        build = scope.load_build(s, user.tenant, build_id, for_update=True)
         if build.created_by != user.user_id and not user.has_role(Role.admin):
             raise AppError("forbidden", "Only the person who started this build (or an admin) can "
                                         "change its notifications: they go to that person.")

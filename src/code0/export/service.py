@@ -59,6 +59,7 @@ from code0.db.models import (
 from code0.errors import AppError
 from code0.logging import get_logger
 from code0.storage import StorageError, get_storage
+from code0.tenancy import owner_tenant
 
 from .github import GitHubClient, GitHubError, HttpGitHubClient, git_config_env, git_config_pairs
 
@@ -74,6 +75,7 @@ NAME_MAX = 40
 NAME_SUFFIXES = ("", "-2", "-3")
 
 NOT_SET_UP = "GitHub export isn't set up yet."
+OWNER_ONLY = "GitHub export for your team comes with GitHub via Zer0. Download the code instead."
 NOT_TERMINAL = "This build is still running — export it once it has finished."
 NO_CODE = "This build has no code to export yet."
 ALREADY_RUNNING = "An export of this build is already running."
@@ -167,6 +169,8 @@ def start_export(session: Session, build: Build, user_id: Any, settings: Setting
     """Check the rules and insert a ``pending`` export of ``build`` (locked by the caller). Raises
     ``AppError`` (409/503). The caller commits, then calls ``submit(export.id)``."""
     settings = settings or get_settings()
+    if build.tenant != owner_tenant(settings):   # R2: first rule after the tenant 404 (the route's)
+        raise AppError("conflict", OWNER_ONLY, detail={"reason": "export_owner_only"})
     if not settings.github_available:
         raise AppError("conflict", NOT_SET_UP, detail={"reason": "not_configured"})
     if build.status not in TERMINAL_STATUSES:

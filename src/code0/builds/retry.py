@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 
+from code0.auth import scope
 from code0.auth.routes import require_editor
 from code0.auth.sessions import CurrentUser
 from code0.db.engine import session_scope
@@ -71,7 +72,7 @@ class RetryBody(BaseModel):
 
 @router.post("/api/builds/{build_id}/retry")
 def retry_build(build_id: str, body: RetryBody, user: CurrentUser = Depends(require_editor)):
-    from .routes import _load, detail_dict
+    from .routes import detail_dict
 
     if not isinstance(body.hint, str):
         raise AppError("validation", "Write a hint for the retry.", detail={"field": "hint"})
@@ -80,7 +81,7 @@ def retry_build(build_id: str, body: RetryBody, user: CurrentUser = Depends(requ
         raise AppError("validation", f"Write a hint of {queue.HINT_MIN}–{queue.HINT_MAX} characters.",
                        detail={"field": "hint", "length": len(body.hint)})
     with session_scope() as s:
-        build = _load(s, user, build_id, for_update=True)
+        build = scope.load_build(s, user.tenant, build_id, for_update=True)
         require_claude_login(build.tenant)   # 4C: 409 "No Claude login…" before the transition
         _lineage_busy_conflict(s, build)     # 4E (spec gap from 4D): one running revision per lineage
         queue.retry(s, build, body.hint, user_id=user.user_id, user_name=user.name or user.email)

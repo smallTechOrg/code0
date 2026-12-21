@@ -1,0 +1,340 @@
+"""Round 2 R2-C — the two-tenant world and the isolation matrix (spec/roadmap.md → R2-C).
+
+``world`` = tenant ``smalltech`` (A, the owner tenant) and tenant ``acme`` (B). Per tenant: an editor,
+an admin and a viewer session, and
+
+- ``succeeded`` — a fixture bundle (``mvp_fastapi``) at ``builds/<id>/repo.bundle``, ``demo_status=ready``,
+  one ``exports`` row (``export_id``);
+- ``failed`` — a gated commit (``gate_pass`` + ``commit``);
+- ``queued``;
+- ``intake`` — one pending intake card (``card_id``);
+- ``running`` — a live bridge token (``token``) and an unused claim code (``claim``);
+- notification prefs (``User.notify_default``).
+
+B has its own saved Claude login (``db`` store, saved through ``tenants.service.save_token``), so the
+pre-R2-D login gate lets B create builds.
+
+``CROSS_TENANT_MATRIX`` maps every ``/api`` and ``/internal`` route (``"METHOD /path"``) and every MCP
+tool (``"mcp:<tool>"``) to the test that covers it (``(file, test name)``); a route marked
+``no_tenant_data`` carries the reason it holds no tenant data (it still has a refusal case).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import NamedTuple
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+FIXTURES = HERE.parents[1] / "fixtures"
+GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_CONFIG_NOSYSTEM": "1"}
+UNKNOWN_ID = "b_zzzzzzzzzz"
+A_TENANT = "smalltech"
+B_TENANT = "acme"
+B_LOGIN = "sk-ant-oat01-ACME-OWN-LOGIN-" + "Qz9" * 10
+
+
+# ---- the isolation matrix -----------------------------------------------------------------------------
+
+
+class Case(NamedTuple):
+    file: str                      # a test module in this directory
+    test: str                      # the test function that covers the route / tool
+    no_tenant_data: str | None = None   # why the route holds no tenant data (still has a refusal case)
+
+
+API, SSE, EXPORT, INTERNAL = ("test_cross_tenant_api.py", "test_cross_tenant_sse.py",
+                              "test_cross_tenant_export_download.py", "test_cross_tenant_internal.py")
+MCP, SETTINGS, DEMOS = ("test_cross_tenant_mcp.py", "test_cross_tenant_settings_notify.py",
+                        "test_demos_public.py")
+
+
+def _bridge(method: str, tail: str, test: str = "test_bridge_endpoints_refuse_another_builds_token"):
+    return f"{method} /internal/builds/{{build_id}}/{tail}", Case(INTERNAL, test)
+
+
+CROSS_TENANT_MATRIX: dict[str, Case] = {
+    # -- /api: builds
+    "GET /api/builds": Case(API, "test_list_shows_only_the_session_tenants_builds"),
+    "POST /api/builds": Case(API, "test_create_ignores_a_tenant_body_field"),
+    "GET /api/builds/{build_id}": Case(API, "test_detail_of_another_tenants_build_is_the_unknown_id_404"),
+    "POST /api/builds/{build_id}/questions/{card_id}/answer": Case(API, "test_answer_cross_tenant"),
+    "POST /api/builds/{build_id}/cancel": Case(API, "test_cancel_cross_tenant_leaves_the_build_alone"),
+    "POST /api/builds/{build_id}/intake/retry": Case(API, "test_intake_retry_cross_tenant"),
+    "POST /api/builds/{build_id}/retry": Case(API, "test_retry_cross_tenant_calls_nothing_writes_nothing"),
+    "POST /api/builds/{build_id}/iterate": Case(API, "test_iterate_cross_tenant_calls_nothing_writes_nothing"),
+    "POST /api/builds/{build_id}/notify": Case(SETTINGS, "test_notify_toggle_cross_tenant"),
+    "GET /api/builds/{build_id}/events": Case(SSE, "test_events_of_another_tenants_build_is_404_before_any_byte"),
+    "POST /api/builds/{build_id}/export/github": Case(EXPORT, "test_export_cross_tenant_and_owner_only"),
+    "GET /api/builds/{build_id}/exports/{export_id}": Case(EXPORT, "test_export_status_cross_tenant"),
+    "GET /api/builds/{build_id}/download.zip": Case(EXPORT, "test_download_cross_tenant_reads_no_storage"),
+    # -- /api: the person and the team
+    "GET /api/claude/status": Case(SETTINGS, "test_claude_status_is_the_session_tenants_only"),
+    "GET /api/me": Case(API, "test_me_is_the_sessions_own_user"),
+    "PUT /api/me/prefs": Case(API, "test_prefs_change_only_the_sessions_own_row"),
+    "GET /api/tenant/claude": Case(SETTINGS, "test_tenant_claude_status_is_the_session_tenants_own"),
+    "PUT /api/tenant/claude": Case(SETTINGS, "test_tenant_claude_put_touches_only_its_own_tenant"),
+    "DELETE /api/tenant/claude": Case(SETTINGS, "test_tenant_claude_delete_leaves_the_other_login"),
+    "POST /api/tenant/claude/check": Case(SETTINGS, "test_tenant_claude_check_runs_on_its_own_login"),
+    # -- /internal
+    **dict([
+        _bridge("POST", "questions"), _bridge("GET", "questions/{card_id}"),
+        _bridge("POST", "questions/{card_id}/assume"), _bridge("POST", "finished"),
+        _bridge("POST", "heartbeat"), _bridge("GET", "state"), _bridge("POST", "events"),
+        _bridge("GET", "events"), _bridge("POST", "session"), _bridge("POST", "claude-status"),
+        _bridge("POST", "transition"), _bridge("POST", "checkpoint"),
+        _bridge("POST", "storage/grants"),
+    ]),
+    "POST /internal/builds/{build_id}/claim": Case(INTERNAL, "test_claim_code_of_another_build_is_403"),
+    "GET /internal/blob/{key:path}": Case(
+        INTERNAL, "test_local_blob_url_is_bound_to_one_key",
+        "a blob is addressed by its HMAC-signed key; no session or tenant is involved"),
+    "PUT /internal/blob/{key:path}": Case(
+        INTERNAL, "test_local_blob_url_is_bound_to_one_key",
+        "a blob is addressed by its HMAC-signed key; no session or tenant is involved"),
+    "POST /internal/tick": Case(
+        INTERNAL, "test_tick_and_demos_lookup_refuse_a_session_cookie",
+        "the tick runs for every tenant and returns counts only; Google-signed scheduler token only"),
+    "GET /internal/demos/{build_id}": Case(
+        INTERNAL, "test_demos_lookup_answers_only_four_keys",
+        "answers {build_id, ref, kind, bundle} only; Google-signed demos token only"),
+    # -- MCP tools
+    "mcp:list_builds": Case(MCP, "test_list_builds_is_the_identitys_tenant_only"),
+    "mcp:get_build": Case(MCP, "test_get_build_of_another_tenant_is_no_such_build"),
+    "mcp:start_build": Case(MCP, "test_start_build_runs_in_the_identitys_tenant"),
+}
+
+
+@pytest.fixture
+def matrix() -> dict[str, Case]:
+    return CROSS_TENANT_MATRIX
+
+
+# ---- the credential store (B's own login) -------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _db_store(monkeypatch):
+    from code0.config import reset_settings
+    from code0.tenants.store import reset_store
+
+    monkeypatch.setenv("CODE0_CREDENTIALS_STORE", "db")
+    reset_settings()
+    reset_store()
+    yield
+    reset_store()
+
+
+# ---- the world ----------------------------------------------------------------------------------------
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                   env={**os.environ, **GIT_ENV})
+
+
+def _store_bundle(tmp_path: Path, build_id: str) -> None:
+    from code0.storage import bundle_key, get_storage
+
+    repo = tmp_path / "src" / build_id
+    shutil.copytree(FIXTURES / "mvp_fastapi", repo, ignore=shutil.ignore_patterns(
+        ".venv", "data", "__pycache__"))
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "mvp")
+    bundle = tmp_path / f"{build_id}.bundle"
+    _git(repo, "bundle", "create", str(bundle), "--all")
+    get_storage().put_file(bundle_key(build_id), bundle)
+
+
+def _person(user, role: str) -> SimpleNamespace:
+    from code0.auth.sessions import create_session
+    from code0.db.engine import session_scope
+
+    with session_scope() as s:
+        cookie, row = create_session(s, user.id, role)
+        return SimpleNamespace(user_id=user.id, sub=user.sub, email=user.email, name=user.name,
+                               tenant=user.tenant, role=role, cookie=cookie,
+                               h={"Cookie": f"code0_session={cookie}", "X-CSRF-Token": row.csrf_token})
+
+
+def _make_tenant(name: str, title: str, tmp_path: Path, make_user, make_build) -> SimpleNamespace:
+    from code0 import events, questions
+    from code0.builds import queue, worker_ops
+    from code0.db.engine import session_scope
+    from code0.db.models import Build, CardSource, Export, utcnow
+
+    people = {}
+    for role in ("editor", "admin", "viewer"):
+        user = make_user(email=f"{role}@{name}.example", name=f"{role.title()} of {name}", tenant=name)
+        people[role] = _person(user, role)
+    editor = people["editor"]
+
+    class Maker:
+        def __init__(self):
+            self.n = 0
+
+        def __call__(self, status: str, **fields):
+            self.n += 1
+            now = utcnow()
+            defaults = dict(title=f"{title} {status}", brief=f"{title} brief", stage="queued",
+                            queued_at=now)
+            defaults.update(fields)
+            user = SimpleNamespace(id=editor.user_id)
+            return make_build(idea=f"{title} idea {status}", status=status, tenant=name, user=user,
+                              **defaults)
+
+    mk = Maker()
+    now = utcnow()
+    succeeded = mk("succeeded", stage="done", started_at=now, finished_at=now, demo_status="ready",
+                   bundle_kind="repo", result_summary=f"{title} result")
+    _store_bundle(tmp_path, succeeded.id)
+    failed = mk("failed", stage="done", started_at=now, finished_at=now, failure_kind="crashed",
+                failure_reason="boom", output_tail="tail")
+    queued = mk("queued")
+    intake = mk("intake", stage="intake", queued_at=None)
+    token = f"tok-{name}-" + uuid.uuid4().hex
+    running = mk("running", stage="phase", started_at=now, heartbeat_at=now,
+                 bridge_token_hash=queue.hash_token(token))
+    with session_scope() as s:
+        events.append(s, failed.id, "gate_pass", "Tests: 5 passed", {})
+        events.append(s, failed.id, "commit", "Committed: phase-1: MVP", {"sha": "abc1234"})
+        card = questions.create_card(s, intake.id, CardSource.intake,
+                                     [{"question": f"What is {title} for?", "options": [],
+                                       "multi_select": False, "default": []}], round=1)
+        card_id = str(card.id)
+        claim = worker_ops.issue_claim(s.get(Build, running.id))
+        export = Export(build_id=succeeded.id, root_build_id=succeeded.id, status="done",
+                        repo_full_name=f"org/{name}-app", repo_url=f"https://github.com/org/{name}-app",
+                        pushed_sha="a" * 40, created_by=editor.user_id, created_at=now,
+                        finished_at=now)
+        s.add(export)
+        s.flush()
+        export_id = str(export.id)
+    return SimpleNamespace(name=name, title=title, editor=editor, admin=people["admin"],
+                           viewer=people["viewer"], succeeded=succeeded, failed=failed, queued=queued,
+                           intake=intake, running=running, token=token, claim=claim, card_id=card_id,
+                           export_id=export_id, builds=[succeeded, failed, queued, intake, running])
+
+
+@pytest.fixture
+def world(tmp_path, make_user, make_build):
+    from code0.tenants import service
+
+    a = _make_tenant(A_TENANT, "Smalltech Payroll", tmp_path, make_user, make_build)
+    b = _make_tenant(B_TENANT, "Acme Rocket", tmp_path, make_user, make_build)
+    service.save_token(B_TENANT, B_LOGIN, b.admin.user_id)    # B's own saved login
+    return SimpleNamespace(A=a, B=b)
+
+
+# ---- helpers ------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def snap():
+    """``snap(build_id)`` → everything stored about one build (columns, events, cards) for byte-for-byte
+    "unchanged" assertions."""
+    from sqlalchemy import select
+
+    from code0.db.engine import session_scope
+    from code0.db.models import Build, Event, QuestionCard
+
+    def _snap(build_id: str) -> dict:
+        with session_scope() as s:
+            b = s.get(Build, build_id)
+            cols = {c.key: getattr(b, c.key) for c in Build.__mapper__.column_attrs}
+            evs = [(e.seq, e.kind, e.title) for e in s.execute(
+                select(Event).where(Event.build_id == build_id).order_by(Event.seq)).scalars()]
+            cards = [(str(c.id), c.status, c.answers) for c in s.execute(
+                select(QuestionCard).where(QuestionCard.build_id == build_id)
+                .order_by(QuestionCard.id)).scalars()]
+            return {"cols": cols, "events": evs, "cards": cards}
+
+    return _snap
+
+
+@pytest.fixture
+def build_count():
+    from sqlalchemy import func, select
+
+    from code0.db.engine import session_scope
+    from code0.db.models import Build
+
+    def _count() -> int:
+        with session_scope() as s:
+            return s.execute(select(func.count()).select_from(Build)).scalar_one()
+
+    return _count
+
+
+def assert_unknown_404(resp, unknown):
+    """``resp`` is the 404 the unknown-id request got, byte for byte."""
+    assert resp.status_code == 404, resp.text
+    assert unknown.status_code == 404
+    assert resp.content == unknown.content, (resp.text, unknown.text)
+
+
+# ---- MCP (the zer0 conftest's real SDK client + fake signer) -------------------------------------------
+
+
+def _load_zer0_conftest():
+    name = "code0_tests_zer0_conftest"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, HERE.parent / "zer0" / "conftest.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+Z = _load_zer0_conftest()
+MCP_TOKEN = Z.MCP_TOKEN
+signer = Z.signer
+mcp_on = Z.mcp_on
+mcp_app = Z.mcp_app
+zer0 = Z.zer0
+all_logs = Z.all_logs
+text_of = Z.text_of
+auth_lines = Z.auth_lines
+
+
+# ---- fake GitHub (export) ------------------------------------------------------------------------------
+
+GH_TOKEN = "ghp_SENTINEL_tenancy_token_" + "Z" * 12
+
+
+def load_fake_github():
+    name = "code0_tests_fake_github"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, FIXTURES / "fake_github.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+@pytest.fixture
+def github_on(tmp_path, monkeypatch):
+    """The fake GitHub with ``CODE0_GITHUB_TOKEN`` set: A (the owner tenant) may export, B may not."""
+    from code0.config import reset_settings
+
+    fake = load_fake_github().FakeGitHub(token=GH_TOKEN, root=tmp_path / "github").start()
+    monkeypatch.setenv("CODE0_GITHUB_TOKEN", GH_TOKEN)
+    monkeypatch.setenv("CODE0_GITHUB_API_URL", fake.url)
+    monkeypatch.delenv("CODE0_GITHUB_ORG", raising=False)
+    monkeypatch.delenv("CODE0_GITHUB_PRIVATE", raising=False)
+    reset_settings()
+    try:
+        yield fake
+    finally:
+        fake.stop()

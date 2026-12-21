@@ -40,6 +40,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from code0 import events
+from code0.auth import scope
 from code0.auth.routes import require_editor
 from code0.auth.sessions import CurrentUser
 from code0.config import get_settings
@@ -202,13 +203,13 @@ def create_revision(session: Session, parent: Build, user: User | CurrentUser, r
 def iterate_build(build_id: str, body: IterateBody, user: CurrentUser = Depends(require_editor)):
     from code0.tenants.service import require_claude_login
 
-    from .routes import _load, detail_dict
+    from .routes import detail_dict
 
     request = validate_request(body.request)     # 422 before any lock or storage call
-    require_claude_login(user.tenant)            # 409 before any write
-    storage = get_storage()
     with session_scope() as s:
-        parent = _load(s, user, build_id, for_update=True)
+        parent = scope.load_build(s, user.tenant, build_id, for_update=True)   # R2: 404 first
+        require_claude_login(user.tenant)        # 409 before any write
+        storage = get_storage()
         child = create_revision(s, parent, user, request, storage)
         s.flush()
         out = detail_dict(s, child)
