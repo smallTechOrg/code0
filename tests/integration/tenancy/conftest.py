@@ -76,7 +76,7 @@ CROSS_TENANT_MATRIX: dict[str, Case] = {
     "POST /api/builds/{build_id}/iterate": Case(API, "test_iterate_cross_tenant_calls_nothing_writes_nothing"),
     "POST /api/builds/{build_id}/notify": Case(SETTINGS, "test_notify_toggle_cross_tenant"),
     "GET /api/builds/{build_id}/events": Case(SSE, "test_events_of_another_tenants_build_is_404_before_any_byte"),
-    "POST /api/builds/{build_id}/export/github": Case(EXPORT, "test_export_cross_tenant_and_owner_only"),
+    "POST /api/builds/{build_id}/export/github": Case(EXPORT, "test_export_cross_tenant_into_each_teams_own_org"),
     "GET /api/builds/{build_id}/exports/{export_id}": Case(EXPORT, "test_export_status_cross_tenant"),
     "GET /api/builds/{build_id}/download.zip": Case(EXPORT, "test_download_cross_tenant_reads_no_storage"),
     # -- /api: the person and the team

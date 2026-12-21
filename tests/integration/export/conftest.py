@@ -1,12 +1,13 @@
 """Fixtures for the slice 4E export/download tests.
 
 - ``fake_github`` — ``tests/fixtures/fake_github.py`` on a free port (REST + git smart HTTP);
-  ``github_on`` points ``CODE0_GITHUB_API_URL`` at it and sets ``CODE0_GITHUB_TOKEN`` (= ``TOKEN``).
+  ``github_on`` points ``CODE0_GITHUB_API_URL`` at it and sets ``CODE0_GITHUB_TOKEN`` (= ``TOKEN``) with
+  ``CODE0_GITHUB_SOURCE=pat`` (R3: the local PAT source; the Zer0 path is ``test_export_zer0.py``).
 - ``lineage`` — real git repos built from ``tests/fixtures/mvp_fastapi``: ``lineage.root()`` → a
   succeeded revision 1 with ``builds/<id>/repo.bundle``; ``lineage.revise(parent, files)`` → the next
   revision (a child build whose bundle has one more commit on top of the parent's).
 - ``git_calls`` — every argv + env the export passes to ``service.run_git`` (recorded, then run).
-- autouse: export threads are joined and the client factory reset after every test.
+- autouse: export threads are joined and the GitHub access reset after every test.
 """
 
 from __future__ import annotations
@@ -51,10 +52,12 @@ def load_fake_github():
 @pytest.fixture(autouse=True)
 def _export_threads():
     from code0.export import service
+    from code0.github import access
 
     yield
     assert service.join_all(60), "an export thread is still running"
-    service.set_client_factory(None)
+    access.set_access(None)
+    access.reset_caches()
 
 
 @pytest.fixture
@@ -70,6 +73,7 @@ def fake_github(tmp_path):
 def github_on(fake_github, monkeypatch):
     from code0.config import reset_settings
 
+    monkeypatch.setenv("CODE0_GITHUB_SOURCE", "pat")
     monkeypatch.setenv("CODE0_GITHUB_TOKEN", TOKEN)
     monkeypatch.setenv("CODE0_GITHUB_API_URL", fake_github.url)
     monkeypatch.delenv("CODE0_GITHUB_ORG", raising=False)
@@ -180,3 +184,46 @@ def sign_in_tenant(make_user):
                                       "X-CSRF-Token": row.csrf_token})
 
     return _sign_in
+
+
+@pytest.fixture
+def zer0_on(fake_github, fake_exchange, monkeypatch):
+    """R3-D: export through the fake Zer0 exchange (``CODE0_GITHUB_SOURCE=zer0``, the default) into the
+    fake GitHub. ``.connected`` maps a tenant to its org (the test adds the teams it needs)."""
+    from code0.config import reset_settings
+
+    monkeypatch.setenv("CODE0_GITHUB_API_URL", fake_github.url)
+    monkeypatch.delenv("CODE0_GITHUB_SOURCE", raising=False)
+    monkeypatch.delenv("CODE0_GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("CODE0_GITHUB_ORG", raising=False)
+    monkeypatch.delenv("CODE0_GITHUB_PRIVATE", raising=False)
+    reset_settings()
+    return fake_exchange
+
+
+@pytest.fixture
+def zer0_tenant(sign_in_tenant, zer0_on):
+    """``zer0_tenant("editor", "acme")`` → ``sign_in_tenant`` plus a stored Zer0 delegation (what the
+    sign-in exchange leaves); ``delegate=False`` leaves the person without one (their ``sub`` is never a
+    ``dev:`` one, so the local dev stand-in subject doesn't apply)."""
+    from datetime import timedelta
+
+    from code0.db.engine import session_scope
+    from code0.db.models import User, utcnow
+    from code0.github import delegations
+    from code0.github.exchange import Delegation
+
+    def _make(role: str = "editor", tenant: str = "smalltech", delegate: bool = True):
+        who = sign_in_tenant(role, tenant)
+        with session_scope() as s:
+            user = s.get(User, who.user_id)
+            user.sub = f"u_{uuid.uuid4().hex[:10]}"     # a real sign-in's sub, not a ``dev:`` stand-in
+            s.flush()
+            if delegate:
+                delegations.save(s, user, Delegation(
+                    token=zer0_on.make_delegation(tenant, user.sub),
+                    expires_at=utcnow() + timedelta(hours=12)))
+        who.sub = user.sub
+        return who
+
+    return _make

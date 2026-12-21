@@ -983,7 +983,7 @@
     area.appendChild(actions);
     if (c.isEditor() && !build.github_available) {
       area.appendChild(el("p", { class: "muted small", testid: "export-unavailable",
-                                 text: "GitHub export isn't set up for this team yet." }));
+                                 text: "Connect GitHub for your team in Zer0 to export." }));
     }
     var line = exportStatusLine(ex);
     if (line) area.appendChild(line);

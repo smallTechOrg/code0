@@ -62,10 +62,9 @@ def test_redact(settings, monkeypatch):
     assert len(service.redact("x" * 5000)) == 600
 
 
-def test_make_client_without_token_fails_plainly(settings):
-    with pytest.raises(service.ExportFailed) as ei:
-        service.make_client(settings)
-    assert ei.value.message == "GitHub export isn't set up yet."
+def test_redact_blanks_borrowed_tokens():
+    out = service.redact("fatal: ghs_BORROWED_1 and ghs_OTHER", None, "ghs_BORROWED_1", None, "ghs_OTHER")
+    assert "ghs_" not in out and out.count("[redacted]") == 2
 
 
 @pytest.mark.parametrize("path,ok", [

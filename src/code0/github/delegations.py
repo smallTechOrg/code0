@@ -20,7 +20,7 @@ from sqlalchemy import delete
 
 from code0.db.models import Zer0Delegation, utcnow
 from code0.github.exchange import (
-    Delegation, GitHubAccessError, Zer0Exchange, access_error, is_configured,
+    Delegation, GitHubAccessError, access_error, is_configured, shared_exchange,
 )
 from code0.logging import get_logger
 
@@ -97,7 +97,7 @@ def exchange_at_sign_in(id_token: str, user: User, settings: Settings) -> None:
     try:
         if not is_configured(settings):
             return
-        d = Zer0Exchange(settings).delegate(id_token, tenant=user.tenant, sub=user.sub)
+        d = shared_exchange(settings).delegate(id_token, tenant=user.tenant, sub=user.sub)
         from code0.db.engine import session_scope
 
         with session_scope() as db:

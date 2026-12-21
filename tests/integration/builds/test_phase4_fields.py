@@ -171,6 +171,7 @@ async def test_exports_are_the_lineage_newest_first_at_most_five(client, sign_in
 async def test_origin_mcp_and_github_available(client, sign_in, make_build, monkeypatch):
     from code0.config import reset_settings
 
+    monkeypatch.setenv("CODE0_GITHUB_SOURCE", "pat")      # R3-D: github_available = the access layer's hint
     monkeypatch.setenv("CODE0_GITHUB_TOKEN", "ghp_" + "x" * 36)
     reset_settings()
     v = sign_in("viewer")

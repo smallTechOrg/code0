@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import re
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -252,3 +253,27 @@ class Zer0Exchange:
         if code == "temporarily_unavailable":
             return access_error("unavailable")
         return access_error("refused", desc)
+
+
+# ---- one shared instance per settings (so the discovery document is fetched once) -------------------------
+
+_shared: dict[tuple, Zer0Exchange] = {}
+_shared_lock = threading.Lock()
+
+
+def shared_exchange(settings: Settings) -> Zer0Exchange:
+    """One ``Zer0Exchange`` per (issuer, client id, client secret): its discovery cache is reused across
+    borrows instead of being rebuilt on every call."""
+    secret = settings.zer0_client_secret.get_secret_value() if settings.zer0_client_secret else ""
+    key = (settings.zer0_issuer, settings.zer0_client_id, secret)
+    with _shared_lock:
+        ex = _shared.get(key)
+        if ex is None:
+            ex = _shared[key] = Zer0Exchange(settings)
+        return ex
+
+
+def reset_shared_exchanges() -> None:
+    """Tests: forget the shared instances (and their discovery caches)."""
+    with _shared_lock:
+        _shared.clear()

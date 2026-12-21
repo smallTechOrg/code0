@@ -6,7 +6,7 @@ BuildDetail fields ``notify``, ``retry_count``, ``partial_demo_url`` / ``answer_
 ``answer_timeout_custom``, ``max_retries``, ``can_retry``, ``hints``, ``partial_demo``. Phase 4 (4A)
 adds BuildSummary ``revision``, ``root_build_id``, ``parent_build_id``, ``origin`` and BuildDetail
 ``change_request``, ``lineage``, ``latest_revision_id``, ``can_iterate``, ``exports``,
-``github_available``, ``download_url`` (``phase4_detail``).
+``github_available`` (R3: ``access.available_hint`` of the session user), ``download_url`` (``phase4_detail``).
 
 The ``/internal/...`` ask-bridge endpoints live in ``internal_routes.py`` and are included here.
 Lifespan: ``start(app)`` creates the dispatcher (recovery of orphaned builds, then a tick every
@@ -63,10 +63,10 @@ from code0.db.models import (
 from code0.demos import partial
 from code0.demos import urls as demo_urls
 from code0.errors import AppError
+from code0.github import access
 from code0.logging import get_logger
 from code0.repo import service as repo_service
 from code0.storage import StorageError, get_storage
-from code0.tenancy import owner_tenant
 
 from . import code, internal_routes, queue, timers
 from .runner import get_runner
@@ -208,7 +208,15 @@ def has_bundle(build: Build, s=None) -> bool:
         return False
 
 
-def phase4_detail(s, build: Build, settings: Settings | None = None) -> dict[str, Any]:
+def _github_hint(s, user_id: Any, settings: Settings) -> bool:
+    if user_id is None:
+        return False
+    user = s.get(User, user_id)
+    return user is not None and access.get_access(settings).available_hint(s, user)
+
+
+def phase4_detail(s, build: Build, settings: Settings | None = None,
+                  user_id: Any = None) -> dict[str, Any]:
     """The BuildDetail fields Phase 4 adds (spec/api.md → Builds → "Phase 4 additions").
 
     ``can_iterate`` covers the build-state rules of spec/agent.md §4.8 (terminal, code (``code_key``),
@@ -239,8 +247,8 @@ def phase4_detail(s, build: Build, settings: Settings | None = None) -> dict[str
         "can_iterate": (build.status in TERMINAL_STATUSES and latest_id == build.id
                         and not lineage_busy and bundle),
         "exports": [export_dict(e) for e in exports],
-        # R2: GitHub export is the owner tenant's only (spec/architecture.md → "GitHub export in R2")
-        "github_available": settings.github_available and build.tenant == owner_tenant(settings),
+        # R3: the session user can borrow GitHub through Zer0 (no network; False without a user)
+        "github_available": _github_hint(s, user_id, settings),
         "download_url": f"/api/builds/{build.id}/download.zip" if bundle else None,
     }
 
@@ -252,7 +260,7 @@ def _user_names(s, ids) -> dict[Any, str]:
     return {u.id: u.name for u in s.execute(select(User).where(User.id.in_(ids))).scalars()}
 
 
-def detail_dict(s, build: Build) -> dict[str, Any]:
+def detail_dict(s, build: Build, user: CurrentUser | None = None) -> dict[str, Any]:
     creator = s.get(User, build.created_by)
     cards = list(s.execute(select(QuestionCard).where(QuestionCard.build_id == build.id)
                            .order_by(QuestionCard.created_at, QuestionCard.id)).scalars())
@@ -267,7 +275,7 @@ def detail_dict(s, build: Build) -> dict[str, Any]:
     partial_demo = partial.describe(s, build)
     out = summary_dict(build, creator, queue.queue_position(s, build), needs_you, partial_demo, rc)
     out.update(phase3_detail(build, partial_demo))
-    out.update(phase4_detail(s, build))
+    out.update(phase4_detail(s, build, user_id=user.user_id if user is not None else None))
     out.update({
         "idea": build.idea, "brief": build.brief, "phase1_path": build.phase1_path,
         "assumptions": list(build.assumptions or []), "failure_kind": build.failure_kind,
@@ -325,7 +333,7 @@ def list_builds(status: str | None = None, limit: int = Query(50, ge=1, le=200),
 @router.get("/api/builds/{build_id}")
 def get_build(build_id: str, user: CurrentUser = Depends(require_viewer)):
     with session_scope() as s:
-        return detail_dict(s, _load(s, user, build_id))
+        return detail_dict(s, _load(s, user, build_id), user)
 
 
 # ---- answer / cancel -------------------------------------------------------------------------------
@@ -365,7 +373,7 @@ def cancel(build_id: str, user: CurrentUser = Depends(require_editor)):
         build = _load(s, user, build_id, for_update=True)
         immediate = queue.request_cancel(s, build, user.name or user.email)
         s.flush()
-        out = detail_dict(s, build)
+        out = detail_dict(s, build, user)
     return JSONResponse(out, status_code=200 if immediate else 202)
 
 

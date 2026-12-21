@@ -259,7 +259,7 @@ async def test_token_only_in_git_env_never_argv_logs_db_or_responses(
 # ---- configuration + rules ------------------------------------------------------------------------------
 
 
-async def test_no_token_is_409_not_set_up(client, sign_in_tenant, lineage, monkeypatch):
+async def test_no_token_is_409_github_not_configured(client, sign_in_tenant, lineage, monkeypatch):
     from code0.config import reset_settings
 
     monkeypatch.delenv("CODE0_GITHUB_TOKEN", raising=False)
@@ -269,15 +269,15 @@ async def test_no_token_is_409_not_set_up(client, sign_in_tenant, lineage, monke
     resp = await _export(client, editor, r1.build.id)
     assert resp.status_code == 409, resp.text
     err = resp.json()["error"]
-    assert err["code"] == "conflict" and err["message"] == "GitHub export isn't set up yet."
-    assert err["detail"] == {"reason": "not_configured"}
+    assert err["code"] == "conflict" and err["message"] == "GitHub via Zer0 isn't set up for this code0 yet."
+    assert err["detail"] == {"reason": "github_not_configured"}
     assert _rows() == []
     d = (await client.get(f"/api/builds/{r1.build.id}", headers=editor.h)).json()
     assert d["github_available"] is False
     assert d["download_url"] == f"/api/builds/{r1.build.id}/download.zip"   # download still works
 
 
-async def test_empty_token_reads_as_not_set_up(client, sign_in_tenant, lineage, monkeypatch):
+async def test_empty_token_reads_as_not_configured(client, sign_in_tenant, lineage, monkeypatch):
     from code0.config import reset_settings
 
     monkeypatch.setenv("CODE0_GITHUB_TOKEN", "   ")
@@ -286,7 +286,7 @@ async def test_empty_token_reads_as_not_set_up(client, sign_in_tenant, lineage, 
     r1 = lineage.root()
     resp = await _export(client, editor, r1.build.id)
     assert resp.status_code == 409 and resp.json()["error"]["message"] == \
-        "GitHub export isn't set up yet."
+        "GitHub via Zer0 isn't set up for this code0 yet."
 
 
 async def test_viewer_cannot_export_and_other_tenant_gets_404(client, sign_in_tenant, lineage,
@@ -405,7 +405,7 @@ def test_service_start_expires_stale_exports(sign_in_tenant, lineage):
 
 async def test_job_closes_the_http_github_client(client, sign_in_tenant, lineage, github_on,
                                                  wait_export, monkeypatch):
-    """4E audit follow-up: the job closes the ``HttpGitHubClient`` it made, success or failure."""
+    """4E audit follow-up: the job closes every ``HttpGitHubClient`` it made, success or failure."""
     from code0.export import github
 
     closed = []
@@ -420,12 +420,12 @@ async def test_job_closes_the_http_github_client(client, sign_in_tenant, lineage
     r1 = lineage.root()
     ex = (await _export(client, editor, r1.build.id)).json()["export"]
     assert (await wait_export(r1.build.id, ex["id"], editor))["status"] == "done"
-    assert len(closed) == 1
-    github_on.token = "a-different-token"          # a failing job closes it too
+    assert len(closed) == 2          # the push client and the one that created the repo
+    github_on.token = "a-different-token"          # a failing job closes them too
     r2 = lineage.root(title="Again")
     ex = (await _export(client, editor, r2.build.id)).json()["export"]
     assert (await wait_export(r2.build.id, ex["id"], editor))["status"] == "failed"
-    assert len(closed) == 2
+    assert len(closed) == 4          # both again (the create client's first call is refused)
 
 
 async def test_storage_down_is_503_unavailable(client, sign_in_tenant, lineage, github_on,
@@ -622,27 +622,25 @@ def test_export_rows_survive_a_fresh_engine(sign_in_tenant, lineage, github_on):
     assert count == 1
 
 
-# ---- Round 2 R2-C: GitHub export is the owner tenant's only ---------------------------------------------
+# ---- Round 2 R3-D: every team exports into its own org (the R2 owner-only rule is gone) -----------------
 
 
-async def test_acme_export_is_refused_owner_only_and_download_still_works(
-        client, sign_in_tenant, lineage, github_on, git_calls):
-    acme = sign_in_tenant("editor", tenant="acme")
+async def test_acme_exports_into_acme_org_and_download_still_works(
+        client, zer0_tenant, lineage, zer0_on, fake_github, git_calls, wait_export):
+    """Was ``test_acme_export_is_refused_owner_only_and_download_still_works``."""
+    zer0_on.connected.update({"smalltech": "smallTechOrg", "acme": "acme-org"})
+    acme = zer0_tenant("editor", "acme")
     r1 = lineage.root(tenant="acme")
-    before = len(_rows())
     resp = await _export(client, acme, r1.build.id)
-    assert resp.status_code == 409, resp.text
-    assert resp.json()["error"] == {
-        "code": "conflict",
-        "message": "GitHub export for your team comes with GitHub via Zer0. Download the code instead.",
-        "detail": {"reason": "export_owner_only"}}
-    assert github_on.requests == [] and git_calls == [] and len(_rows()) == before
+    assert resp.status_code == 202, resp.text
+    done = await wait_export(r1.build.id, resp.json()["export"]["id"], acme)
+    name = f"acme-org/item-list-{_root_tail(r1.build.id)}"
+    assert done["status"] == "done" and done["repo_full_name"] == name, done
+    assert fake_github.ref(name, "refs/heads/main") == r1.head
+    assert not any(repo.startswith("smallTechOrg/") for repo in fake_github.repos)
+    assert all("ghs_" not in " ".join(c.argv) for c in git_calls)
     detail = await client.get(f"/api/builds/{r1.build.id}", headers=acme.h)
-    assert detail.json()["github_available"] is False
+    assert detail.json()["github_available"] is True
     assert detail.json()["download_url"] == f"/api/builds/{r1.build.id}/download.zip"
     zipped = await client.get(detail.json()["download_url"], headers=acme.h)
     assert zipped.status_code == 200 and zipped.headers["content-type"] == "application/zip"
-    # the owner tenant's own build is unaffected
-    owner = sign_in_tenant("editor")
-    mine = lineage.root()
-    assert (await _export(client, owner, mine.build.id)).status_code == 202

@@ -254,6 +254,37 @@ def test_start_fake_github_subprocess_prints_its_url(tmp_path):
     assert fake.proc.poll() is not None
 
 
+def test_start_fake_exchange_and_seeded_github_subprocesses(tmp_path):
+    import httpx
+
+    from e2e_support import FIXTURES, start_fake_exchange, start_fake_github
+
+    gh = start_fake_github("ghp_unit_token_" + "y" * 10, tmp_path / "gh",
+                           seed={"acme-org/greeter": FIXTURES / "repo_pyapp"})
+    ex = start_fake_exchange({"acme": "acme-org"}, gh.url)
+    try:
+        assert gh.bare_ref("acme-org/greeter") is not None                    # seeded: one commit on main
+        r = httpx.get(gh.url + "/repos/acme-org/greeter", headers={"Authorization": f"Bearer {gh.token}"})
+        assert r.status_code == 200 and r.json()["default_branch"] == "main"
+        doc = httpx.get(ex.url + "/.well-known/openid-configuration").json()
+        assert doc["token_endpoint"].startswith(ex.url)
+        # a dev-subject borrow works and its token is registered with the fake GitHub (another process)
+        r = httpx.post(doc["token_endpoint"], auth=("code0", ex.client_secret), data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "subject_token": "dev:acme:dev:a@acme.example",
+            "subject_token_type": "urn:zer0:params:oauth:token-type:delegation",
+            "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "audience": "github", "scope": "github:read"})
+        assert r.status_code == 200 and r.json()["github_account"] == "acme-org", r.text
+        got = httpx.get(gh.url + "/repos/acme-org/greeter",
+                        headers={"Authorization": f"Bearer {r.json()['access_token']}"})
+        assert got.status_code == 200
+    finally:
+        ex.stop()
+        gh.stop()
+    assert ex.proc.poll() is not None and gh.proc.poll() is not None
+
+
 def test_settings_forbidden_page_is_plain():
     from code0.web.routes import FORBIDDEN_SETTINGS, render_settings_forbidden
 

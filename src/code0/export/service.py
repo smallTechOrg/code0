@@ -8,14 +8,18 @@ runs ``run_export`` on a background thread (one per lineage — the partial uniq
 ``GET /api/builds/{id}/exports/{export_id}``.
 
 Rules (409 ``conflict``, plain sentences):
-- ``CODE0_GITHUB_TOKEN`` unset → "GitHub export isn't set up yet."
+- (Round 2 R3) no usable GitHub access for the person who pressed Export — a ``github:code.write``
+  token borrowed from Zer0 for them (``access.borrow``; ``GitHubAccessError`` → the route's 409/503,
+  before any row is written);
 - the build is not terminal, or has no ``repo.bundle``;
 - an export of the lineage is already pending/running;
 - a newer revision of the lineage is already on GitHub (compared with the lineage's ``done`` exports).
 
 The job: clone ``builds/<id>/repo.bundle`` (bare, fsck on, hooks off) into a temp dir; the repo is
 the one the lineage's earlier exports used (looked up with ``get_repo``), else a new
-``<org>/<slug(title)[:40]>-<root id without "b_">`` (private per ``CODE0_GITHUB_PRIVATE``; on
+``<org>/<slug(title)[:40]>-<root id without "b_">`` in the token's ``github_account`` (the team's own
+org; the job borrows for ``exports.created_by``: ``github:repo.create`` only to create, ``github:code.write``
+for the push) (private per ``CODE0_GITHUB_PRIVATE``; on
 ``name_taken`` ``-2`` then ``-3``, once each); then ``git push <clone_url> <HEAD>:refs/heads/main
 <HEAD>:refs/tags/code0-rev-<revision>`` — no force, so GitHub refuses anything that isn't a fast
 forward. Auth comes only from ``GitHubClient.push_env()`` (``GIT_CONFIG_*`` in git's environment);
@@ -36,7 +40,6 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -54,14 +57,20 @@ from code0.db.models import (
     Build,
     Export,
     ExportStatus,
+    User,
     utcnow,
 )
 from code0.errors import AppError
+from code0.github import access
+from code0.github.exchange import (
+    SCOPE_CODE_WRITE, SCOPE_REPO_CREATE, BorrowedToken, GitHubAccessError, access_error,
+)
 from code0.logging import get_logger
 from code0.storage import StorageError, get_storage
-from code0.tenancy import owner_tenant
 
-from .github import GitHubClient, GitHubError, HttpGitHubClient, git_config_env, git_config_pairs
+from .github import (
+    GitHubClient, GitHubError, git_config_env, git_config_pairs, git_origin_for,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -74,8 +83,7 @@ STALE_AFTER = timedelta(minutes=15)
 NAME_MAX = 40
 NAME_SUFFIXES = ("", "-2", "-3")
 
-NOT_SET_UP = "GitHub export isn't set up yet."
-OWNER_ONLY = "GitHub export for your team comes with GitHub via Zer0. Download the code instead."
+PERSONAL_ACCOUNT = "code0 can only create repos in a GitHub organisation."
 NOT_TERMINAL = "This build is still running — export it once it has finished."
 NO_CODE = "This build has no code to export yet."
 ALREADY_RUNNING = "An export of this build is already running."
@@ -97,26 +105,6 @@ class ExportFailed(Exception):
     def __init__(self, message: str):
         super().__init__(message)
         self.message = message
-
-
-# ---- client --------------------------------------------------------------------------------------------
-
-_client_factory: Callable[[Settings], GitHubClient] | None = None
-
-
-def make_client(settings: Settings) -> GitHubClient:
-    """The ``GitHubClient`` the job uses (``HttpGitHubClient`` on ``CODE0_GITHUB_API_URL``)."""
-    if _client_factory is not None:
-        return _client_factory(settings)
-    if settings.github_token is None:
-        raise ExportFailed(NOT_SET_UP)
-    return HttpGitHubClient(settings.github_token.get_secret_value(), settings.github_api_url)
-
-
-def set_client_factory(factory: Callable[[Settings], GitHubClient] | None) -> None:
-    """Tests: replace how the job builds its client (``None`` → the default)."""
-    global _client_factory
-    _client_factory = factory
 
 
 # ---- names ---------------------------------------------------------------------------------------------
@@ -167,12 +155,14 @@ def newest_pushed_revision(session: Session, root: str) -> int | None:
 def start_export(session: Session, build: Build, user_id: Any, settings: Settings | None = None,
                  storage=None) -> Export:
     """Check the rules and insert a ``pending`` export of ``build`` (locked by the caller). Raises
-    ``AppError`` (409/503). The caller commits, then calls ``submit(export.id)``."""
+    ``AppError`` (409/503) or ``GitHubAccessError`` (no GitHub access for the user). The caller commits, then calls ``submit(export.id)``."""
     settings = settings or get_settings()
-    if build.tenant != owner_tenant(settings):   # R2: first rule after the tenant 404 (the route's)
-        raise AppError("conflict", OWNER_ONLY, detail={"reason": "export_owner_only"})
-    if not settings.github_available:
-        raise AppError("conflict", NOT_SET_UP, detail={"reason": "not_configured"})
+    # R3: the first rule after the tenant 404 — a token borrowed for the person pressing Export.
+    # ``GitHubAccessError`` propagates (the route maps it with ``access.to_app_error``); no row yet.
+    user = session.get(User, user_id)
+    if user is None:
+        raise access_error("refused")
+    access.get_access(settings).borrow(session, user, [SCOPE_CODE_WRITE])
     if build.status not in TERMINAL_STATUSES:
         raise AppError("conflict", NOT_TERMINAL, detail={"reason": "not_terminal",
                                                          "status": build.status})
@@ -257,6 +247,8 @@ class _Job:
     root: str
     revision: int
     title: str | None
+    tenant: str = ""
+    user_id: uuid.UUID | None = None
 
 
 def _claim(export_id: uuid.UUID) -> _Job | None:
@@ -269,7 +261,8 @@ def _claim(export_id: uuid.UUID) -> _Job | None:
             return None
         row.status = ExportStatus.running.value
         return _Job(export_id=row.id, build_id=build.id, root=row.root_build_id,
-                    revision=build.revision or 1, title=build.title)
+                    revision=build.revision or 1, title=build.title, tenant=build.tenant,
+                    user_id=row.created_by)
 
 
 def _update(export_id: uuid.UUID, **values) -> None:
@@ -278,8 +271,7 @@ def _update(export_id: uuid.UUID, **values) -> None:
                   .execution_options(synchronize_session=False))
 
 
-def run_export(export_id: uuid.UUID | str, *, client: GitHubClient | None = None,
-               settings: Settings | None = None) -> str | None:
+def run_export(export_id: uuid.UUID | str, *, settings: Settings | None = None) -> str | None:
     """Run one export to the end. Returns the final status (None when there was nothing to run)."""
     export_id = uuid.UUID(str(export_id))
     job = _claim(export_id)
@@ -290,7 +282,7 @@ def run_export(export_id: uuid.UUID | str, *, client: GitHubClient | None = None
     log.info("export_started", extra={"export_id": str(export_id), "build_id": job.build_id,
                                       "revision": job.revision})
     try:
-        repo_name, repo_url, sha = _export(job, client, settings)
+        repo_name, repo_url, sha = _export(job, settings)
     except ExportFailed as exc:
         _update(export_id, status=ExportStatus.failed.value, error=exc.message, finished_at=utcnow())
         log.warning("export_failed", extra={"export_id": str(export_id), "build_id": job.build_id,
@@ -310,14 +302,14 @@ def run_export(export_id: uuid.UUID | str, *, client: GitHubClient | None = None
     return ExportStatus.done.value
 
 
-def _export(job: _Job, client: GitHubClient | None, settings: Settings) -> tuple[str, str, str]:
+def _export(job: _Job, settings: Settings) -> tuple[str, str, str]:
     deadline = time.monotonic() + EXPORT_TIMEOUT_S
     tmp_root = settings.data_path / "tmp"
     tmp_root.mkdir(parents=True, exist_ok=True)
     work = Path(tmp_root) / f"export-{job.export_id.hex}"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    owned: GitHubClient | None = None
+    client: GitHubClient | None = None
     try:
         bundle = work / "repo.bundle"
         try:
@@ -345,19 +337,19 @@ def _export(job: _Job, client: GitHubClient | None, settings: Settings) -> tuple
         if newest is not None and newest > job.revision:
             raise ExportFailed(NEWER_ON_GITHUB)
 
-        if client is None:
-            client = make_client(settings)
-            owned = client          # we made it, so we close it (its httpx pool) when done
+        write = _borrow_for_job(job, settings, [SCOPE_CODE_WRITE])
+        client = access.client_for(write, settings)
         try:
-            info = _resolve_repo(client, settings, job, previous)
+            info = _resolve_repo(client, write, settings, job, previous)
         except GitHubError as exc:
             raise ExportFailed(GITHUB_MESSAGES.get(exc.code, exc.message)) from None
+        _check_clone_origin(info.clone_url, settings)
         _update(job.export_id, repo_full_name=info.full_name, repo_url=info.html_url)
         _push(client, repo, info.clone_url, sha, job.revision, work, settings,
-              max(1.0, deadline - time.monotonic()))
+              max(1.0, deadline - time.monotonic()), token=write.token)
         return info.full_name, info.html_url, sha
     finally:
-        _close_client(owned)
+        _close_client(client)
         shutil.rmtree(work, ignore_errors=True)
 
 
@@ -372,8 +364,30 @@ def _close_client(client: object | None) -> None:
         log.warning("export_client_close_failed", exc_info=True)
 
 
-def _resolve_repo(client: GitHubClient, settings: Settings, job: _Job, previous: str | None):
-    org = settings.github_org
+def _borrow_for_job(job: _Job, settings: Settings, scopes: list[str]) -> BorrowedToken:
+    """A token for ``exports.created_by`` (whose tenant must be the build's), else ``ExportFailed``."""
+    try:
+        with session_scope() as s:
+            user = s.get(User, job.user_id) if job.user_id is not None else None
+            if user is None or user.tenant != job.tenant:
+                raise access_error("refused")
+            return access.get_access(settings).borrow(s, user, scopes)
+    except GitHubAccessError as exc:
+        log.warning("export_borrow_failed", extra={"export_id": str(job.export_id),
+                                                   "reason": exc.reason})
+        raise ExportFailed(exc.message) from None
+
+
+def _check_clone_origin(clone_url: str, settings: Settings) -> None:
+    """A token is only ever sent to the configured GitHub's git host."""
+    if not (clone_url or "").startswith(git_origin_for(settings.github_api_url)):
+        log.error("export_clone_origin_refused", extra={"clone_url_host": clone_url[:60]})
+        raise ExportFailed(PUSH_FAILED)
+
+
+def _resolve_repo(client: GitHubClient, write: BorrowedToken, settings: Settings, job: _Job,
+                  previous: str | None):
+    org = write.account
     description = f"{(job.title or 'code0 build').strip()} — built by code0"
     if previous:
         info = client.get_repo(previous)
@@ -384,22 +398,30 @@ def _resolve_repo(client: GitHubClient, settings: Settings, job: _Job, previous:
         log.info("export_repo_missing", extra={"export_id": str(job.export_id), "repo": previous})
     else:
         base = repo_base_name(job.title, job.root)
+    # Creating a repo needs its own scope (``github:repo.create``), borrowed only now.
+    creator = _borrow_for_job(job, settings, [SCOPE_REPO_CREATE])
+    create_client = access.client_for(creator, settings)
     tried = []
-    for suffix in NAME_SUFFIXES:
-        name = f"{base}{suffix}"
-        tried.append(name)
-        try:
-            info = client.create_repo(org, name, private=settings.github_private,
-                                      description=description)
-        except GitHubError as exc:
-            if exc.code == "name_taken":
-                log.info("export_name_taken", extra={"export_id": str(job.export_id),
-                                                     "repo": f"{org}/{name}"})
-                continue
-            raise
-        log.info("export_repo_created", extra={"export_id": str(job.export_id),
-                                               "repo": info.full_name})
-        return info
+    try:
+        for suffix in NAME_SUFFIXES:
+            name = f"{base}{suffix}"
+            tried.append(name)
+            try:
+                info = create_client.create_repo(org, name, private=settings.github_private,
+                                                 description=description)
+            except GitHubError as exc:
+                if exc.code == "name_taken":
+                    log.info("export_name_taken", extra={"export_id": str(job.export_id),
+                                                         "repo": f"{org}/{name}"})
+                    continue
+                if exc.code == "not_found":   # the connection is on a personal account, not an org
+                    raise ExportFailed(PERSONAL_ACCOUNT) from None
+                raise
+            log.info("export_repo_created", extra={"export_id": str(job.export_id),
+                                                   "repo": info.full_name})
+            return info
+    finally:
+        _close_client(create_client)
     raise ExportFailed(f"The repo names {', '.join(tried)} are all taken in {org} on GitHub.")
 
 
@@ -449,12 +471,15 @@ _UNAVAILABLE_RE = re.compile(
 _AUTH_RE = re.compile(r"(authorization:\s*)\S+(\s+\S+)?", re.IGNORECASE)
 
 
-def redact(text: str, settings: Settings | None = None) -> str:
-    """git output for logs: auth headers and the configured token blanked, last 600 chars."""
+def redact(text: str, settings: Settings | None = None, *tokens: str | None) -> str:
+    """git output for logs: auth headers, the configured PAT and any borrowed ``tokens`` blanked,
+    last 600 chars."""
     text = _AUTH_RE.sub(r"\1[redacted]", text or "")
-    token = settings.github_token.get_secret_value() if settings and settings.github_token else None
-    if token:
-        text = text.replace(token, "[redacted]")
+    secrets = [t for t in tokens if t]
+    if settings and settings.github_token:
+        secrets.append(settings.github_token.get_secret_value())
+    for secret in secrets:
+        text = text.replace(secret, "[redacted]")
     return text[-600:]
 
 
@@ -477,7 +502,7 @@ def _clone(bundle: Path, repo: Path, work: Path) -> str:
 
 
 def _push(client: GitHubClient, repo: Path, clone_url: str, sha: str, revision: int, work: Path,
-          settings: Settings, timeout: float) -> None:
+          settings: Settings, timeout: float, token: str | None = None) -> None:
     argv = ["git", "push", "--porcelain", "--no-verify", clone_url,
             f"{sha}:refs/heads/main", f"{sha}:refs/tags/{tag_name(revision)}"]
     try:
@@ -489,7 +514,7 @@ def _push(client: GitHubClient, repo: Path, clone_url: str, sha: str, revision: 
     text = f"{out.stdout}\n{out.stderr}"
     low = text.lower()
     log.warning("export_push_failed", extra={"returncode": out.returncode,
-                                             "output": redact(text, settings)})
+                                             "output": redact(text, settings, token)})
     if "[rejected]" in low or "non-fast-forward" in low or "fetch first" in low \
             or "already exists" in low or "! [remote rejected]" in low:
         raise ExportFailed(PUSH_REJECTED)
@@ -501,6 +526,6 @@ def _push(client: GitHubClient, repo: Path, clone_url: str, sha: str, revision: 
     raise ExportFailed(PUSH_FAILED)
 
 
-__all__ = ["start_export", "run_export", "submit", "join_all", "expire_stale", "make_client",
-           "set_client_factory", "slugify", "repo_base_name", "tag_name", "git_env", "run_git",
-           "redact", "ExportFailed", "NOT_SET_UP", "NEWER_ON_GITHUB", "ALREADY_RUNNING"]
+__all__ = ["start_export", "run_export", "submit", "join_all", "expire_stale", "slugify",
+           "repo_base_name", "tag_name", "git_env", "run_git", "redact", "ExportFailed",
+           "NEWER_ON_GITHUB", "ALREADY_RUNNING", "PERSONAL_ACCOUNT"]

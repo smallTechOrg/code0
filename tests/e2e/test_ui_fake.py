@@ -49,6 +49,7 @@ from e2e_support import (
     read_events,
     read_worker_probe,
     seed_iterate_parent,
+    start_fake_exchange,
     start_fake_github,
     start_server,
     stop_server,
@@ -297,13 +298,13 @@ def test_editor_walk_idea_to_demo(server, context):
     assert "PRIVATE-NARRATION" not in page.content() and "SECRET-THINKING" not in page.content()
 
     # Phase 4: the result's code actions are real (no labelled stubs left); this server has no
-    # CODE0_GITHUB_TOKEN, so the export button says why it is off
+    # GitHub connection, so the export button says why it is off
     living = page.get_by_test_id("living")
     expect(living.get_by_test_id("download-repo")).to_have_attribute("href", f"/api/builds/{build_id}/download.zip")
     expect(living).to_contain_text("Get the code")
     expect(living).to_contain_text("Ask for a change")
     expect(living.get_by_test_id("export-github")).to_have_count(0)  # L3: a muted line, not a disabled button
-    expect(living.get_by_test_id("export-unavailable")).to_have_text("GitHub export isn't set up for this team yet.")
+    expect(living.get_by_test_id("export-unavailable")).to_have_text("Connect GitHub for your team in Zer0 to export.")
     expect(living.get_by_test_id("iterate-input")).to_be_visible()
     expect(living.get_by_test_id("iterate-history")).to_contain_text(IDEA)
     expect(page.get_by_test_id("revision-label")).to_be_hidden()  # an original build: no revision line
@@ -1287,7 +1288,7 @@ def test_phase3_walk_notify_timeout_partial_demo_hint_retry(server3, notify_fake
 
     # Phase 4: no labelled stubs remain — Download / Export (off: no token here) / Iterate are real
     expect(page.get_by_test_id("download-repo")).to_be_visible()
-    expect(page.get_by_test_id("export-unavailable")).to_have_text("GitHub export isn't set up for this team yet.")
+    expect(page.get_by_test_id("export-unavailable")).to_have_text("Connect GitHub for your team in Zer0 to export.")
     expect(page.get_by_test_id("iterate-input")).to_be_enabled()
     expect(page.get_by_test_id("settings-link")).to_have_count(0)  # an editor
     expect(page.locator(".chip-stub")).to_have_count(0)
@@ -1425,7 +1426,16 @@ def github4(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def server4(tmp_path_factory, github4):
+def exchange4(github4):
+    """R3-D: the fake Zer0 token exchange (its tokens work on ``github4``); ``smalltech`` and ``acme``
+    have GitHub connected, ``beta`` does not."""
+    fake = start_fake_exchange({"smalltech": "smallTechOrg", "acme": "acme-org"}, github4.url)
+    yield fake
+    fake.stop()
+
+
+@pytest.fixture(scope="module")
+def server4(tmp_path_factory, github4, exchange4):
     from cryptography.fernet import Fernet
 
     base = tmp_path_factory.mktemp("ui_fake_p4")
@@ -1440,7 +1450,8 @@ def server4(tmp_path_factory, github4):
         "FAKE_CLAUDE_SCENARIO": str(scenario), "CODE0_INTAKE_MIN_ROUNDS": "1",
         "CODE0_INTAKE_MAX_ROUNDS": "2", "CODE0_SESSION_SECRET": "e2e-secret-" + "w" * 40,
         "CODE0_NOTIFIER": "none",
-        "CODE0_GITHUB_TOKEN": GITHUB_TOKEN, "CODE0_GITHUB_API_URL": github4.url,
+        "CODE0_GITHUB_SOURCE": "zer0", "CODE0_GITHUB_API_URL": github4.url,
+        "CODE0_ZER0_ISSUER": exchange4.url, "CODE0_ZER0_CLIENT_SECRET": exchange4.client_secret,
         "CODE0_CREDENTIALS_STORE": "db", "CODE0_CREDENTIALS_KEY": Fernet.generate_key().decode(),
         **worker_probe_env(probe),
     }, data_dir=base / "data", log_path=base / "server.log")
@@ -1820,26 +1831,62 @@ def test_r2_isolation_in_the_ui(server4, browser):
         owner_api.close()
 
 
-def test_r2_export_unavailable_for_acme_editor_on_finished_build(server4, browser):
-    page = _team_page(browser, server4, "acme", "editor")
+def _finished_build_as(server, browser, tenant: str, idea: str):
+    """A dev-login editor of ``tenant`` builds a tiny page with the fake CLI; returns (page, api, id)
+    once the build is finished (the caller closes both)."""
+    page = _team_page(browser, server, tenant, "editor")
     page.get_by_test_id("skip-intake").check()
-    page.get_by_test_id("idea-input").fill("a tiny acme page to check the export line")
+    page.get_by_test_id("idea-input").fill(idea)
     page.get_by_test_id("start-build").click()
     expect(page).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"))
     build_id = page.url.rsplit("/", 1)[1]
-    api = Api(server4.url, "editor-acme@example.com", "editor", tenant="acme")
+    api = Api(server.url, f"editor-{tenant}@example.com", "editor", tenant=tenant)
+    expect(page.get_by_test_id("download-repo")).to_be_visible(timeout=240_000)
+    return page, api, build_id
+
+
+def test_r3_acme_editor_exports_into_acme_org(server4, github4, browser):
+    page, api, build_id = _finished_build_as(server4, browser, "acme", "a tiny acme page to export")
     try:
-        try:
-            expect(page.get_by_test_id("download-repo")).to_be_visible(timeout=240_000)
-            expect(page.get_by_test_id("export-unavailable")).to_have_text(
-                "GitHub export isn't set up for this team yet.")
-            expect(page.get_by_test_id("export-github")).to_have_count(0)
-        finally:
-            if api.get(f"/api/builds/{build_id}").json()["status"] not in TERMINAL_STATUSES:
-                _cancel_and_wait(api, build_id)
+        expect(page.get_by_test_id("export-unavailable")).to_have_count(0)
+        export = page.get_by_test_id("export-github")
+        expect(export).to_have_text("Export to GitHub")
+        export.click()
+        expect(page.get_by_test_id("export-status")).to_contain_text("Exported to acme-org/", timeout=60_000)
+        name = page.get_by_test_id("export-link").inner_text()
+        assert name.startswith("acme-org/") and github4.bare_ref(name) is not None
+        assert GITHUB_TOKEN not in server4.log_text() and "ghs_" not in server4.log_text()
     finally:
+        if api.get(f"/api/builds/{build_id}").json()["status"] not in TERMINAL_STATUSES:
+            _cancel_and_wait(api, build_id)
         api.close()
         page.context.close()
+
+
+def test_r3_beta_editor_without_a_connection_gets_the_plain_409_sentence(server4, github4, browser):
+    """A dev-login editor always has a (local stand-in) subject, so ``github_available`` is true for any
+    team; ``beta`` has no GitHub connection in the fake Zer0, so pressing Export shows Zer0's refusal
+    as the API's plain sentence and nothing reaches GitHub. (The "Connect GitHub … to export." line is
+    covered where no GitHub access is configured at all — the Phase 3 / R2 walks above.)"""
+    page, api, build_id = _finished_build_as(server4, browser, "beta", "a tiny beta page, no github")
+    try:
+        expect(page.get_by_test_id("export-github")).to_have_text("Export to GitHub")
+        page.get_by_test_id("export-github").click()
+        expect(page.get_by_test_id("export-error")).to_contain_text(
+            "Connect GitHub for your team in Zer0 first.")
+        assert api.get(f"/api/builds/{build_id}").json()["exports"] == []     # no row was written
+        assert not any(n.startswith("beta") for n in github4_repo_names(github4))
+        expect(page.get_by_test_id("download-repo")).to_be_visible()      # download always works
+    finally:
+        if api.get(f"/api/builds/{build_id}").json()["status"] not in TERMINAL_STATUSES:
+            _cancel_and_wait(api, build_id)
+        api.close()
+        page.context.close()
+
+
+def github4_repo_names(github4) -> list[str]:
+    """``owner/name`` of every bare repo under the fake GitHub's root."""
+    return [str(p.relative_to(github4.root))[:-4] for p in github4.root.glob("*/*.git")]
 
 
 @pytest.mark.parametrize("tenant", ["smalltech", "longslug99"])

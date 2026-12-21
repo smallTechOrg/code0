@@ -2,15 +2,16 @@
 
 - ``POST /api/builds/{id}/export/github`` (editor) → 202 ``{export: {id, status: "pending", …}}``; the
   job runs on a background thread (``service.submit``) after the row is committed. 409 ``conflict``
-  for the rules in ``service.start_export`` (incl. "GitHub export isn't set up yet.").
+  for the rules in ``service.start_export``; Round 2 R3: before any row, a ``github:code.write`` token is
+  borrowed from Zer0 for the session user — no usable connection is a GitHub access error
+  (``access.to_app_error``: 409 ``github_*`` with the plain sentence, 503 when Zer0 is down).
 - ``GET /api/builds/{id}/exports/{export_id}`` (viewer) → ``{id, status, repo_full_name, repo_url,
   pushed_sha, error, created_at, finished_at}``; the export must belong to the build's lineage.
 - ``GET /api/builds/{id}/download.zip`` (viewer) → a streamed zip of HEAD (``download.py``).
 
 All three are tenant-isolated: a build of another tenant is 404 ``not_found`` (``auth.scope.load_build``
-via ``builds.routes._load``). R2: GitHub export is the owner tenant's only (409 ``export_owner_only`` for
-any other tenant, ``service.start_export``); the download works for every tenant.
-Responses never carry the token (the service never reads it outside ``make_client``).
+via ``builds.routes._load``). Every team exports into its own org (the R2 owner-only rule is gone); the
+download works for every tenant. Responses never carry a token (the service holds it in memory only).
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ from code0.auth.sessions import CurrentUser
 from code0.db.engine import session_scope
 from code0.db.models import Export
 from code0.errors import AppError
+from code0.github import access
+from code0.github.exchange import GitHubAccessError
 from code0.logging import get_logger
 from code0.storage import get_storage
 
@@ -57,7 +60,10 @@ def export_github(build_id: str, body: ExportBody | None = None,
     with session_scope() as s:
         build = _load(s, user, build_id, for_update=True)
         refuse_repo_change(build, "export")
-        row = service.start_export(s, build, user.user_id)
+        try:
+            row = service.start_export(s, build, user.user_id)
+        except GitHubAccessError as e:
+            raise access.to_app_error(e) from None
         s.flush()
         out = export_out(row)
         export_id = row.id

@@ -554,13 +554,10 @@ class FakeGitHubProc:
                 self.proc.wait(timeout=10)
 
 
-def start_fake_github(token: str, root: Path, timeout: float = 20) -> FakeGitHubProc:
-    """``python tests/fixtures/fake_github.py --port 0 --token T --root DIR`` → its URL (from the
-    ``FAKE_GITHUB_URL=…`` line). The caller stops it (``.stop()``)."""
-    root.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen([sys.executable, str(FIXTURES / "fake_github.py"), "--port", "0",
-                             "--token", token, "--root", str(root)],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def _spawn_fake(argv: list[str], prefix: str, what: str, timeout: float) -> tuple[subprocess.Popen, str]:
+    """Start a fake's CLI and return ``(process, url)`` parsed from its first ``<prefix>=<url>`` line."""
+    proc = subprocess.Popen([sys.executable, *argv], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True)
     deadline = time.monotonic() + timeout
     url = None
     while time.monotonic() < deadline and url is None:
@@ -569,12 +566,56 @@ def start_fake_github(token: str, root: Path, timeout: float = 20) -> FakeGitHub
             if proc.poll() is not None:
                 break
             continue
-        if line.startswith("FAKE_GITHUB_URL="):
+        if line.startswith(prefix + "="):
             url = line.split("=", 1)[1].strip()
     if url is None:
         proc.kill()
-        raise RuntimeError("fake_github.py did not print FAKE_GITHUB_URL")
+        raise RuntimeError(f"{what} did not print {prefix}")
+    return proc, url
+
+
+def start_fake_github(token: str, root: Path, timeout: float = 20,
+                      seed: dict[str, Path] | None = None) -> FakeGitHubProc:
+    """``python tests/fixtures/fake_github.py --port 0 --token T --root DIR [--seed owner/name=DIR …]`` →
+    its URL (from the ``FAKE_GITHUB_URL=…`` line). ``seed`` maps ``"owner/name"`` to a directory whose
+    files become the repo's one commit. The caller stops it (``.stop()``)."""
+    root.mkdir(parents=True, exist_ok=True)
+    argv = [str(FIXTURES / "fake_github.py"), "--port", "0", "--token", token, "--root", str(root)]
+    for full_name, source in (seed or {}).items():
+        argv += ["--seed", f"{full_name}={source}"]
+    proc, url = _spawn_fake(argv, "FAKE_GITHUB_URL", "fake_github.py", timeout)
     return FakeGitHubProc(url, token, root, proc)
+
+
+@dataclass
+class FakeExchangeProc:
+    url: str
+    client_secret: str
+    proc: subprocess.Popen
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+
+
+def start_fake_exchange(connect: dict[str, str], github_url: str,
+                        client_secret: str = "e2e-fake-zer0-secret-" + "x" * 16,
+                        timeout: float = 20) -> FakeExchangeProc:
+    """``python tests/fixtures/fake_zer0_exchange.py --port 0 --client-secret S --github-url URL
+    --connect tenant=org …`` → its URL (from the ``FAKE_ZER0_URL=…`` line). Point the server at it with
+    ``CODE0_ZER0_ISSUER=<url>`` and ``CODE0_ZER0_CLIENT_SECRET=<client_secret>``; its tokens are
+    registered with the fake GitHub at ``github_url``. The caller stops it (``.stop()``)."""
+    argv = [str(FIXTURES / "fake_zer0_exchange.py"), "--port", "0", "--client-secret", client_secret,
+            "--github-url", github_url]
+    for tenant, org in connect.items():
+        argv += ["--connect", f"{tenant}={org}"]
+    proc, url = _spawn_fake(argv, "FAKE_ZER0_URL", "fake_zer0_exchange.py", timeout)
+    return FakeExchangeProc(url, client_secret, proc)
 
 
 # ---- close-out: a real build, then a real iterate (tests/e2e/test_real_build_iterate.py) -----------------

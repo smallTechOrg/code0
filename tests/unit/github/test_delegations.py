@@ -108,11 +108,10 @@ def test_exchange_at_sign_in_never_raises(make_user, settings, monkeypatch):
     # not configured: a quiet no-op
     delegations.exchange_at_sign_in("a.b.c", user, settings)
 
-    class Boom:
-        def __init__(self, *a, **k):
-            raise RuntimeError("kaboom")
+    def boom(*a, **k):
+        raise RuntimeError("kaboom")
 
-    monkeypatch.setattr(delegations, "Zer0Exchange", Boom)
+    monkeypatch.setattr(delegations, "shared_exchange", boom)
     monkeypatch.setattr(delegations, "is_configured", lambda s: True)
     delegations.exchange_at_sign_in("a.b.c", user, settings)
     with session_scope() as s:

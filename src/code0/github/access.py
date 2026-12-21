@@ -20,7 +20,8 @@ from code0.errors import AppError
 from code0.export.github import GitHubClient, GitHubError, HttpGitHubClient, RepoInfo
 from code0.github import delegations
 from code0.github.exchange import (
-    BorrowedToken, GitHubAccessError, Zer0Exchange, access_error, is_configured,
+    BorrowedToken, GitHubAccessError, access_error, is_configured, reset_shared_exchanges,
+    shared_exchange,
 )
 from code0.logging import get_logger
 
@@ -89,7 +90,7 @@ class Zer0Access:
                 return hit
             self._cache.pop(key, None)
         subject = delegations.subject_for(session, user, settings)
-        token = Zer0Exchange(settings).borrow(subject, wanted, tenant=user.tenant, sub=user.sub)
+        token = shared_exchange(settings).borrow(subject, wanted, tenant=user.tenant, sub=user.sub)
         with self._lock:
             self._cache[key] = token
             self._cache.move_to_end(key)
@@ -171,6 +172,7 @@ def reset_caches() -> None:
                 clear()
     with _status_lock:
         _status_cache.clear()
+    reset_shared_exchanges()
 
 
 def client_for(token: BorrowedToken, settings: Settings | None = None) -> GitHubClient:
