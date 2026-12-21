@@ -8,8 +8,8 @@ code0 is one Python web service, one demos app and one worker entrypoint, sharin
 - **Service** (`uv run python -m code0`): serves the UI (static pages; Round 2 R1: a public landing page
   at `/` for signed-out visitors), the JSON + SSE API, the internal ask-bridge / worker / demos / tick API,
   and Zer0 sign-in. It runs the intake rounds (short `claude -p` calls) and the background work: the
-  **dispatcher** (one build at a time per tenant; Round 2 R2: per **Claude login pool** — "Multi-tenant
-  (Round 2 R2)"; worker watchdog), **intake advancing** (when a card is
+  **dispatcher** (one build at a time per **Claude login pool** — Round 2 R2, "Multi-tenant
+  (Round 2 R2)"; before R2: per tenant; worker watchdog), **intake advancing** (when a card is
   answered or times out) and the **outbox sweep**. Phase 5: that work runs from `POST /internal/tick`
   (Cloud Scheduler, every minute) and from a rate-limited per-request nudge, so nothing waits for a person
   to open code0 ("Hardening (Phase 5)" → "Background work while scaled to zero"). **Locally** it also runs
