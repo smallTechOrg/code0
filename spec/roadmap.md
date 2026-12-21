@@ -55,12 +55,11 @@ status ("paused: limit hit, resumes ~14:30"). code0 never streams the raw agent 
 
 - Streaming the full agent transcript or thinking to the UI (raw log is kept in storage only).
 - MVP stacks other than a Python web app (FastAPI or Flask) with SQLite; MVPs needing other databases, Node frontends with a build step, or external paid API keys.
-- Running more than one build at a time per tenant.
+- Running more than one build at a time per Claude login (a team with its own login has its own slot; all teams on the shared owner login share one).
 - Persisting demo data (demo SQLite data is ephemeral; it resets when the demo restarts).
 - Billing, per-user quotas, API-key–based Claude usage.
 - Answering question cards from inside Slack (notifications link to the build page; answers happen there).
 - Importing an arbitrary existing repository (Phase 4 iterates only on code0's own builds; see Phase 4 → "Scope decision"). Round 2 R3 adds "change an existing repo → pull request" (no demo, never merged); importing a repo as a code0 build stays out.
-- Signing in people from more than one Zer0 tenant per deployment (data and Claude logins are keyed by tenant so this can come later). **Removed when Round 2 R2 lands** (R2's last slice deletes this line).
 
 ## Phases of Development
 

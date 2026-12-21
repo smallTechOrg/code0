@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
+from code0.tenancy import valid_slug
 from e2e_support import Api, db_url, prepare_database, start_server, stop_server
 
 BASE_URL = os.environ.get("CODE0_E2E_BASE_URL", "").strip().rstrip("/")
@@ -40,6 +41,11 @@ SESSION_COOKIE = os.environ.get("CODE0_E2E_SESSION_COOKIE", "").strip()
 # Remote mode drives the deployed service (its own Claude login) → only CODE0_REAL_E2E=1 is needed.
 pytestmark = ([] if BASE_URL else [pytest.mark.real_claude]) + [
     pytest.mark.real_e2e, pytest.mark.timeout(4 * 3600)]
+
+# Round 2 R2-F: CODE0_E2E_TENANT=<slug> runs the build as a dev-login editor of a SECOND tenant that has no
+# Claude login of its own (it builds on the owner login). Local mode only; ignored with CODE0_E2E_BASE_URL.
+E2E_TENANT = "" if BASE_URL else os.environ.get("CODE0_E2E_TENANT", "").strip()
+OWNER_TENANT = "smalltech"
 
 PORT = 8012
 DB_NAME = "code0_1f_real_test"
@@ -69,10 +75,15 @@ def server(tmp_path_factory):
                         "code0_session cookie; the deployed service has no dev login)")
         yield RemoteServer(BASE_URL)
         return
+    if E2E_TENANT and (not valid_slug(E2E_TENANT) or E2E_TENANT == OWNER_TENANT):
+        pytest.fail(f"CODE0_E2E_TENANT={E2E_TENANT!r} must be a valid team slug other than {OWNER_TENANT!r}")
     base = tmp_path_factory.mktemp("real_build")
     url = db_url(DB_NAME)
     prepare_database(url)
+    tenant_env = ({"CODE0_CREDENTIALS_STORE": "db", "CODE0_ZER0_TENANT": OWNER_TENANT}
+                  if E2E_TENANT else {})
     srv = start_server(PORT, {
+        **tenant_env,
         "CODE0_ENV_FILE": None,      # read .env (token, harness) from the project root
         "CODE0_CLAUDE_BIN": None,    # the real CLI (from .env or the default `claude`)
         "CODE0_DATABASE_URL": url, "CODE0_INTAKE_MIN_ROUNDS": "1", "CODE0_INTAKE_MAX_ROUNDS": "2",
@@ -184,7 +195,11 @@ def test_real_todo_build_end_to_end(server, api_factory):
         api = Api(server.url, "", "editor", session_cookie=SESSION_COOKIE)
         assert api.me["role"] in ("editor", "admin"), api.me
     else:
-        api = api_factory(server.url, "gate@smalltech.in", "editor", "Gate")
+        api = api_factory(server.url, "gate@smalltech.in", "editor", "Gate", tenant=E2E_TENANT or None)
+        if E2E_TENANT:
+            me = api.me
+            assert me["tenant"] == E2E_TENANT and me["owner_tenant"] is False, me
+            assert me["claude_login"] == {"source": "owner", "shared": True}, me
     r = api.post("/api/builds", json={"idea": IDEA, "scope": "phase1"})
     assert r.status_code == 201, r.text
     build_id = r.json()["id"]
@@ -229,6 +244,18 @@ def test_real_todo_build_end_to_end(server, api_factory):
         url, marker = _round_trip(client, prefix, page.text)
         print(f"  MVP round-trip via {demos_base}{url}: {marker!r} listed back")
 
+    if E2E_TENANT:
+        # (d) the demo opens from a client with no cookies at all
+        with httpx.Client(timeout=30, follow_redirects=True) as anon:
+            r = _get_app(anon, demo_url)
+            assert r.status_code == 200, (r.status_code, r.text[:300])
+        # (e) another tenant (smalltech, viewer) gets 404 on the build and never lists it
+        other = api_factory(server.url, "other@smalltech.in", "viewer", "Other", tenant=OWNER_TENANT)
+        assert other.me["tenant"] == OWNER_TENANT, other.me
+        assert other.get(f"/api/builds/{build_id}").status_code == 404
+        listed = other.get("/api/builds")
+        assert listed.status_code == 200 and build_id not in listed.text
+
     # Phase 1 gate step 6: structured logs for the run (local server only)
     log = server.log_text()
     if log is None:
@@ -243,3 +270,19 @@ def test_real_todo_build_end_to_end(server, api_factory):
     assert re.search(rf'"event":\s*"demo".*"build_id":\s*"{build_id}".*"action":\s*"started"', log) \
         or re.search(rf'"event":\s*"demo".*"action":\s*"started".*"build_id":\s*"{build_id}"', log), \
         "no demo action=started line"
+
+    if E2E_TENANT:
+        # (f) the dispatcher started it on the shared owner pool, for the second tenant
+        starts = []
+        for line in log.splitlines():
+            if '"dispatch"' not in line or build_id not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("event") == "dispatch" and rec.get("build_id") == build_id \
+                    and rec.get("action") == "pool_start":
+                starts.append(rec)
+        assert starts, "no dispatch action=pool_start line for the build"
+        assert all(r.get("pool") == "owner" and r.get("tenant") == E2E_TENANT for r in starts), starts

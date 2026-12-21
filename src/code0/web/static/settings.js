@@ -21,7 +21,9 @@
       if (st.updated_by && st.updated_by.name) saved.push("by " + st.updated_by.name);
       return "This team's own Claude login" + (saved.length ? " (" + saved.join(" ") + ")" : "");
     }
-    if (st.source === "owner") return "smallTech owner's Claude Pro (fallback)";
+    if (st.source === "owner") {
+      return st.shared ? "smallTech's shared Claude login" : "smallTech's Claude login (set by the code0 operator)";
+    }
     return "No Claude login — builds can't start";
   }
 
@@ -34,6 +36,11 @@
   function checkLine(check) {
     var line = $("claude-token-check");
     line.className = "";
+    if (status && status.shared) {
+      line.className = "muted";
+      line.textContent = "Test login checks your team's own login.";
+      return;
+    }
     if (status && status.source === "none") {
       line.className = "muted";
       line.textContent = "Save a login first.";
@@ -65,7 +72,9 @@
     var perTeam = st.store !== "env";
     $("claude-token-form").hidden = !perTeam;
     $("claude-token-remove").hidden = !(perTeam && st.source === "tenant");
-    $("claude-token-test").disabled = st.source === "none";
+    $("claude-token-test").disabled = st.source === "none" || !!st.shared;
+    $("claude-shared-note").hidden = !st.shared;
+    $("claude-default-note").hidden = !st.default_for_others;
     $("claude-current").hidden = !perTeam && st.source === "none";
     $("claude-current").classList.toggle("is-last", !perTeam);   // env store: no empty ruled row below
     checkLine(st.check);
@@ -128,13 +137,15 @@
         showError(e.message);   // e.g. "Try again in a minute."
       }
       test.textContent = "Test login";
-      test.disabled = !!status && status.source === "none";
+      test.disabled = !!status && (status.source === "none" || !!status.shared);
     });
 
     var remove = $("claude-token-remove");
     remove.addEventListener("click", async function () {
-      if (!window.confirm("Remove this team's Claude login? New builds will use smallTech's shared login " +
-                          "(or can't start if there isn't one).")) return;
+      var msg = status && status.default_for_others
+        ? "Remove this login? Teams without their own login will use the code0 operator's login."
+        : "Remove this team's Claude login? New builds will use smallTech's shared login and take turns with other teams.";
+      if (!window.confirm(msg)) return;
       showError("");
       remove.disabled = true;
       try {

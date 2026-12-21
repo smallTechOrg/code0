@@ -302,6 +302,12 @@
         explain = explain || "Claude is available — builds run normally.";
       }
       info.textContent = explain;
+      // Round 2 R2-F: a team on the shared owner login is told so (the state shown is the shared pool's).
+      var shared = st.shared !== undefined ? !!st.shared : !!(state.me && state.me.claude_login && state.me.claude_login.shared);
+      if (shared) {
+        info.appendChild(el("span", { class: "popover-shared", testid: "claude-status-shared",
+          text: "Your team uses smallTech's shared Claude login — builds from every team on it take turns." }));
+      }
       btn.dataset.state = st.state;
     } catch (e) {
       if (e.status !== 401) {
@@ -343,6 +349,10 @@
       el("button", { type: "submit", class: "btn btn-link", testid: "sign-out", text: "Sign out" }),
     ]);
     bar.appendChild(el("a", { href: "/", class: "logo", text: "code0" }));
+    if (me.tenant) {
+      bar.appendChild(el("span", { class: "tenant-chip", testid: "tenant-name", title: "Your team in Zer0",
+                                   "aria-label": "Team: " + me.tenant, text: me.tenant }));
+    }
     bar.appendChild(claudePill());
     bar.appendChild(el("span", { class: "spacer" }));
     if (!isEditor()) bar.appendChild(el("span", { class: "badge badge-grey", testid: "view-only", text: "View only" }));

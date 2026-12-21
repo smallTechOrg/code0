@@ -325,6 +325,13 @@
       return;
     }
     var admin = c.isAdmin();
+    var cl = me.claude_login || {};
+    var acct = null;
+    if (cl.source === "tenant") acct = "Builds run on this team's own Claude login.";
+    else if (cl.source === "none") acct = "No Claude login yet — builds can't start.";
+    else if (me.owner_tenant) acct = "Builds run on smallTech's Claude login — the default for teams without their own.";
+    else if (cl.shared) acct = "Builds run on smallTech's shared Claude login and take turns with other teams.";
+    if (acct) document.getElementById("claude-account-text").textContent = acct;
     document.getElementById("claude-account-admin").hidden = !admin;
     document.getElementById("claude-account-other").hidden = admin;
     if (c.isEditor()) {

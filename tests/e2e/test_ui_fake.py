@@ -37,6 +37,8 @@ import pytest
 from playwright.sync_api import Page, expect, sync_playwright
 
 from e2e_support import (
+    TERMINAL_STATUSES,
+    Api,
     FIXTURES,
     b3_violations,
     db_url,
@@ -113,7 +115,7 @@ def context(browser):
     ctx.close()
 
 
-def dev_login(page: Page, base: str, role: str, email: str, name: str) -> None:
+def dev_login(page: Page, base: str, role: str, email: str, name: str, tenant: str = "") -> None:
     page.goto(base + "/")
     expect(page).to_have_url(base + "/")                       # Round 2 R1: signed-out "/" is the landing
     expect(page.get_by_test_id("landing")).to_be_visible()
@@ -122,6 +124,8 @@ def dev_login(page: Page, base: str, role: str, email: str, name: str) -> None:
     page.get_by_test_id("dev-email").fill(email)
     page.get_by_test_id("dev-name").fill(name)
     page.get_by_test_id("dev-role").select_option(role)
+    if tenant:      # Round 2 R2-F: the dev form's Team field (empty = the owner tenant)
+        page.get_by_test_id("dev-tenant").fill(tenant)
     page.get_by_test_id("dev-submit").click()
     expect(page).to_have_url(base + "/")
     expect(page.get_by_test_id("current-user")).to_contain_text(name)
@@ -1630,7 +1634,7 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
         expect(apage.get_by_test_id("settings-title")).to_have_text("Settings — smalltech")
         login = apage.get_by_test_id("claude-login")
         source = login.get_by_test_id("claude-login-source")
-        expect(source).to_have_text("smallTech owner's Claude Pro (fallback)")
+        expect(source).to_have_text("smallTech's Claude login (set by the code0 operator)")
         expect(login.get_by_test_id("claude-login-store")).to_have_text("Saved encrypted in the database")
         expect(login.get_by_test_id("claude-token-remove")).to_be_hidden()
         token_input = login.get_by_test_id("claude-token-input")
@@ -1669,7 +1673,7 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
         # Remove (confirm dialog) → back to the owner's login
         apage.once("dialog", lambda d: d.accept())
         login.get_by_test_id("claude-token-remove").click()
-        expect(source).to_have_text("smallTech owner's Claude Pro (fallback)")
+        expect(source).to_have_text("smallTech's Claude login (set by the code0 operator)")
         expect(login.get_by_test_id("claude-token-remove")).to_be_hidden()
     finally:
         actx.close()
@@ -1682,3 +1686,172 @@ def test_phase4_walk_download_export_iterate_settings(server4, github4, context,
     assert resp.status == 403
     expect(page.get_by_test_id("forbidden-message")).to_have_text("Only code0 admins can change settings")
     expect(page.get_by_test_id("claude-token-input")).to_have_count(0)
+
+
+# ---- Round 2 R2-F: the team chip, the shared login, Settings for every team, isolation in the UI ----------
+
+R2_SHOTS = os.environ.get("CODE0_SHOTS_DIR")
+SHARED_SENTENCE = "Your team uses smallTech's shared Claude login — builds from every team on it take turns."
+SHARED_NOTE = ("Your team builds on smallTech's shared Claude login. Builds from every team on it run one at a "
+               "time, so yours may wait. Save your team's own login below to get your own build slot.")
+R2_TOKEN = "sk-ant-oat01-r2f-" + "Z" * 40
+
+
+def r2_shot(page: Page, name: str) -> None:
+    if R2_SHOTS:
+        Path(R2_SHOTS).mkdir(parents=True, exist_ok=True)
+        page.wait_for_timeout(300)
+        page.screenshot(path=str(Path(R2_SHOTS) / f"{name}.png"), full_page=True)
+
+
+def _team_page(browser, server, tenant: str, role: str, viewport=None) -> Page:
+    ctx = browser.new_context(viewport=viewport or {"width": 1280, "height": 900})
+    ctx.set_default_timeout(20_000)
+    page = ctx.new_page()
+    dev_login(page, server.url, role, f"{role}-{tenant}@example.com", f"{role.title()} {tenant}", tenant)
+    return page
+
+
+def test_r2_team_chip_acme_and_smalltech(server4, browser):
+    acme = _team_page(browser, server4, "acme", "admin")
+    chip = acme.get_by_test_id("tenant-name")
+    expect(chip).to_be_visible()
+    expect(chip).to_have_text("acme")
+    expect(chip).to_have_attribute("title", "Your team in Zer0")
+    expect(chip).to_have_attribute("aria-label", "Team: acme")
+    r2_shot(acme, "r2-header-acme-1280")
+    acme.set_viewport_size({"width": 375, "height": 800})
+    expect(chip).to_be_visible()
+    assert acme.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    assert_topbar_one_row(acme, "acme chip")
+    r2_shot(acme, "r2-header-acme-375")
+    small = _team_page(browser, server4, "smalltech", "admin")
+    expect(small.get_by_test_id("tenant-name")).to_have_text("smalltech")
+    acme.context.close()
+    small.context.close()
+
+
+def test_r2_claude_pill_shared_line_and_account_card(server4, browser):
+    acme = _team_page(browser, server4, "acme", "editor")
+    acme.get_by_test_id("claude-status").click()
+    expect(acme.get_by_test_id("claude-status-info")).to_be_visible()
+    expect(acme.get_by_test_id("claude-status-shared")).to_have_text(SHARED_SENTENCE)
+    expect(acme.get_by_test_id("claude-account-text")).to_have_text(
+        "Builds run on smallTech's shared Claude login and take turns with other teams.")
+    small = _team_page(browser, server4, "smalltech", "editor")
+    small.get_by_test_id("claude-status").click()
+    expect(small.get_by_test_id("claude-status-info")).to_be_visible()
+    expect(small.get_by_test_id("claude-status-shared")).to_have_count(0)
+    expect(small.get_by_test_id("claude-account-text")).to_have_text(
+        "Builds run on smallTech's Claude login — the default for teams without their own.")
+    acme.context.close()
+    small.context.close()
+
+
+def test_r2_settings_shared_note_save_remove_and_owner_default_note(server4, browser):
+    page = _team_page(browser, server4, "acme", "admin")
+    page.goto(server4.url + "/settings")
+    login = page.get_by_test_id("claude-login")
+    expect(login.get_by_test_id("claude-shared-note")).to_have_text(SHARED_NOTE)
+    expect(login.get_by_test_id("claude-default-note")).to_be_hidden()
+    expect(login.get_by_test_id("claude-login-source")).to_have_text("smallTech's shared Claude login")
+    expect(login.get_by_test_id("claude-token-test")).to_be_disabled()
+    expect(login.get_by_test_id("claude-token-check")).to_have_text("Test login checks your team's own login.")
+    r2_shot(page, "r2-settings-acme-1280")
+    login.get_by_test_id("claude-token-input").fill(R2_TOKEN[:40])
+    login.get_by_test_id("claude-token-save").click()
+    expect(login.get_by_test_id("claude-token-saved")).to_have_text("Saved")
+    expect(login.get_by_test_id("claude-shared-note")).to_be_hidden()
+    expect(login.get_by_test_id("claude-login-source")).to_contain_text("This team's own Claude login")
+    expect(login.get_by_test_id("claude-token-test")).to_be_enabled()
+    dialogs: list[str] = []
+    page.once("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+    login.get_by_test_id("claude-token-remove").click()
+    expect(login.get_by_test_id("claude-shared-note")).to_be_visible()
+    assert dialogs == ["Remove this team's Claude login? New builds will use smallTech's shared login and "
+                       "take turns with other teams."], dialogs
+    page.context.close()
+
+    owner = _team_page(browser, server4, "smalltech", "admin")
+    owner.goto(server4.url + "/settings")
+    expect(owner.get_by_test_id("claude-default-note")).to_have_text(
+        "Teams without their own Claude login build on this one.")
+    expect(owner.get_by_test_id("claude-shared-note")).to_be_hidden()
+    expect(owner.get_by_test_id("claude-token-test")).to_be_enabled()
+    owner_login = owner.get_by_test_id("claude-login")
+    owner_login.get_by_test_id("claude-token-input").fill(R2_TOKEN[:40])
+    owner_login.get_by_test_id("claude-token-save").click()
+    expect(owner_login.get_by_test_id("claude-token-saved")).to_have_text("Saved")
+    owner_dialogs: list[str] = []
+    owner.once("dialog", lambda d: (owner_dialogs.append(d.message), d.dismiss()))
+    owner_login.get_by_test_id("claude-token-remove").click()
+    owner.wait_for_timeout(300)
+    assert owner_dialogs == ["Remove this login? Teams without their own login will use the code0 "
+                             "operator's login."], owner_dialogs
+    owner.context.close()
+
+
+def _cancel_and_wait(api: Api, build_id: str) -> None:
+    assert api.post(f"/api/builds/{build_id}/cancel").status_code in (200, 202)
+    wait_for(lambda: api.get(f"/api/builds/{build_id}").json()["status"] in TERMINAL_STATUSES,
+             timeout=60, what=f"{build_id} terminal")
+
+
+def test_r2_isolation_in_the_ui(server4, browser):
+    small = _team_page(browser, server4, "smalltech", "editor")
+    small.get_by_test_id("skip-intake").check()
+    small.get_by_test_id("idea-input").fill("a shared notes page for the isolation check")
+    small.get_by_test_id("start-build").click()
+    expect(small).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"))
+    build_id = small.url.rsplit("/", 1)[1]
+    acme = _team_page(browser, server4, "acme", "editor")
+    expect(acme.get_by_test_id("tenant-name")).to_have_text("acme")
+    expect(acme.locator(f'[data-testid="build-row"][data-id="{build_id}"]')).to_have_count(0)
+    acme.goto(f"{server4.url}/b/{build_id}")
+    expect(acme.get_by_test_id("build-not-found")).to_be_visible()
+    small.goto(server4.url + "/")
+    expect(small.locator(f'[data-testid="build-row"][data-id="{build_id}"]')).to_be_visible()
+    acme.context.close()
+    small.context.close()
+    owner_api = Api(server4.url, "editor-smalltech@example.com", "editor", tenant="smalltech")
+    try:
+        _cancel_and_wait(owner_api, build_id)
+    finally:
+        owner_api.close()
+
+
+def test_r2_export_unavailable_for_acme_editor_on_finished_build(server4, browser):
+    page = _team_page(browser, server4, "acme", "editor")
+    page.get_by_test_id("skip-intake").check()
+    page.get_by_test_id("idea-input").fill("a tiny acme page to check the export line")
+    page.get_by_test_id("start-build").click()
+    expect(page).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"))
+    build_id = page.url.rsplit("/", 1)[1]
+    api = Api(server4.url, "editor-acme@example.com", "editor", tenant="acme")
+    try:
+        try:
+            expect(page.get_by_test_id("download-repo")).to_be_visible(timeout=240_000)
+            expect(page.get_by_test_id("export-unavailable")).to_have_text(
+                "GitHub export isn't set up for this team yet.")
+            expect(page.get_by_test_id("export-github")).to_have_count(0)
+        finally:
+            if api.get(f"/api/builds/{build_id}").json()["status"] not in TERMINAL_STATUSES:
+                _cancel_and_wait(api, build_id)
+    finally:
+        api.close()
+        page.context.close()
+
+
+@pytest.mark.parametrize("tenant", ["smalltech", "longslug99"])
+def test_r2_long_slug_chip_no_horizontal_scroll_at_375(server4, browser, tenant):
+    page = _team_page(browser, server4, tenant, "admin", viewport={"width": 375, "height": 800})
+    chip = page.get_by_test_id("tenant-name")
+    expect(chip).to_be_visible()
+    expect(chip).to_have_text(tenant)
+    expect(chip).to_have_attribute("title", "Your team in Zer0")
+    expect(chip).to_have_attribute("aria-label", f"Team: {tenant}")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    assert_topbar_one_row(page, f"{tenant} chip")
+    page.goto(server4.url + "/settings")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.context.close()

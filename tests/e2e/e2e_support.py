@@ -115,6 +115,8 @@ def start_server(port: int, env_overrides: dict[str, str | None], data_dir: Path
         "CODE0_DEMOS_PORT": str(demos_port),
     })
     env.pop("CODE0_DEMOS_URL", None)
+    if "fake_claude" in env_overrides.get("CODE0_CLAUDE_BIN", "") or "fake_claude" in env.get("CODE0_CLAUDE_BIN", ""):
+        env.setdefault("CODE0_WORKER_API_RETRY_BUDGET_S", "20")  # an orphaned fake-CLI worker gives up fast
     real_config = env.pop("CODE0_TEST_REAL_CLAUDE_CONFIG_DIR", "")  # undo the per-test isolation
     if real_config:
         env["CLAUDE_CONFIG_DIR"] = real_config
@@ -165,37 +167,44 @@ def stop_server(server: Server) -> None:
         except subprocess.TimeoutExpired:
             _kill_group(server.proc.pid, signal.SIGKILL)
             server.proc.wait(timeout=10)
+    pids: set[int] = set()
     out = subprocess.run(["pgrep", "-f", str(server.data_dir)], capture_output=True, text=True)
-    for raw in out.stdout.split():
-        try:
-            pid = int(raw)
-        except ValueError:
-            continue
-        if pid == os.getpid():
-            continue
+    pids.update(int(raw) for raw in out.stdout.split() if raw.isdigit())
+    # workers / fake CLIs carry the data dir only in their ENVIRONMENT (`ps -E` shows it on macOS)
+    needle = f"CODE0_DATA_DIR={server.data_dir}"
+    env_out = subprocess.run(["ps", "-E", "-ax", "-o", "pid=,command="], capture_output=True, text=True)
+    for line in env_out.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and needle in parts[1].split():
+            pids.add(int(parts[0]))
+    pids.discard(os.getpid())
+    for pid in sorted(pids):
         try:
             os.killpg(os.getpgid(pid), signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             try:
                 os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
 
 
 class Api:
     """A signed-in HTTP client (dev login) with the CSRF header set.
 
+    ``tenant``: the dev form's Team field (a Zer0 tenant slug; ``None`` = the owner tenant).
     ``session_cookie``: sign in with an existing ``code0_session`` value instead (a deployed service,
     which refuses dev login — tests/e2e/test_real_build.py with ``CODE0_E2E_BASE_URL``)."""
 
     def __init__(self, base: str, email: str, role: str, name: str | None = None,
-                 session_cookie: str | None = None):
+                 session_cookie: str | None = None, tenant: str | None = None):
         self.client = httpx.Client(base_url=base, timeout=30, follow_redirects=False)
         if session_cookie:
             self.client.cookies.set("code0_session", session_cookie)
         else:
-            r = self.client.post("/auth/dev", data={"email": email, "name": name or role.title(),
-                                                    "role": role, "next": "/"})
+            form = {"email": email, "name": name or role.title(), "role": role, "next": "/"}
+            if tenant:      # Round 2 R2-F: the dev form's Team field (empty = the owner tenant)
+                form["tenant"] = tenant
+            r = self.client.post("/auth/dev", data=form)
             assert r.status_code == 302, r.text
         r = self.client.get("/api/me")
         assert r.status_code == 200, f"/api/me → {r.status_code} (not signed in)"
@@ -217,8 +226,9 @@ class Api:
 def api_factory():
     made: list[Api] = []
 
-    def _make(base: str, email: str, role: str, name: str | None = None) -> Api:
-        a = Api(base, email, role, name)
+    def _make(base: str, email: str, role: str, name: str | None = None,
+              tenant: str | None = None) -> Api:
+        a = Api(base, email, role, name, tenant=tenant)
         made.append(a)
         return a
 

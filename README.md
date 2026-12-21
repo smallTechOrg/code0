@@ -44,7 +44,8 @@ Open http://127.0.0.1:8001/ — signed out you get the public **landing page** (
 works, **Sign in with Zer0**; `/login` serves the same page, and deep links such as `/b/<id>` send you to
 `/login?next=…`). The whole app uses one dark theme (no light variant, no theme switch, no web-font
 download). With dev login on, the landing page also shows the **Dev sign-in** box (pick a role; `editor`
-can start builds) → type an idea →
+can start builds; the **Team** field signs you in as a member of another Zer0 team such as `acme`, and every
+team without its own Claude login builds on the owner login) → type an idea →
 answer the question cards → watch the build timeline → open the demo at `http://127.0.0.1:8002/apps/<build_id>/`
 (`http://127.0.0.1:8001/apps/<build_id>/` redirects there).
 Health check: http://127.0.0.1:8001/healthz → `{"ok": true, "db": "ok", "claude_bin": true}`.

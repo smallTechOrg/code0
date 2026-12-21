@@ -63,6 +63,11 @@ code { font-size: .9em; background: var(--grey-bg); padding: 0 var(--s1); border
   .topbar { padding: var(--s1) var(--s3); gap: 0 var(--s2); }
   .topbar .who, .topbar .spacer { display: none; }
   .topbar .claude-wrap { margin-right: auto; }
+  .tenant-chip { max-width: 7ch; overflow: hidden; text-overflow: ellipsis; padding: .1rem var(--s1); font-size: var(--fs-xs); }
+  .topbar { gap: 0 var(--s1); padding-left: var(--s2); padding-right: var(--s2); }
+  .topbar .badge { padding-left: var(--s2); padding-right: var(--s2); font-size: var(--fs-xs); }
+  .topbar .pill { padding-left: var(--s2); padding-right: var(--s2); font-size: var(--fs-xs); }
+  .topbar .logo { font-size: var(--fs-md, 1rem); }
   .topbar .btn-link { padding: 0 var(--s1); }
 }
 
@@ -100,6 +105,9 @@ code { font-size: .9em; background: var(--grey-bg); padding: 0 var(--s1); border
 
 .logo { display: inline-flex; align-items: center; min-height: var(--tap); font-weight: 800; font-size: var(--fs-lg);
   color: var(--ink); text-decoration: none; letter-spacing: -.02em; }
+.tenant-chip { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: var(--radius-pill);
+  padding: .1rem var(--s2); font-size: var(--fs-sm); color: var(--muted); white-space: nowrap; }
+.popover-shared { display: block; margin-top: var(--s2); }
 .claude-wrap { position: relative; }
 .pill-btn { display: inline-flex; align-items: center; min-height: var(--tap); padding: 0; border: 0; background: none;
   font: inherit; color: inherit; cursor: pointer; }
