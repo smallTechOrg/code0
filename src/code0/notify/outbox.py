@@ -41,6 +41,7 @@ from code0.db.models import (
     NotificationKind,
     NotificationRow,
     NotificationStatus,
+    RepoChange,
     User,
     utcnow,
 )
@@ -145,11 +146,16 @@ def compose(s: Session, row: NotificationRow, build: Build) -> Notification:
     if row.kind == NotificationKind.needs_you:
         event = s.get(Event, (build.id, row.event_seq))
         detail = (event.detail if event else None) or {}
-        card = questions.get_card(s, build.id, detail.get("card_id") or "")
-        context = card.context if card else None
-        asked = [str(q.get("text", "")) for q in (card.questions if card else []) or []]
-        deadline = card.deadline_at if card else None
-        title, text = messages.needs_you(build.title, context, asked)
+        if detail.get("plan") is True:   # R3: a repo change's plan waits for approval — no deadline
+            change = s.get(RepoChange, build.id)
+            plan = change.plan if change is not None and isinstance(change.plan, dict) else {}
+            title, text = messages.plan_ready(build.title, str(plan.get("summary") or ""))
+        else:
+            card = questions.get_card(s, build.id, detail.get("card_id") or "")
+            context = card.context if card else None
+            asked = [str(q.get("text", "")) for q in (card.questions if card else []) or []]
+            deadline = card.deadline_at if card else None
+            title, text = messages.needs_you(build.title, context, asked)
     elif row.kind == NotificationKind.succeeded:
         from code0.builds import timers
 

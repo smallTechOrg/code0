@@ -85,7 +85,7 @@ def create_build(body: CreateBody, user: CurrentUser = Depends(require_editor)):
         service.apply_create_options(s, build, user.user_id, notify=body.notify,
                                      answer_timeout_min=body.answer_timeout_min)
         s.flush()
-        out = builds_routes.detail_dict(s, build)
+        out = builds_routes.detail_dict(s, build, user)
     for hook in list(queue.ON_BUILD_CREATED):
         try:
             hook(out["id"])

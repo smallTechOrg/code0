@@ -27,6 +27,11 @@ Env:
     ``git add -A && git commit -m …`` with git's real output). ``{{now+N}}`` in a line becomes the
     epoch second N seconds from now.
   * a directory also matches ``call_<k>.jsonl`` (stream scenarios that differ per call).
+  * Round 2 R3 (repo changes), a directory in stream mode picks by the prompt: ``code0 REPO PLAN`` →
+    ``repo_plan_<k>.jsonl`` (k = 1 + the earlier ``code0 REPO PLAN`` calls in ``FAKE_CLAUDE_RECORD``) then
+    ``repo_plan.jsonl``; ``code0 could not use your plan`` (the plan-repair prompt) →
+    ``repo_plan_repair.jsonl``; ``code0 REPO CHANGE`` → ``repo_change.jsonl``; ``code0 ran the
+    repository's tests`` (the failed-tests prompt) → ``repo_fix_<k>.jsonl`` then ``repo_fix.jsonl``.
 - ``FAKE_CLAUDE_SCENARIO_RESUME`` — used instead when ``--resume <id>`` is passed.
 - ``FAKE_CLAUDE_RECORD=<file>`` — appends ``{"argv": [...], "stdin": "..."}`` per call.
 - ``CLAUDE_CONFIG_DIR`` (slice 2C) — when set, stream mode keeps a session transcript like the real CLI:
@@ -106,9 +111,53 @@ _LAST_ROUND_RE = re.compile(  # "- " + code0.intake.schema.MUST_BRIEF_LAST
 _ROUND_RE = re.compile(r"^- This is round (\d+)\. Ask at least", re.M)
 
 
+# Round 2 R3 (repo changes): the prompts the repo sessions start with (spec/agent.md §4.11)
+_REPO_PLAN, _REPO_CHANGE = "code0 REPO PLAN", "code0 REPO CHANGE"
+_REPO_FIX = "code0 ran the repository's tests"
+_REPO_PLAN_REPAIR = "code0 could not use your plan"
+
+
+def _earlier_calls(prefix: str) -> int:
+    """How many calls BEFORE this one (the last ``FAKE_CLAUDE_RECORD`` line is this call) had a prompt
+    starting with ``prefix``."""
+    path = os.environ.get("FAKE_CLAUDE_RECORD")
+    if not path or not Path(path).exists():
+        return 0
+    lines = Path(path).read_text().splitlines()[:-1]
+    n = 0
+    for line in lines:
+        try:
+            if str(json.loads(line).get("stdin", "")).startswith(prefix):
+                n += 1
+        except ValueError:
+            continue
+    return n
+
+
+def _pick_repo(d: Path, prompt: str) -> Path | None:
+    """Repo sessions pick by what the prompt says: ``code0 REPO PLAN`` → ``repo_plan_<k>.jsonl`` (k = 1 +
+    the earlier plan calls) then ``repo_plan.jsonl``; the repair prompt → ``repo_plan_repair.jsonl``;
+    ``code0 REPO CHANGE`` → ``repo_change.jsonl``; the failed-tests prompt → ``repo_fix_<k>.jsonl`` then
+    ``repo_fix.jsonl``."""
+    if prompt.startswith(_REPO_PLAN):
+        names = [f"repo_plan_{1 + _earlier_calls(_REPO_PLAN)}.jsonl", "repo_plan.jsonl"]
+    elif prompt.startswith(_REPO_PLAN_REPAIR):
+        names = ["repo_plan_repair.jsonl"]
+    elif prompt.startswith(_REPO_CHANGE):
+        names = ["repo_change.jsonl"]
+    elif prompt.startswith(_REPO_FIX):
+        names = [f"repo_fix_{1 + _earlier_calls(_REPO_FIX)}.jsonl", "repo_fix.jsonl"]
+    else:
+        return None
+    return next((d / n for n in names if (d / n).is_file()), None)
+
+
 def _pick_from_dir(d: Path, call_no: int, prompt: str, fmt: str = "json") -> Path | None:
     candidates = [d / f"call_{call_no}.json", d / f"call_{call_no}.jsonl"]
     if fmt == "stream-json":  # build sessions in a mixed intake+build scenario dir (slice 1C/1F)
+        repo = _pick_repo(d, prompt)
+        if repo is not None:
+            return repo
         candidates.append(d / "build.jsonl")
         return next((c for c in candidates if c.is_file()), None)
     if _LAST_ROUND_RE.search(prompt):  # last allowed round / "Just build it": the brief, if the dir has one

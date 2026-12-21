@@ -770,4 +770,41 @@ def cancel_idle(now: datetime | None = None) -> list[str]:
             done.append(build_id)
     if done:
         log.info("intake_idle_cancelled", extra={"count": len(done), "idle_days": days})
+    done += _cancel_idle_plans(now, cutoff, days)
+    return done
+
+
+def idle_plan_title(days: float) -> str:
+    n = int(days) if float(days).is_integer() else days
+    return f"Cancelled — nobody approved the plan for {n} day{'' if n == 1 else 's'}"
+
+
+def _cancel_idle_plans(now: datetime, cutoff: datetime, days: float) -> list[str]:
+    """Round 2 R3: a repo change's plan nobody approved (or revised) for ``CODE0_INTAKE_IDLE_DAYS`` is
+    cancelled — a plan is never approved by a timeout, only a person's approval moves it on. Each build is
+    re-checked under its row lock (an approval racing the sweep wins)."""
+    def idle():
+        return select(Build.id).where(Build.status == BuildStatus.awaiting_approval.value,
+                                      Build.updated_at < cutoff)
+
+    with session_scope() as s:
+        ids = list(s.execute(idle().order_by(Build.updated_at)).scalars())
+    done: list[str] = []
+    title = idle_plan_title(days)
+    for build_id in ids:
+        with session_scope() as s:
+            build = queue.lock_build(s, build_id)
+            if build is None or build.status != BuildStatus.awaiting_approval:
+                continue
+            if s.execute(idle().where(Build.id == build_id)).first() is None:
+                continue
+            build.finished_at = now
+            queue.retire_token(build)
+            questions.cancel_pending(s, build_id)
+            lifecycle.transition(s, build, BuildStatus.cancelled, title=title, reason="idle",
+                                 idle_days=days)
+            events.append(s, build_id, EventKind.cancelled, title, {"by": None, "reason": "idle"})
+            done.append(build_id)
+    if done:
+        log.info("plan_idle_cancelled", extra={"count": len(done), "idle_days": days})
     return done

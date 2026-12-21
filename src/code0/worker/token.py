@@ -22,6 +22,9 @@ from code0.logging import get_logger
 
 log = get_logger("code0.worker.token")
 
+# Round 2 R3: a repo change's worker also ends when its plan waits for approval (and, R3-F, when it
+# hands the work to the service to publish); /finished then dispatches the next queued build.
+PARKED_FOR_PEOPLE = frozenset({"awaiting_approval", "publishing"})
 NOTIFY_TIMEOUT_S = 10.0
 NOTIFY_ATTEMPTS = 3
 NOTIFY_BACKOFF_S = 1.0
@@ -30,7 +33,7 @@ NOTIFY_BACKOFF_S = 1.0
 def notify_finished(build_id: str, token: str, status: str, *, settings: Settings | None = None,
                     transport=None, backoff_s: float = NOTIFY_BACKOFF_S) -> bool:
     """Ask the service to dispatch the next queued build. Never raises; True if the service said 2xx."""
-    if not token or status not in {s.value for s in TERMINAL_STATUSES}:
+    if not token or status not in {s.value for s in TERMINAL_STATUSES} | PARKED_FOR_PEOPLE:
         return False
     import httpx
 

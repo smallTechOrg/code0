@@ -602,7 +602,7 @@ async def test_get_export_is_lineage_and_tenant_scoped(client, sign_in_tenant, l
 
 def test_github_export_is_off_by_default_in_tests(settings):
     """No token unless a test sets one, so nothing can reach the real GitHub by accident."""
-    assert settings.github_token is None and settings.github_available is False
+    assert settings.github_token is None
 
 
 def test_export_rows_survive_a_fresh_engine(sign_in_tenant, lineage, github_on):

@@ -91,7 +91,7 @@ def retry_build(build_id: str, body: RetryBody, user: CurrentUser = Depends(requ
         if build.bundle_kind == BundleKind.none:
             build.bundle_kind = None   # 5H: "no code" was a terminal answer; the retry may make some
         s.flush()
-        out = detail_dict(s, build)
+        out = detail_dict(s, build, user)
     return JSONResponse(out, status_code=202)
 
 

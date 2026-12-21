@@ -66,6 +66,7 @@ router = APIRouter(prefix="/internal")
 router.include_router(storage_grants.router)   # GET/PUT /internal/blob/{key:path} (local storage only)
 
 FINISHED_WINDOW_S = 3600.0
+_PARKED = ("awaiting_approval", "publishing")   # R3: non-slot, non-terminal statuses with a retired token
 NOTIFY_SWEEP_BUDGET_S = 5.0     # < half the worker's 10 s /finished timeout
 
 
@@ -160,13 +161,16 @@ def _notify_sweep(build_id: str) -> None:
 def _finished(build_id: str, request: Request):
     supplied = _supplied_hash(request) or "-"
     with session_scope() as s:
-        row = s.execute(select(Build.bridge_token_hash, Build.status, Build.finished_at)
+        row = s.execute(select(Build.bridge_token_hash, Build.status, Build.finished_at, Build.updated_at)
                         .where(Build.id == build_id)).one_or_none()
     expected = (row.bridge_token_hash if row else None) or "--"
     ok = hmac.compare_digest(supplied, expected)
     if not ok and expected.startswith(queue.RETIRED_PREFIX):
-        recent = (row.finished_at is not None
-                  and utcnow() - row.finished_at <= timedelta(seconds=FINISHED_WINDOW_S))
+        # R3: a repo change parked in awaiting_approval / publishing has no finished_at; its token was
+        # retired at the status change (``updated_at``)
+        ended_at = row.finished_at or (row.updated_at if row.status in _PARKED else None)
+        recent = (ended_at is not None
+                  and utcnow() - ended_at <= timedelta(seconds=FINISHED_WINDOW_S))
         ok = hmac.compare_digest(supplied, expected[len(queue.RETIRED_PREFIX):]) and recent
     if not ok:
         raise AppError("unauthenticated", "Invalid build token.")

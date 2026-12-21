@@ -55,7 +55,14 @@ class ApiRefused(ApiError):
 
 
 class ApiRejected(ApiError):
-    """Another 4xx (malformed request): a bug, never retried."""
+    """Another 4xx (malformed request): a bug, never retried. ``status`` and the service's error
+    ``detail`` (a small dict; never a secret) are kept — the plan session reads the 422 error list."""
+
+    def __init__(self, message: str = "", *, status: int | None = None,
+                 detail: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.status = status
+        self.detail = detail or {}
 
 
 class ApiUnavailable(ApiError):
@@ -139,6 +146,15 @@ class Claim:
     config: ClaimConfig = field(default_factory=ClaimConfig)
 
 
+def _error_detail(r: httpx.Response) -> dict[str, Any]:
+    """The ``error.detail`` object of a service error envelope ({} when there is none)."""
+    try:
+        detail = r.json()["error"]["detail"]
+    except (ValueError, KeyError, TypeError):
+        return {}
+    return detail if isinstance(detail, dict) else {}
+
+
 def current_execution() -> str:
     """This process's execution identity: ``cloudrun:<CLOUD_RUN_EXECUTION>`` (set by Cloud Run Jobs)
     or ``local:<pid>`` (what ``LocalRunner`` stores as ``runner_ref``)."""
@@ -210,7 +226,8 @@ class WorkerApi:
                 if r.status_code == 403:
                     raise ApiRefused(f"{method} {tail}: HTTP 403")
                 if r.status_code != 429 and r.status_code < 500:
-                    raise ApiRejected(f"{method} {tail}: HTTP {r.status_code}")
+                    raise ApiRejected(f"{method} {tail}: HTTP {r.status_code}", status=r.status_code,
+                                      detail=_error_detail(r))
                 problem = f"HTTP {r.status_code}"
             left = deadline - time.monotonic()
             if left <= 0:
@@ -271,6 +288,12 @@ class WorkerApi:
 
     def grants(self, ops: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return list(self._request("POST", "storage/grants", json={"ops": ops}).json()["grants"])
+
+    def repo_plan(self, payload: dict[str, Any]) -> int:
+        """Round 2 R3 (R3-E): hand the plan session's result to the service → the new ``plan_version``.
+        A 422 (the service re-validated the plan and disagrees) raises ``ApiRejected`` with
+        ``status == 422`` and ``detail["errors"]``."""
+        return int(self._request("POST", "repo-plan", json=payload).json().get("plan_version") or 0)
 
     def checkpoint(self, head: str, *, budget_s: float | None = None) -> None:
         """Phase 5 (H5/H2): ``builds/<id>/repo.bundle`` at ``head`` is in storage → the service sets

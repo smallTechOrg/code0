@@ -357,11 +357,6 @@ class Settings(BaseSettings):
         return None
 
     @property
-    def github_available(self) -> bool:
-        """GitHub export is set up (``CODE0_GITHUB_TOKEN`` present; never the value)."""
-        return self.github_token is not None
-
-    @property
     def mcp_enabled(self) -> bool:
         """The Zer0 MCP surface is mounted only with ``CODE0_MCP_TOKEN`` set."""
         return self.mcp_token is not None

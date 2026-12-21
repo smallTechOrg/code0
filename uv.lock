@@ -311,6 +311,7 @@ dependencies = [
     { name = "httpx" },
     { name = "itsdangerous" },
     { name = "mcp" },
+    { name = "playwright" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
     { name = "pydantic-settings" },
@@ -322,7 +323,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "playwright" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-timeout" },
@@ -340,6 +340,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "itsdangerous", specifier = ">=2.2" },
     { name = "mcp", specifier = ">=2.3" },
+    { name = "playwright", specifier = ">=1.47" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pydantic-settings", specifier = ">=2.4" },
@@ -351,7 +352,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "playwright", specifier = ">=1.47" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-timeout", specifier = ">=2.3" },

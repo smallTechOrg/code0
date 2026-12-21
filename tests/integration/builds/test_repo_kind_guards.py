@@ -96,7 +96,9 @@ async def test_a_plan_session_claim_carries_the_repo_change_without_a_plan(clien
     assert wb["repo_change"] == {
         "session": "plan", "repo_full_name": "acme/web", "base_branch": "main", "base_sha": "a" * 40,
         "branch": f"code0/{b.id}", "request": "make the header blue", "feedback": ["also the footer"],
-        "plan": None, "plan_version": 1, "test_command": None}
+        "plan": None, "plan_version": 1, "test_command": None,
+        # R3-E: a revised plan session is shown the plan it revises (spec gap: the prompt var needs it)
+        "previous_plan_summary": "Make the header blue"}
     assert body["config"]["repo_plan_max_min"] == 30
 
 
@@ -206,7 +208,8 @@ async def test_summary_and_detail_carry_kind_repo_and_the_derived_state(client, 
     detail = (await client.get(f"/api/builds/{b.id}", cookies=viewer.cookies)).json()
     assert detail["kind"] == "repo_change" and detail["repo"]["state"] == state
     assert detail["needs_you"] is (status == "awaiting_approval") and detail["demo_url"] is None
-    assert detail["repo_change"] is None            # repo.service.describe is a stub until R3-E
+    assert detail["repo_change"]["state"] == state      # R3-E: repo.service.describe is real
+    assert detail["repo_change"]["repo_full_name"] == "acme/web"
     assert (await client.get(f"/api/builds/{mvp.id}", cookies=viewer.cookies)).json()["repo_change"] is None
 
 

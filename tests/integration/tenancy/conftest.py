@@ -58,6 +58,7 @@ API, SSE, EXPORT, INTERNAL = ("test_cross_tenant_api.py", "test_cross_tenant_sse
 MCP, SETTINGS, DEMOS = ("test_cross_tenant_mcp.py", "test_cross_tenant_settings_notify.py",
                         "test_demos_public.py")
 GITHUB = "test_cross_tenant_github.py"   # Round 2 R3 (R3-C)
+REPO = "test_cross_tenant_repo.py"       # Round 2 R3 (R3-E)
 
 
 def _bridge(method: str, tail: str, test: str = "test_bridge_endpoints_refuse_another_builds_token"):
@@ -90,6 +91,10 @@ CROSS_TENANT_MATRIX: dict[str, Case] = {
     # -- /api: GitHub via Zer0 (R3-C)
     "GET /api/github/status": Case(GITHUB, "test_status_uses_only_the_session_tenants_delegation"),
     "GET /api/github/repos": Case(GITHUB, "test_repos_never_include_another_tenants_repos"),
+    # -- /api: repo changes (R3-E)
+    "POST /api/changes": Case(REPO, "test_start_change_resolves_repos_only_in_the_session_tenants_org"),
+    "POST /api/builds/{build_id}/plan/approve": Case(REPO, "test_approve_cross_tenant_is_the_unknown_id_404"),
+    "POST /api/builds/{build_id}/plan/revise": Case(REPO, "test_revise_cross_tenant_is_the_unknown_id_404"),
     # -- /internal
     **dict([
         _bridge("POST", "questions"), _bridge("GET", "questions/{card_id}"),
@@ -100,6 +105,7 @@ CROSS_TENANT_MATRIX: dict[str, Case] = {
         _bridge("POST", "storage/grants"),
     ]),
     "POST /internal/builds/{build_id}/claim": Case(INTERNAL, "test_claim_code_of_another_build_is_403"),
+    "POST /internal/builds/{build_id}/repo-plan": Case(REPO, "test_repo_plan_refuses_another_builds_token"),
     "GET /internal/blob/{key:path}": Case(
         INTERNAL, "test_local_blob_url_is_bound_to_one_key",
         "a blob is addressed by its HMAC-signed key; no session or tenant is involved"),
@@ -264,6 +270,52 @@ def github_world(world, fake_exchange, fake_github):
     fake_github.stub_repo("acme-org/rocket")
     access.reset_caches()
     return world
+
+
+@pytest.fixture
+def repo_world(github_world, fake_github, make_build):
+    """``github_world`` + Round 2 R3-E: a real fake repository per org (``smallTechOrg/ledger``,
+    ``acme-org/greeter``) and, per tenant, ``.change`` (a repo change in ``awaiting_approval`` on its own
+    org's repository) and ``.planning`` (a ``running`` plan session holding a live bridge token
+    ``.planning_token``)."""
+    import secrets as _secrets
+
+    from code0.builds import queue
+    from code0.db.engine import session_scope
+    from code0.db.models import RepoChange, utcnow
+
+    repo_dir = FIXTURES / "repo_pyapp"
+    fake_github.seed_repo("smallTechOrg/ledger", repo_dir)
+    fake_github.seed_repo("acme-org/greeter", repo_dir)
+    plan = {"summary": "Change the home heading", "approach": "Change the HEADING constant and its test.",
+            "files": [{"path": "greet/app.py", "change": "modify", "why": "the heading"}], "risks": [],
+            "questions": [], "test_command": None, "test_reason": "", "ui_change": False, "pages": [],
+            "app_command": None, "mock_html": None}
+
+    def change(tenant, repo: str, status: str, token: str | None = None):
+        now = utcnow()
+        fields = dict(kind="repo_change", status=status, skip_intake=True, bundle_kind="base", queued_at=now,
+                      title=f"{repo}: heading", stage="queued", user=SimpleNamespace(id=tenant.editor.user_id))
+        if token:
+            fields.update(started_at=now, heartbeat_at=now, bridge_token_hash=queue.hash_token(token))
+        b = make_build(idea="heading", tenant=tenant.name, **fields)
+        waiting = status == "awaiting_approval"
+        row = dict(build_id=b.id, tenant=tenant.name, repo_full_name=repo, repo_id=11,
+                   repo_url=f"https://github.com/{repo}", base_branch="main", base_sha="a" * 40,
+                   branch=f"code0/{b.id}", request="Change the home heading", next_session="plan",
+                   shots_key=_secrets.token_urlsafe(32), plan=dict(plan) if waiting else None,
+                   plan_version=1 if waiting else 0)
+        with session_scope() as s:
+            s.add(RepoChange(**row))
+        return b
+
+    w = github_world
+    for tenant, org, repo in ((w.A, "smallTechOrg", "smallTechOrg/ledger"), (w.B, "acme-org", "acme-org/greeter")):
+        tenant.repo = repo
+        tenant.change = change(tenant, repo, "awaiting_approval")
+        tenant.planning_token = f"tok-plan-{tenant.name}-" + _secrets.token_hex(8)
+        tenant.planning = change(tenant, repo, "running", tenant.planning_token)
+    return w
 
 
 # ---- helpers ------------------------------------------------------------------------------------------

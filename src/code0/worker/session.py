@@ -330,6 +330,10 @@ class BuildWorker:
             if not self.token:
                 log.error("worker_no_token", extra={"build_id": self.build_id})
                 return self._fail(FailureKind.internal)
+            if b.kind == "repo_change":      # Round 2 R3: the plan / change sessions (worker/repo.py)
+                from code0.worker import repo as worker_repo
+
+                return worker_repo.run(self)
             if b.retry is not None:
                 plan = self._retry_start(b.retry)
             elif b.after_limit:

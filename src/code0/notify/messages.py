@@ -64,6 +64,16 @@ def needs_you(title: str | None, context: str | None, questions: Sequence[str]) 
     return _finish(f"code0 needs you: {build_title(title)}", parts)
 
 
+PLAN_LINE = "Open code0 to approve the plan or ask for changes — code0 never approves a plan by itself."
+PLAN_SUMMARY_MAX = 300
+
+
+def plan_ready(title: str | None, summary: str | None) -> tuple[str, str]:
+    """A repo change's plan waits for an editor (R3): no deadline — nothing approves it but a person."""
+    return _finish(f"code0 needs your approval: {build_title(title)}",
+                   [f"{clip(plain(summary), PLAN_SUMMARY_MAX)} {PLAN_LINE}".strip()])
+
+
 def succeeded(title: str | None, total_s: float, demo_url: str) -> tuple[str, str]:
     return _finish(f"Ready: {build_title(title)}",
                    [f"Your build is done after {duration(total_s)}. Open the demo: {demo_url}"])
@@ -92,5 +102,5 @@ def absolute(public_url: str, path_or_url: str) -> str:
     return public_url.rstrip("/") + "/" + path_or_url.lstrip("/")
 
 
-__all__ = ["needs_you", "succeeded", "failed", "duration", "build_url", "demo_url", "absolute",
+__all__ = ["needs_you", "plan_ready", "succeeded", "failed", "duration", "build_url", "demo_url", "absolute",
            "plain", "clip"]

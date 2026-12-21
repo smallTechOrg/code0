@@ -210,7 +210,7 @@ def iterate_build(build_id: str, body: IterateBody, user: CurrentUser = Depends(
         storage = get_storage()
         child = create_revision(s, parent, user, request, storage)
         s.flush()
-        out = detail_dict(s, child)
+        out = detail_dict(s, child, user)
     return JSONResponse(out, status_code=201)
 
 

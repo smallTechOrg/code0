@@ -21,6 +21,7 @@ dependencies = [
     "google-cloud-run>=0.16.3",
     "cryptography>=51",
     "google-cloud-secret-manager>=2.20",
+    "playwright>=1.47",   # Round 2 R3: the worker draws plan mocks and before/after screenshots
 ]
 
 [dependency-groups]
@@ -28,7 +29,6 @@ dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
     "pytest-timeout>=2.3",
-    "playwright>=1.47",
 ]
 
 [build-system]

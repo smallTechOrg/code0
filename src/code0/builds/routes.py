@@ -236,7 +236,8 @@ def phase4_detail(s, build: Build, settings: Settings | None = None,
                         "created_at": iso(build.created_at), "created_by": {"name": ""}})
     latest_id = lineage[-1]["id"]
     lineage_busy = any(b.status not in TERMINAL_STATUSES for b, _ in rows if b.id != build.id)
-    bundle = has_bundle(build, s)
+    # a repo change has no download and no iterate: its code is in the pull request (spec/api.md → R3)
+    bundle = has_bundle(build, s) and build.kind != BuildKind.repo_change.value
     exports = s.execute(select(Export).where(Export.root_build_id == root)
                         .order_by(Export.created_at.desc(), Export.id.desc())
                         .limit(EXPORTS_IN_DETAIL)).scalars()
@@ -285,7 +286,7 @@ def detail_dict(s, build: Build, user: CurrentUser | None = None) -> dict[str, A
         "cards": [card_dict(c, names) for c in cards],
         "timers": timers.compute(build, evs, utcnow()),
         # Round 2 R3: the repo change's own object (repo.service.describe; None for an mvp build)
-        "repo_change": repo_service.describe(s, build) if rc is not None else None,
+        "repo_change": repo_service.describe(s, build, user) if rc is not None else None,
     })
     return out
 

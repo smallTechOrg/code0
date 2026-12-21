@@ -276,12 +276,16 @@ def repo_change_payload(s: Session, build: Build) -> dict[str, Any] | None:
     if change:
         detected = rc.detected_test if isinstance(rc.detected_test, dict) else {}
         test_command = (plan or {}).get("test_command") or detected.get("command") or None
-    return {
+    payload = {
         "session": rc.next_session, "repo_full_name": rc.repo_full_name, "base_branch": rc.base_branch,
         "base_sha": rc.base_sha, "branch": rc.branch, "request": rc.request,
         "feedback": [str(f.get("text") or "") for f in rc.feedback or [] if isinstance(f, dict)],
         "plan": plan, "plan_version": rc.plan_version or 0, "test_command": test_command,
     }
+    if not change and (rc.plan_version or 0) > 0 and isinstance(rc.plan, dict):
+        # R3-E (beyond spec/api.md): a revised plan session is shown the plan it is revising
+        payload["previous_plan_summary"] = str(rc.plan.get("summary") or "")
+    return payload
 
 
 # ---- heartbeat / state / events / session / claude status ----------------------------------------------

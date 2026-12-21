@@ -130,6 +130,13 @@ class Stage(StrEnum):
     gate = "gate"
     verify = "verify"
     done = "done"
+    # Round 2 R3 (repo changes; the stage rail of spec/ui.md)
+    repo_plan = "repo_plan"
+    awaiting_approval = "awaiting_approval"
+    repo_work = "repo_work"
+    repo_test = "repo_test"
+    repo_shots = "repo_shots"
+    publishing = "publishing"
 
 
 class ClaudeState(StrEnum):

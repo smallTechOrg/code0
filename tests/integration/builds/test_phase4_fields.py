@@ -195,7 +195,7 @@ def test_phase4_settings_defaults(monkeypatch):
     assert (s.signed_url_ttl_s, s.service_account_email, s.credentials_store, s.credentials_key,
             s.github_token, s.github_org, s.github_api_url, s.github_private, s.mcp_token) == (
         900, None, "env", None, None, "smallTechOrg", "https://api.github.com", True, None)
-    assert s.github_available is False and s.mcp_enabled is False
+    assert s.mcp_enabled is False
 
 
 def test_phase4_settings_from_env_keep_secrets_secret(monkeypatch):
@@ -210,7 +210,7 @@ def test_phase4_settings_from_env_keep_secrets_secret(monkeypatch):
     s = Settings(_env_file=None)
     assert s.storage == "service" and s.credentials_store == "secretmanager"
     assert s.github_org == "smallTechOrg" and s.github_private is False
-    assert s.github_available and s.mcp_enabled
+    assert s.mcp_enabled
     assert "sentinel" not in repr(s) and "sentinel" not in str(s.model_dump())
 
 
