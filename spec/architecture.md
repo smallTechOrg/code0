@@ -151,7 +151,8 @@ class Grant: key: str; method: str; url: str; headers: dict[str, str]; expires_a
 #   (same buffering rules as GcsBucket — both share storage/chunklog.py), any key outside
 #   builds/<build_id>/ → StorageError before any call.
 
-# claude/credentials.py (4C)
+# claude/credentials.py (4C; Round 2 R2-D replaced TenantCredentialProvider with PoolCredentialProvider —
+#   "Multi-tenant (Round 2 R2)" → "Credentials")
 class ClaudeCredentialProvider(Protocol):
     def env_for(self, tenant: str) -> dict[str, str]: ...
     def source(self, tenant: str) -> Literal["tenant", "owner", "none"]: ...
@@ -758,14 +759,15 @@ metadata server — can reach only **its own build**.
   transition (the transition retires the token, and its storage grants die with it).
 - **Slot-holding writes only.** Every worker write endpoint (heartbeat, events, session, claude-status,
   transition, storage grants) answers 409 unless the build holds its tenant slot (`running`/`waiting`/
-  `paused`); the ask bridge's endpoints answer 401 in that case. Re-queueing an interrupted build and a
+  `paused`; Round 2 R2: its login pool's slot); the ask bridge's endpoints answer 401 in that case. Re-queueing an interrupted build and a
   hint & retry both clear `bridge_token_hash` (re-queueing also clears the claim; every dispatch issues
   a fresh one), so a lingering old execution can never write to the attempt that follows; the next
   claim mints a fresh token. The claim itself refreshes
   `heartbeat_at`, and its `config.internal_url` is the URL the worker's ask bridge calls.
 - **Bounded tenant-wide effect.** `claude-status` and the `paused` transition act on the build's tenant
   (its Claude status, hence its queue; Round 2 R2: on the build's **login pool**, and a shared-owner-pool
-  report from another tenant's build is clamped to 5 h for the pool — "Multi-tenant (Round 2 R2)"): the service clamps a reported `resets_at` / `paused_until` to
+  report from another tenant's build is clamped to 5 h for the pool, and so is that build's own
+  `paused_until` — "Multi-tenant (Round 2 R2)" → "Shared-pool bound"): the service clamps a reported `resets_at` / `paused_until` to
   `[now, now + 8 days]`, and a `limited` report without a reset time means now + 5 h — a build session
   can hold back its tenant's dispatch for a bounded time, never indefinitely. The `paused` highlight's
   title is written by the server, not taken from the worker.
@@ -814,7 +816,8 @@ metadata server — can reach only **its own build**.
   secret `code0-claude-token-<tenant>` (characters a secret id can't hold — anything outside
   `[A-Za-z0-9_-]` — become `_`) must
   already exist (the container is Terraform's — `product_code0.tf` in `smallTechOrg/infra` since Round 2
-  R1; before R1 `deploy.sh` created it) — `put` = `add_secret_version` then disable
+  R1; before R1 `deploy.sh` created it; Round 2 R2-E: `put` creates a missing tenant secret itself —
+  "Tenant settings for any tenant") — `put` = `add_secret_version` then disable
   older enabled versions; `get` = access `latest` (cached 60 s; `NotFound`/no enabled version → None);
   `delete` = disable all versions. Tests run the real client with REST transport against
   `tests/fixtures/fake_secretmanager.py`.
@@ -1187,7 +1190,9 @@ Worker side: spec/agent.md §4.10. Service side:
   terminal) and the claim; no event (the `paused` highlight already says when it resumes). The worker
   exits 0 without calling `/finished`. The execution's billing stops.
 - **Slot:** a parked build stays `paused` and keeps its tenant's slot, exactly as an in-process pause
-  did (the tenant's other builds would hit the same limit).
+  did (the tenant's other builds would hit the same limit). Round 2 R2: its **login pool's** slot, and the
+  re-dispatch below runs in `dispatch_pool(pool)` under the per-pool lock with the pool's
+  `claude_pool_status` — "Multi-tenant (Round 2 R2)" → "Login pools".
 - **Re-dispatch:** `dispatch_tenant(tenant)`, under the existing per-tenant advisory lock: when the slot
   holder is `paused` with `parked_at` set, `paused_until <= now` and the tenant's `claude_status` is not
   `limited` (after `reset_expired_limits`), it re-dispatches **that** build: the open pause is added to
@@ -1715,7 +1720,8 @@ code0-tick` (a Phase 4 image answers 404 to `/internal/tick`, harmless but noisy
 
 ## Infrastructure ownership (Round 2 R1, slices R1-T and R1-D)
 
-**Status (R1-T done):** the Terraform lives in `smallTechOrg/infra` PR **#94** — open, **not merged**; CI
+**Status (R1-T done; history — PR #94 and its follow-up #95 have since been merged):** the Terraform lives
+in `smallTechOrg/infra` PR **#94** — at R1 open, **not merged**; CI
 plan `32 to import, 7 to add, 13 to change (labels only), 0 to destroy`. Until the root merges it, none of
 the "new" resources below (`code0-demos`, `code0-scheduler`, `code0-tick`, the domain mapping) exists and
 `deploy.sh --apply` stops at the first missing target. The `code0-tick` OIDC audience is the service's
@@ -1791,7 +1797,7 @@ curl -fsS https://code0.smalltech.in/health                                     
 gcloud beta run domain-mappings describe --domain code0.smalltech.in --project ai-agent-boilerplate0 --region us-central1 --flatten='status.conditions[]' --filter='status.conditions.type=Ready' --format='value(status.conditions.status)'   # warn only unless True
 ```
 
-**Order on the live deployment** (PENDING-DEPLOY): merge infra PR #94 (CI applies) → `deploy/deploy.sh --apply`
+**Order on the live deployment** (PENDING-DEPLOY): merge infra PR #94 (CI applies; merged since, with #95) → `deploy/deploy.sh --apply`
 (all six steps, from the R1 commit; it contains 5F, so the 23 400 s job timeout is safe) → the deployed
 e2e. **Rollback:** `IMAGE_TAG=<previous> deploy/deploy.sh --apply --only job,demos,service` (a pre-Phase-5
 image also needs `JOB_TIMEOUT_S=86400` and ignores the new env); `PUBLIC_URL=<run.app URL>` with
@@ -1860,7 +1866,7 @@ def tenant_build_or_none(s: Session, tenant: str, build_id: str) -> Build | None
 | `/api/claude/status` | the state of the session tenant's **pool**; on the owner pool it is the shared state (intended) |
 | `/api/me`, `/api/me/prefs` | the session's own user row only |
 | `/api/tenant/claude*` | the session's tenant only (no tenant parameter exists) |
-| `/internal/builds/{id}/…` | unchanged: keyed by the per-build bridge token / one-time claim code; another build's token (any tenant) → 401, its claim code → 403; storage grants only under `builds/<id>/` (403 otherwise); local blob URLs are HMAC-bound to one key (404 on any edit) |
+| `/internal/builds/{id}/…` | unchanged: keyed by the per-build bridge token / one-time claim code; another build's token (any tenant) → 401, its claim code → 403; storage grants only under `builds/<id>/` (403 otherwise); local blob URLs are HMAC-bound to one key (any edit → 403 `forbidden` "This storage link is invalid or has expired.") |
 | `/internal/tick`, `/internal/demos/{id}` | Google-signed caller tokens only (scheduler / demos SA); a session cookie → 401. `/internal/demos/{id}` returns `{build_id, ref, kind, bundle}` only — never tenant, title or creator |
 | Demos (`<CODE0_DEMOS_URL>/apps/<id>/`) | **public by link** for everyone, signed in or not, any tenant (unchanged) |
 | Pages `/b/{id}`, `/settings` | static shells with no data; `/b/{id}` of another tenant's build shows the page's existing "Build not found" state (its API calls 404) |
@@ -1934,8 +1940,10 @@ def describe(tenant: str, *, session: Session | None = None) -> LoginSummary: ..
 3. the store is not `env` and the tenant's `tenant_settings.claude_token_set` is true → `source "tenant"`,
    `pool tenant_pool(tenant)`, `shared False`, allowed.
 4. otherwise (the **fallback**) → `source "owner"`, `pool OWNER_POOL`, `shared True`, allowed iff the owner
-   login is configured (else as in 2) — **except** `kind == "check"`: allowed `False`, `reason CHECK_SHARED`
-   (a team on the shared login may not exercise the owner's login from its Settings page).
+   login is configured (else as in 2) — **except** `kind == "check"` while the owner login is configured:
+   allowed `False`, `reason CHECK_SHARED` (a team on the shared login may not exercise the owner's login
+   from its Settings page). With no owner login at all a fallback tenant's `check` is `source "none"` /
+   `NO_LOGIN_MESSAGE` like every other kind.
 
 It reads at most two `tenant_settings` rows (by primary key) and settings — never the credential store, never
 a secret value. `pools()` answers with one `SELECT tenant FROM tenant_settings WHERE tenant = ANY(:t) AND
@@ -1978,7 +1986,8 @@ tenant) or `tenant:<t>` (tenant `t`'s own login).
   can lock while still `queued` is dispatched (`claude_pool = p`). FIFO across tenants inside a pool; pools
   are independent.
 - **Queue position** = 1-based place among the queued builds that map to the same pool, same order
-  (`lifecycle.queue_positions(session, pool)`; `queue_position(build)` uses `pools()[build.tenant]`). The
+  (`lifecycle.queue_positions(session, pool)`; `lifecycle.queue_position(session, build)` uses the build's
+  pool — `claude_pool`, else `pools()[build.tenant]`; `None` unless `queued`). The
   `Queued (#n)` event title written at enqueue uses the same number.
 - **Usage-limit state per pool:** a new table `claude_pool_status` (spec/data.md) replaces the
   tenant-keyed `claude_status` (kept, no longer written — expand-only; a later contract migration drops
@@ -1989,12 +1998,16 @@ tenant) or `tenant:<t>` (tenant `t`'s own login).
 - **Shared-pool bound.** A build session can report its pool `limited` (the B3 "bounded tenant-wide
   effect"). On the shared owner pool that effect would cross tenants, so a report from a build whose pool is
   `owner` and whose tenant is **not** the owner tenant has its `resets_at` clamped to `[now, now + 5 h]`
-  (`SHARED_RESET_AHEAD`; a `limited` report without a time → now + 5 h) **for the pool row**; the build's own
-  `paused_until` keeps the existing `[now, now + 8 days]` clamp. If the real limit is longer (a weekly
-  limit), the next owner-pool build after 5 h hits it, parks and reports again — one wasted worker start per
-  5 h, never a halted pool. Logged `limit_clamped_shared` (`build_id`, `tenant`, `pool`). Reports from the
-  owner tenant's builds and from own-login pools, and the service's own intake signals, are not clamped
-  beyond today's rules.
+  (`SHARED_RESET_AHEAD`) **for the pool row** (`worker_ops.pool_reset`; logged `limit_clamped_shared` with
+  `build_id`, `tenant`, `pool`). The 5 h default for a missing time applies only to `limit` reports (a
+  `limited` claude-status or a `paused` transition); a `near_limit` report without a time keeps `resets_at`
+  None. The same fallback build's **own** `paused_until` (the `paused` transition) is clamped to pause start
+  + 5 h too (logged `paused_until_clamped_shared`), so it never parks on the shared slot for days. If the
+  real limit is longer (a weekly limit), the parked build re-dispatches after 5 h, hits it, parks and
+  reports again — never a halted pool (the trade-off is under Known limitations (R2)). Reports and pauses
+  from the owner tenant's builds and from own-login pools keep the `[now, now + 8 days]` clamp, and the
+  service's own intake signals are not clamped beyond today's rules. A pre-R2 holder (`claude_pool IS
+  NULL`) gets its pool written at the claim (`build_pool`), so its later reports go to that same pool.
 - `GET /api/claude/status` → the session tenant's pool state plus `login` (`LoginSummary.source`) and
   `shared`; a tenant whose decision is `none` gets `{state: "ok", resets_at: null, message: "", login:
   "none", shared: false}`.
@@ -2040,29 +2053,57 @@ def get_credential_provider(settings: Settings | None = None) -> ClaudeCredentia
   `create_secret(parent="projects/<CODE0_GCP_PROJECT>", secret_id="code0-claude-token-<t>",
   secret={"replication": {"automatic": {}}, "labels": {"product": "code0", "env": <CODE0_ENV>,
   "code0_tenant": <t>}})` — then adds the version once. `AlreadyExists` on create (a concurrent save) →
-  add the version anyway. `PermissionDenied` on create (the infra grant below is missing) →
-  `CredentialStoreError("missing_secret", "code0 can't create this team's secret yet — ask the code0
-  operator to allow it.")` → 409 (`detail.reason = "missing_secret"`). Valid slugs are already valid secret
+  add the version anyway. `PermissionDenied` / `Forbidden` on create, **or on the first add** (real Secret
+  Manager answers 403, not 404, to `addVersion` on a missing secret when the caller lacks
+  `secrets.create`) — the infra grant below is missing → `CredentialStoreError("missing_secret", "code0
+  can't create this team's secret yet — ask the code0 operator to allow it.")` → the same plain 409
+  (`detail.reason = "missing_secret"`). The client uses the REST transport, whose errors are the HTTP
+  classes (`Conflict` for any 409, `Forbidden` for 403): an ALREADY_EXISTS `Conflict` is told apart from
+  `Aborted` (also a 409, a real failure) by the response's `error.status`. Valid slugs are already valid secret
   ids, so `secret_id(t)` is `code0-claude-token-` + the slug verbatim. Secrets code0 creates are **not** in
   Terraform (their names are only known at runtime); `code0-claude-token-smalltech` stays declared there.
   The `db` store needs nothing new (a `tenant_settings` row per tenant).
 
-**Infra change (R2-E; a PR on `smallTechOrg/infra`, never merged by the build).** Append to
-`gcp/ai-agent-boilerplate0/product_code0.tf`, after the existing `code0_run_tenant_token` block:
+**Infra change (R2-E; built as `smallTechOrg/infra` PR #96 — open, not merged by the build; CI plan
+`4 to add, 0 to change, 0 to destroy`).** Appended to `gcp/ai-agent-boilerplate0/product_code0.tf`, after
+the existing `code0_run_tenant_token` block. **Two custom roles**, because `secretmanager.secrets.create` is
+checked on the **parent project**, not on the not-yet-existing secret, so a `resource.name` condition is not
+reliably honoured for it (Google's Secret Manager access-control docs document IAM conditions for secrets
+and their versions only; `resource.name` uses the project **number**, per the IAM conditions
+resource-attributes docs — both cited in the file's comment):
+- `code0TenantTokenCreator` = `secretmanager.secrets.create` only, granted to code0-run **unconditionally at
+  project level**. It grants no read or write of any secret's data.
+- `code0TenantTokens` = `secrets.get`, `versions.access` / `add` / `disable` / `get` / `list`, granted
+  **conditioned** on `resource.name.startsWith("projects/870371939888/secrets/code0-claude-token-")`.
+
+So code0-run can create a secret of any name but can touch only secrets under the prefix; if the creator
+grant is missing, a first save answers the plain 409 `missing_secret` above.
 
 ```hcl
 # ---- Tenant Claude logins created at runtime (Round 2 R2) ---------------------------------------
-# Any Zer0 tenant member with a code0 role can sign in, so teams appear at runtime: code0-run creates
-# code0-claude-token-<tenant> on a team admin's first save, then reads and versions it. Those secrets are
-# not declared here (their names are unknown to Terraform); the condition limits this role to that prefix.
-# code0-claude-token-smalltech stays declared above with its own grants.
+# (comment: why runtime secrets, why two grants, the two documentation links)
+resource "google_project_iam_custom_role" "code0_tenant_token_creator" {
+  project     = local.project
+  role_id     = "code0TenantTokenCreator"
+  title       = "code0 tenant token creator"
+  description = "Create secrets only (code0-run); no access to any secret's data."
+  permissions = [
+    "secretmanager.secrets.create",
+  ]
+}
+
+resource "google_project_iam_member" "code0_run_tenant_token_creator" {
+  project = local.project
+  role    = google_project_iam_custom_role.code0_tenant_token_creator.id
+  member  = "serviceAccount:${google_service_account.code0_run.email}"
+}
+
 resource "google_project_iam_custom_role" "code0_tenant_tokens" {
   project     = local.project
   role_id     = "code0TenantTokens"
   title       = "code0 tenant Claude tokens"
-  description = "Create, read and version code0-claude-token-<tenant> secrets (code0-run, condition-limited)."
+  description = "Read and version code0-claude-token-<tenant> secrets (code0-run, condition-limited)."
   permissions = [
-    "secretmanager.secrets.create",
     "secretmanager.secrets.get",
     "secretmanager.versions.access",
     "secretmanager.versions.add",
@@ -2084,17 +2125,10 @@ resource "google_project_iam_member" "code0_run_tenant_tokens" {
 }
 ```
 The header comment of `product_code0.tf` gains one sentence: "code0-run also creates
-code0-claude-token-<tenant> secrets at runtime (Round 2 R2); those are not declared here." Expected plan:
-`Plan: 0 to import, 2 to add, 0 to change, 0 to destroy.` Merging applies it; nothing else changes.
-> **Assumed (the builder confirms against Google's "IAM Conditions for Secret Manager" documentation
-> before opening the PR and cites it in the PR body):** for `secretmanager.secrets.create` the condition's
-> `resource.name` is the name of the secret being created, and Secret Manager evaluates `resource.name` with
-> the **project number** (`projects/870371939888/secrets/…`). **Fallback if the documentation says create
-> cannot be conditioned this way:** the PR instead removes `secretmanager.secrets.create` from the custom
-> role and adds a `code0_tenant_secrets` list in `locals` (initially empty) from which
-> `google_secret_manager_secret.code0` also creates `code0-claude-token-<t>` containers — onboarding a team
-> with its own login is then one infra PR, and until it is merged the team's save answers the 409 above (the
-> team keeps building on the shared owner login meanwhile). The PR body says which variant it is.
+code0-claude-token-<tenant> secrets at runtime (Round 2 R2); those are not declared here." Plan (PR #96's
+CI): 4 to add (the two roles, the two bindings), 0 to change, 0 to destroy. Merging applies it; nothing else
+changes. It must be merged before the first non-owner team saves its own login; until then such a save
+answers the 409 above and the team keeps building on the shared owner login.
 
 ### Security after R2
 - **The owner login is visible to fallback tenants' build sessions.** A build session can read its own
@@ -2115,8 +2149,8 @@ code0-claude-token-<tenant> secrets at runtime (Round 2 R2); those are not decla
 
 ### R2 deploy plan (applying it is PENDING-DEPLOY)
 No `deploy/deploy.sh` change: no new env var, secret mount or resource; `CODE0_ZER0_TENANT=smalltech`
-stays. Order: (1) merge the R2 infra PR (only needed before the first non-owner team saves its own login;
-harmless before); (2) `deploy/deploy.sh --apply` from the R2 commit — `migrate` applies `0006_multi_tenant`
+stays. Order: (1) merge the R2 infra PR, `smallTechOrg/infra` #96 (must be merged before the first
+non-owner team saves its own login; harmless before; the R1 infra PRs #94/#95 are already merged); (2) `deploy/deploy.sh --apply` from the R2 commit — `migrate` applies `0006_multi_tenant`
 (expand-only: the R1 image keeps working on it), then job, demos, service, verify; (3) smallTech regression
 (a smallTech member signs in and a build runs on the owner pool); (4) only then open the door in Zer0
 (PENDING-HUMAN: the `code0` OIDC client's tenant scope cleared, roles granted in other tenants); (5) the
@@ -2132,6 +2166,11 @@ by the next R2 deploy.
 - **One instance:** the per-pool advisory lock serialises dispatch across processes, but the SSE caps,
   the MCP `jti` cache and the tick lock still assume one service instance (`--max-instances 1`, as before).
 - **Tenant display name** is the slug; **switching team** is sign out + sign in.
+- **A fallback build under a long limit holds the shared slot (accepted).** Its `paused_until` is clamped
+  to 5 h, so when the real limit outlasts 5 h (a weekly limit) it re-parks every 5 h and keeps holding the
+  owner slot: up to ~5 h idle after the real reset, about 4–5 wasted worker starts within the 24 h pause
+  budget (`usage_limit_stuck`), and the owner team sees "resumes in ~5 h" (its pill's resume time is the clamped one, not the real reset).
+  Accepted because the owner pool is one subscription: when it is limited nobody on it can build anyway.
 - **Watchdog liveness calls (L3, deferred at Phase 5):** still one serial `is_alive` call per slot-holding
   build, now ≤ one per pool (the owner pool + one per team with its own login), cached 10 s; revisit when
   own-login teams number in the dozens.

@@ -163,7 +163,7 @@ limit" / amber "Usage limit — resumes ~2:30 PM" (local time, a day name when n
 30 s; tapping it toggles a small popover (`claude-status-info`) with the explanation, e.g. "Builds
 pause and continue by themselves at ~2:30 PM." (the old tooltip text, now reachable by touch and
 keyboard; Escape closes it); user name + role; Sign out. On a phone (≤ 600 px) the user name and role
-are hidden (`current-user`; round 2) so the top bar stays one row — logo, Claude pill, [View only],
+are hidden (`current-user`; round 2) so the top bar stays one row — logo, (R2) team chip, Claude pill, [View only],
 [Settings], Sign out;
 stub link "Settings" (`stub`, tooltip "Claude account: smallTech owner's Claude Pro") — **Phase 4:** a
 real link **Settings** (`settings-link`) → `/settings`, shown to admins only (others see no link).
@@ -173,9 +173,13 @@ real link **Settings** (`settings-link`) → `/settings`, shown to admins only (
 **Round 2 R2 (slice R2-F) — the team in the header and the shared login.** All from `/api/me`
 (`tenant`, `owner_tenant`, `claude_login`), no new request:
 - **Team chip** (`tenant-name`) in the top bar right after the logo: the tenant slug (e.g. "acme") in a
-  small outlined chip, `title="Your team in Zer0"`, `aria-label="Team: acme"`. Shown at every width; at
-  ≤ 600 px it is capped at 10ch with an ellipsis so the bar stays one row with no horizontal scroll (the
-  full slug stays in `title` / `aria-label`).
+  small outlined chip, `title="Your team in Zer0"`, `aria-label="Team: <slug>"` (e.g. "Team: acme"). Shown
+  at every width; at ≤ 600 px it is capped at 7ch with an ellipsis (`--fs-xs`) so the bar stays one row with
+  no horizontal scroll (the `title` stays "Your team in Zer0"; the full slug is in `aria-label`). To fit it,
+  the phone top bar (≤ 600 px) is compacted: smaller gap and side padding, the badge and Claude pill at
+  `--fs-xs` with narrower padding, the logo at `--fs-md`; tap targets stay ≥ 44 px. Tested at 375×800 with
+  `smalltech` and a long slug (`longslug99`): chip visible, `scrollWidth ≤ innerWidth`, one-row top bar,
+  and `/settings` without horizontal scroll.
 - **Claude pill popover** (`claude-status-info`): when `claude_login.shared` is true a second sentence
   (`claude-status-shared`) "Your team uses smallTech's shared Claude login — builds from every team on it
   take turns." The pill's own states are unchanged (the state is the shared pool's).

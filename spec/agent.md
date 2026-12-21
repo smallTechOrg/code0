@@ -814,7 +814,8 @@ pure functions. Recognised shapes, checked in order:
 
 On a limit: build `paused` with `paused_until = resets_at + 60 s`; `claude_status(tenant)` = `limited`,
 `resets_at`, message (Round 2 R2: `claude_pool_status(pool)` — the build's login pool, shared by every
-tenant on the owner login; a fallback tenant's report is clamped to 5 h for that shared row); Phase 5: the worker checkpoints (incl. uncommitted work) and exits, and a new worker
+tenant on the owner login; a fallback tenant's report is clamped to 5 h for that shared row, and that
+build's own `paused_until` to 5 h too); Phase 5: the worker checkpoints (incl. uncommitted work) and exits, and a new worker
 resumes with `--resume` after `paused_until` (§4.10) — until Phase 5 it slept in-process. Paused longer
 than 24 h in total → `failed` (`usage_limit_stuck`; for a parked build the service's watchdog decides). The intake service uses the same detector:
 the round's card shows the resume time and the round is retried after it. The intake error card carries the structured marker `question_cards.context = "usage_limit:<n>"` (n = shape-4 fallback attempts so far, so consecutive no-time limits wait 30 min, 60 min, … ≤ 5 h); a successful round deletes the card.
@@ -905,7 +906,8 @@ login, no API key in the env. Fixtures: `tests/fixtures/streams/spike_ask_user.j
   `total_cost_usd` (as reported; informational on Pro). Never the prompt or result text.
 - `event=highlight`: `build_id`, `seq`, `kind`, `title`.
 - `event=limit`: `tenant`, `status`, `resets_at`, `shape` (1–5); Round 2 R2 adds `pool` (`owner` |
-  `tenant:<t>`), and `limit_clamped_shared` when a fallback tenant's report was clamped for the shared pool.
+  `tenant:<t>`), and `limit_clamped_shared` when a fallback tenant's report was clamped for the shared pool
+  (`paused_until_clamped_shared` when that build's own pause was clamped to 5 h).
   `claude_call` lines are unchanged (no credential, no pool — the pool is in the `dispatch` line).
 - Raw stream lines go only to storage (`builds/<id>/stream/…`), never to logs or the API.
 - (Phase 3) `event=notify`: `build_id`, `event_seq`, `kind`, `recipient_sub`, `status`, `attempt`,

@@ -146,7 +146,8 @@ another GitHub API (tests use `tests/fixtures/fake_github.py`).
 
 **Team Claude logins — Settings (admins).** Admins see **Settings** in the header → `/settings` →
 **Claude login**: which login builds use ("This team's own Claude login (saved 3 Dec by Sai)" /
-"smallTech owner's Claude Pro (fallback)" / "No Claude login — builds can't start") and where it is
+"smallTech's shared Claude login" (R2: a team without its own) / "smallTech's Claude login (set by the code0
+operator)" (the owner tenant) / "No Claude login — builds can't start") and where it is
 kept. Paste the output of `claude setup-token` (a password field; the token is never shown again),
 **Save**, **Test login** (one tiny `claude -p` call with that login; at most once a minute) and
 **Remove**. Editors and viewers opening `/settings` get "Only code0 admins can change settings" (403).
@@ -156,11 +157,14 @@ Where tokens live is `CODE0_CREDENTIALS_STORE`:
 |---|---|
 | `env` (default) | the owner's login only (the logged-in CLI locally, `CLAUDE_CODE_OAUTH_TOKEN` on Cloud Run); Settings shows it and can't save a team login |
 | `db` | each team's token is stored Fernet-encrypted in `tenant_settings`; the key is `CODE0_CREDENTIALS_KEY` (locally, when unset, generated once into `{CODE0_DATA_DIR}/credentials.key`, mode 0600 — keep it, or saved logins can't be read; required outside `CODE0_ENV=local`). Generate one: `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` |
-| `secretmanager` | Secret Manager secret `code0-claude-token-<tenant>` (production; the operator provisions it) |
+| `secretmanager` | Secret Manager secret `code0-claude-token-<tenant>` (production; code0 creates it on the team's first save — needs infra PR #96's grant, else the save answers 409 "code0 can't create this team's secret yet — ask the code0 operator to allow it.") |
 
-The home team (`CODE0_ZER0_TENANT`) falls back to the owner's login when it has none of its own; any
-other team without a login can't start builds ("No Claude login for this team yet — a code0 admin can
-add one in Settings.").
+(Round 2 R2) Any Zer0 team's admins have Settings. The team a person belongs to comes from their Zer0 ID
+token; `CODE0_ZER0_TENANT` only names the **owner tenant**, whose login (its saved one, else
+`CLAUDE_CODE_OAUTH_TOKEN`, else locally the logged-in CLI) is the **owner login**. A team with its own saved
+login builds on it in its own build slot; every other team builds on the owner login, sharing one slot
+with the owner tenant. Only when there is no owner login at all can such a team not start builds ("No
+Claude login for this team yet — a code0 admin can add one in Settings.").
 
 **Worker isolation (B3), locally too.** A build worker holds no database URL and no secrets: the
 runner starts it with a one-time claim code (`CODE0_BUILD_CLAIM`), `CODE0_STORAGE=service` and
@@ -177,14 +181,14 @@ serves MCP (Streamable HTTP, stateless, JSON responses) at `/mcp` for Zer0: tool
 `get_build` (viewers) and `start_build` (editors; always skips the questions, Slack notifications on, shown
 as "Started from Slack" on the build page and with a Slack mark in the list). Each call needs
 `Authorization: Bearer <CODE0_MCP_TOKEN>` (else HTTP 401) **and** Zer0's signed `X-Zer0-Identity`
-(RS256 from `CODE0_ZER0_ISSUER`'s JWKS, `aud` = `code0`, `tenant` = `CODE0_ZER0_TENANT`); the person's
-Zer0 role for code0 decides what they may do. Unset `CODE0_MCP_TOKEN` → `/mcp` answers 404.
+(RS256 from `CODE0_ZER0_ISSUER`'s JWKS, `aud` = `code0`, `tenant` = any valid Zer0 tenant id — Round 2 R2);
+every tool runs in that tenant, and the person's Zer0 role for code0 decides what they may do. Unset `CODE0_MCP_TOKEN` → `/mcp` answers 404.
 Generate a token: `uv run python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
 **Zer0 registration (PENDING-HUMAN).** A Zer0 operator adds code0 to Zer0's configured MCP servers
 (`AgentRegistry`): name `code0`, URL `<PUBLIC_URL>/mcp` (Streamable HTTP, JSON responses), bearer = the
 value of `CODE0_MCP_TOKEN` (in production the secret `code0-mcp-token`), and gives people `editor` on
-code0 in `/admin/t/smalltech`. Then in Slack: "start a code0 build: a page that tracks our team's lunch
+code0 in `/admin/t/smalltech` (Round 2 R2: in `/admin/t/<tenant>` of every team that should use code0). Then in Slack: "start a code0 build: a page that tracks our team's lunch
 orders" → confirm → Zer0 replies with the build link; "list my code0 builds" shows it.
 
 **Try it locally:** apply the migration; `CODE0_DEV_LOGIN=1 CODE0_CREDENTIALS_STORE=db uv run python -m
