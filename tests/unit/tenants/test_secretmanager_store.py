@@ -1,6 +1,6 @@
 """4C — ``SecretManagerStore`` with the real ``google-cloud-secret-manager`` REST client against
 ``tests/fixtures/fake_secretmanager.py``: add a version, read latest, disable older versions, delete
-disables all, a missing secret → ``missing_secret`` (the API's 409), outages → ``unavailable``."""
+disables all, a refused creation → ``missing_secret`` (the API's 409), outages → ``unavailable``."""
 
 from __future__ import annotations
 
@@ -69,15 +69,86 @@ def test_latest_disabled_falls_back_to_the_newest_enabled_version(fake_sm, sm_st
     assert sm_store(ttl_s=0).get("acme") == "v1-" + "x" * 20
 
 
-def test_missing_secret_put_is_missing_secret_and_get_is_none(fake_sm, sm_store):
-    st = sm_store()
+def test_first_save_creates_the_secret_then_adds_one_version(fake_sm, sm_store):
+    st = sm_store(env="local")
     assert st.get("acme") is None                                      # no secret, no versions
+    st.put("acme", SENTINEL)
+    [c] = fake_sm.create_requests
+    assert c["project"] == PROJECT and c["secret_id"] == SECRET
+    assert c["labels"] == {"product": "code0", "env": "local", "code0_tenant": "acme"}
+    assert c["replication"] == {"automatic": {}}
+    assert fake_sm.versions(PROJECT, SECRET) == [(1, "ENABLED", SENTINEL.encode())]
+    assert st.get("acme") == SENTINEL
+    st.put("acme", SENTINEL + "2")                                     # second save: no create
+    assert len(fake_sm.create_requests) == 1
+    assert [s for _, s, _ in fake_sm.versions(PROJECT, SECRET)] == ["DISABLED", "ENABLED"]
+    assert st.get("acme") == SENTINEL + "2"
+    assert all(SENTINEL not in path for _, path in fake_sm.requests)
+
+
+def test_existing_secret_gets_no_create_request(fake_sm, sm_store):
+    fake_sm.create_secret(PROJECT, "code0-claude-token-smalltech")
+    sm_store().put("smalltech", SENTINEL)
+    assert fake_sm.create_requests == []
+
+
+def test_create_already_exists_still_adds_the_version(fake_sm, sm_store):
+    """A concurrent save created the secret between our NotFound and our create: carry on."""
+    st = sm_store()
+    real = st.client.add_secret_version
+    calls = {"n": 0}
+
+    def racing_add(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            fake_sm.create_secret(PROJECT, SECRET)       # the other save wins
+            from google.api_core import exceptions as gexc
+            raise gexc.NotFound("not found")
+        return real(*a, **kw)
+
+    st.client.add_secret_version = racing_add
+    st.put("acme", SENTINEL)
+    assert len(fake_sm.create_requests) == 1                           # ours was refused: ALREADY_EXISTS
+    assert fake_sm.versions(PROJECT, SECRET) == [(1, "ENABLED", SENTINEL.encode())]
+
+
+def test_refused_creation_is_missing_secret_with_the_operator_sentence(fake_sm, sm_store):
+    fake_sm.deny_create = True
+    st = sm_store()
     with pytest.raises(CredentialStoreError) as e:
         st.put("acme", SENTINEL)
     assert e.value.code == "missing_secret"
-    assert e.value.message == "Ask the operator to provision the tenant's secret."
+    assert e.value.message == ("code0 can't create this team's secret yet — ask the code0 operator "
+                               "to allow it.")
     assert SENTINEL not in str(e.value)
+    assert fake_sm.secrets == {} and st.get("acme") is None
     st.delete("acme")                                                  # nothing to disable → fine
+
+
+def test_add_version_403_on_missing_secret_is_missing_secret(fake_sm, sm_store):
+    fake_sm.deny_all_for_unknown = True
+    st = sm_store()
+    with pytest.raises(CredentialStoreError) as e:
+        st.put("acme", SENTINEL)
+    assert e.value.code == "missing_secret"
+    assert e.value.message == ("code0 can't create this team's secret yet — ask the code0 operator "
+                               "to allow it.")
+    assert SENTINEL not in str(e.value)
+    assert fake_sm.secrets == {}
+
+
+def test_create_aborted_is_not_swallowed_as_already_exists(fake_sm, sm_store):
+    from google.api_core import exceptions as gexc
+
+    st = sm_store()
+
+    def aborted(*a, **kw):
+        raise gexc.Aborted("contention")
+
+    st.client.create_secret = aborted
+    with pytest.raises(CredentialStoreError) as e:
+        st.put("acme", SENTINEL)
+    assert e.value.code == "unavailable"
 
 
 def test_secret_with_no_versions_reads_none(fake_sm, sm_store):

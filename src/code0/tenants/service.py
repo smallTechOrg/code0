@@ -47,7 +47,7 @@ _AUTH_RE = re.compile(r"(?i)(invalid api key|please run /login|not logged in|inv
 
 def store_error(e: CredentialStoreError) -> AppError:
     if e.code == "missing_secret":
-        return AppError("conflict", "Ask the operator to provision the tenant's secret.",
+        return AppError("conflict", e.message,
                         detail={"reason": "missing_secret"})
     return AppError("unavailable", e.message, status=503, detail={"reason": e.code})
 
@@ -56,8 +56,8 @@ def store_error(e: CredentialStoreError) -> AppError:
 
 
 def status(tenant: str, settings: Settings | None = None) -> dict[str, Any]:
-    """``{store, source, updated_at, updated_by: {name}|null, check: {ok, at, message}|null,
-    problem}`` — never the token. ``problem`` is a plain sentence when the store can't be read (e.g.
+    """``{store, source, shared, default_for_others, updated_at, updated_by: {name}|null,
+    check: {ok, at, message}|null, problem}`` — never the token. ``problem`` is a plain sentence when the store can't be read (e.g.
     a wrong credentials key) so the admin page can still render and offer "save again"."""
     settings = settings or get_settings()
     with session_scope() as s:
@@ -72,7 +72,8 @@ def status(tenant: str, settings: Settings | None = None) -> dict[str, Any]:
                       if row is not None and row.check_ok is not None else None),
         }
     problem = None
-    source = policy.describe(tenant).source
+    summary = policy.describe(tenant)
+    source = summary.source
     if meta["set"] and settings.credentials_store != "env":
         try:     # can the saved login still be read? (a wrong credentials key → "save again")
             get_credential_provider(settings).env_for_pool(tenant_pool(tenant))
@@ -81,6 +82,7 @@ def status(tenant: str, settings: Settings | None = None) -> dict[str, Any]:
         except NoClaudeLogin:
             pass
     return {"store": settings.credentials_store, "source": source,
+            "shared": summary.shared, "default_for_others": summary.default_for_others,
             "updated_at": meta["updated_at"], "updated_by": meta["updated_by"],
             "check": meta["check"], "problem": problem}
 

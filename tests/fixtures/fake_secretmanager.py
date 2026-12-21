@@ -7,6 +7,8 @@ genuine client code paths (request building, JSON (de)serialisation, error mappi
 
 Implemented (what the store uses, with Secret Manager's real semantics):
 - ``GET  /v1/projects/<p>/secrets/<s>`` — the secret (404 when not provisioned);
+- ``POST /v1/projects/<p>/secrets?secretId=<s>`` — create the secret (409 ``ALREADY_EXISTS`` when present;
+  403 ``PERMISSION_DENIED`` with ``deny_create``); recorded in ``create_requests``;
 - ``POST /v1/projects/<p>/secrets/<s>:addVersion`` — new ENABLED version ``n+1`` (404 without the secret;
   a ``dataCrc32c`` that doesn't match the data → 400);
 - ``GET  /v1/projects/<p>/secrets/<s>/versions/<v|latest>:access`` — ``latest`` is the newest version
@@ -14,7 +16,9 @@ Implemented (what the store uses, with Secret Manager's real semantics):
 - ``GET  /v1/projects/<p>/secrets/<s>/versions`` (``filter=state:ENABLED``, ``pageSize``, ``pageToken``);
 - ``POST /v1/projects/<p>/secrets/<s>/versions/<v>:disable`` (and ``:enable``).
 
-Knobs: ``create_secret(project, secret_id)`` (what ``deploy.sh`` provisions), ``fail_next(n, status)``,
+Knobs: ``create_secret(project, secret_id)`` (what ``deploy.sh`` provisions), ``deny_create``, ``deny_all_for_unknown`` (addVersion on a missing secret → 403, as the real API
+without the create grant),
+``create_requests`` (``[{project, secret_id, labels, replication}]``), ``fail_next(n, status)``,
 ``page_size``, ``requests`` — recorded ``(method, path)`` (never bodies), ``versions(project, secret)``
 → ``[(number, state, payload_bytes)]`` for assertions.
 """
@@ -31,7 +35,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import google_crc32c
 
 _STATE_INT = {"STATE_UNSPECIFIED": 0, "ENABLED": 1, "DISABLED": 2, "DESTROYED": 3}
-_STATUS = {400: "INVALID_ARGUMENT", 404: "NOT_FOUND", 409: "ALREADY_EXISTS", 500: "INTERNAL",
+_STATUS = {400: "INVALID_ARGUMENT", 403: "PERMISSION_DENIED", 404: "NOT_FOUND", 409: "ALREADY_EXISTS", 500: "INTERNAL",
            503: "UNAVAILABLE"}
 
 
@@ -45,6 +49,9 @@ class FakeSecretManager:
         self.secrets: dict[tuple[str, str], dict] = {}
         self.requests: list[tuple[str, str]] = []
         self.page_size = 1000
+        self.deny_create = False
+        self.deny_all_for_unknown = False
+        self.create_requests: list[dict] = []
         self._fail: list[int] = []
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
@@ -121,6 +128,8 @@ class FakeSecretManager:
         rest = path[len("/v1/projects/"):]
         parts = rest.split("/")
         # projects/<p>/secrets/<s>[/versions[/<v>]][:verb]
+        if len(parts) == 2 and parts[1] == "secrets" and h.command == "POST":
+            return self._create(h, parts[0], q.get("secretId") or "", body)
         if len(parts) < 3 or parts[1] != "secrets":
             return self._error(h, 404, "unknown path")
         project = parts[0]
@@ -132,6 +141,9 @@ class FakeSecretManager:
         secret_id = segs[0]
         with self._lock:
             sec = self.secrets.get((project, secret_id))
+            if sec is None and self.deny_all_for_unknown and verb == "addVersion":
+                return self._error(h, 403, "Permission 'secretmanager.versions.add' denied (or the "
+                                           "resource may not exist).")
             if sec is None:
                 return self._error(h, 404, f"Secret [projects/{project}/secrets/{secret_id}] not found.")
             name = f"projects/{project}/secrets/{secret_id}"
@@ -193,6 +205,23 @@ class FakeSecretManager:
                 if verb is None and h.command == "GET":
                     return self._json(h, self._version(name, v, ints))
         return self._error(h, 404, "unknown path")
+
+    def _create(self, h: BaseHTTPRequestHandler, project: str, secret_id: str, body: dict) -> None:
+        with self._lock:
+            if self.deny_create:
+                return self._error(h, 403, "Permission 'secretmanager.secrets.create' denied.")
+            if not secret_id:
+                return self._error(h, 400, "secretId is required")
+            self.create_requests.append({"project": project, "secret_id": secret_id,
+                                         "labels": dict(body.get("labels") or {}),
+                                         "replication": body.get("replication")})
+            if (project, secret_id) in self.secrets:
+                return self._error(h, 409, f"Secret [projects/{project}/secrets/{secret_id}] "
+                                           "already exists.")
+            self.secrets[(project, secret_id)] = {"created": _now(), "versions": []}
+            return self._json(h, {"name": f"projects/{project}/secrets/{secret_id}",
+                                  "replication": body.get("replication") or {},
+                                  "labels": dict(body.get("labels") or {})})
 
     @staticmethod
     def _version(name: str, v: dict, ints: bool) -> dict:

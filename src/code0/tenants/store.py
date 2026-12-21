@@ -7,8 +7,10 @@
   can't decrypt the stored value raises ``CredentialKeyError`` with a plain sentence — never the
   ciphertext or the cryptography library's detail.
 - ``SecretManagerStore`` (``CODE0_CREDENTIALS_STORE=secretmanager``): secret
-  ``code0-claude-token-<tenant>`` (provisioned by ``deploy.sh``; this code never creates secrets).
-  ``put`` = add a version, then disable the older enabled ones; ``get`` = access ``latest`` (not found /
+  ``code0-claude-token-<tenant>`` — code0 creates the tenant's secret on first save (labels
+  ``product``, ``env``, ``code0_tenant``; needs the infra grant limited to that name prefix).
+  ``put`` = add a version (creating the secret first when it doesn't exist), then disable the older
+  enabled ones; ``get`` = access ``latest`` (not found /
   no enabled version → None); ``delete`` = disable every enabled version.
 
 Both cache ``get`` for 60 s per tenant (``put``/``delete`` invalidate). Values are never logged; the
@@ -33,11 +35,12 @@ log = get_logger("code0.tenants")
 CACHE_TTL_S = 60.0
 SECRET_PREFIX = "code0-claude-token-"
 KEY_FILE = "credentials.key"
+CREATE_REFUSED = "code0 can't create this team's secret yet — ask the code0 operator to allow it."
 
 
 class CredentialStoreError(Exception):
-    """A store operation failed. ``code``: ``missing_secret`` (the tenant's Secret Manager secret isn't
-    provisioned) | ``unavailable`` (the backend failed) | ``key`` (the credentials key is wrong)."""
+    """A store operation failed. ``code``: ``missing_secret`` (code0 isn't allowed to create the tenant's
+    Secret Manager secret) | ``unavailable`` (the backend failed) | ``key`` (the credentials key is wrong)."""
 
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -242,15 +245,31 @@ def _default_retry():
                         multiplier=2.0, timeout=10.0)
 
 
+def _is_already_exists(e: Exception) -> bool:
+    """True for ALREADY_EXISTS. gRPC raises ``AlreadyExists``; REST raises a plain ``Conflict`` for any
+    HTTP 409 (``Aborted`` too), so the JSON ``error.status`` decides there."""
+    from google.api_core import exceptions as gexc
+
+    if isinstance(e, gexc.AlreadyExists):
+        return True
+    if isinstance(e, gexc.Aborted):
+        return False
+    try:
+        return (e.response.json().get("error") or {}).get("status") == "ALREADY_EXISTS"  # type: ignore[attr-defined]
+    except Exception:
+        return False
+
+
 class SecretManagerStore:
     name = "secretmanager"
 
     def __init__(self, project: str, *, client: Any = None, ttl_s: float = CACHE_TTL_S,
-                 retry: Any = None, timeout: float = 10.0):
+                 retry: Any = None, timeout: float = 10.0, env: str | None = None):
         if not project:
             raise CredentialStoreError("unavailable", "CODE0_CREDENTIALS_STORE=secretmanager needs "
                                                       "CODE0_GCP_PROJECT.")
         self.project = project
+        self._env = env
         self._client = client
         self._cache = _TtlCache(ttl_s)
         self._retry = retry if retry is not None else _default_retry()
@@ -318,22 +337,51 @@ class SecretManagerStore:
         self._cache.set(tenant, value)
         return value
 
+    def _create_secret(self, tenant: str) -> None:
+        """Create ``code0-claude-token-<tenant>`` (first save). ``AlreadyExists`` (a concurrent save)
+        is fine; a refused creation (the infra grant is missing) is ``missing_secret``."""
+        from google.api_core import exceptions as gexc
+
+        env = self._env if self._env is not None else get_settings().env
+        try:
+            self.client.create_secret(
+                request={"parent": f"projects/{self.project}", "secret_id": secret_id(tenant),
+                         "secret": {"replication": {"automatic": {}},
+                                    "labels": {"product": "code0", "env": env,
+                                               "code0_tenant": tenant}}},
+                **self._kw())
+            log.info("secretmanager_secret_created", extra={"tenant": tenant})
+        except gexc.Conflict as e:
+            # A concurrent save created it. Not ``Aborted`` (also a Conflict): that is a real failure.
+            if not _is_already_exists(e):
+                raise
+        except (gexc.Forbidden, gexc.PermissionDenied):   # REST answers 403 (Forbidden); gRPC the latter
+            log.warning("secretmanager_create_denied", extra={"tenant": tenant})
+            raise CredentialStoreError("missing_secret", CREATE_REFUSED) from None
+
     def put(self, tenant: str, token: str) -> None:
         from google.api_core import exceptions as gexc
         import google_crc32c
 
         data = token.encode("utf-8")
+        request = {"parent": self._secret(tenant),
+                   "payload": {"data": data, "data_crc32c": google_crc32c.value(data)}}
         try:
-            new = self.client.add_secret_version(
-                request={"parent": self._secret(tenant),
-                         "payload": {"data": data, "data_crc32c": google_crc32c.value(data)}},
-                **self._kw())
+            try:
+                new = self.client.add_secret_version(request=request, **self._kw())
+            except gexc.NotFound:             # first save for this team: create the secret, add once
+                self._create_secret(tenant)
+                new = self.client.add_secret_version(request=request, **self._kw())
+            except (gexc.Forbidden, gexc.PermissionDenied):
+                # Real Secret Manager answers 403 (not 404) for addVersion on a secret that doesn't
+                # exist when the caller lacks secrets.create: that is the missing infra grant.
+                log.warning("secretmanager_create_denied", extra={"tenant": tenant})
+                raise CredentialStoreError("missing_secret", CREATE_REFUSED) from None
             for name in self._enabled_versions(tenant):
                 if name != new.name:
                     self.client.disable_secret_version(name=name, **self._kw())
-        except gexc.NotFound:
-            raise CredentialStoreError("missing_secret", "Ask the operator to provision the tenant's "
-                                                         "secret.") from None
+        except CredentialStoreError:
+            raise
         except gexc.GoogleAPIError as e:
             raise self._unavailable("put", tenant, e) from None
         finally:

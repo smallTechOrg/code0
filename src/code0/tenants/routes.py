@@ -5,6 +5,9 @@
 - ``DELETE /api/tenant/claude``        → removed, status;
 - ``POST   /api/tenant/claude/check``  → one ``credential_check`` CLI call → ``{ok, message}``.
 
+Any tenant's admin (Round 2 R2) sees and changes only their own team's login: every route reads the
+session's tenant. With the ``secretmanager`` store the first save creates the team's secret.
+
 ``start(app)`` loads (locally: creates) the ``db`` store's Fernet key so a malformed key or a key file
 with loose permissions stops the service at boot with a clear message, not at the first build.
 """

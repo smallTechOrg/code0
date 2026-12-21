@@ -74,8 +74,8 @@ async def test_admin_save_read_delete_round_trip_home_tenant(client, sign_in_ten
     a = sign_in_tenant("admin", name="Ana Admin")
     r = await client.get("/api/tenant/claude", headers=a.h)
     assert r.status_code == 200
-    assert r.json() == {"store": "db", "source": "owner", "updated_at": None, "updated_by": None,
-                        "check": None, "problem": None}
+    assert r.json() == {"store": "db", "source": "owner", "shared": False, "default_for_others": True,
+                        "updated_at": None, "updated_by": None, "check": None, "problem": None}
 
     r = await client.put("/api/tenant/claude", json={"token": SENTINEL}, headers=a.h)
     assert r.status_code == 200, r.text
@@ -156,17 +156,14 @@ async def test_wrong_key_shows_a_problem_and_saving_again_fixes_it(client, sign_
 async def test_secretmanager_store_over_the_api(client, sign_in_tenant, sm_store, fake_sm):
     a = sign_in_tenant("admin", tenant="acme")
     r = await client.put("/api/tenant/claude", json={"token": SENTINEL}, headers=a.h)
-    assert r.status_code == 409 and r.json()["error"]["code"] == "conflict"
-    assert r.json()["error"]["message"] == "Ask the operator to provision the tenant's secret."
-    assert row("acme") is None
-
-    fake_sm.create_secret("test-project", "code0-claude-token-acme")
+    assert r.status_code == 200 and r.json()["store"] == "secretmanager"       # R2-E: created on first save
+    assert [c["secret_id"] for c in fake_sm.create_requests] == ["code0-claude-token-acme"]
     r = await client.put("/api/tenant/claude", json={"token": "first-" + "f" * 30}, headers=a.h)
-    assert r.status_code == 200 and r.json()["store"] == "secretmanager"
+    assert r.status_code == 200 and len(fake_sm.create_requests) == 1
     r = await client.put("/api/tenant/claude", json={"token": SENTINEL}, headers=a.h)
     assert r.json()["source"] == "tenant" and SENTINEL not in r.text
     assert [(n, st) for n, st, _ in fake_sm.versions("test-project", "code0-claude-token-acme")] == \
-        [(1, "DISABLED"), (2, "ENABLED")]
+        [(1, "DISABLED"), (2, "DISABLED"), (3, "ENABLED")]
     saved = row("acme")
     assert saved.claude_token_set is True and saved.claude_token_ciphertext is None  # not in the DB
     r = await client.delete("/api/tenant/claude", headers=a.h)
