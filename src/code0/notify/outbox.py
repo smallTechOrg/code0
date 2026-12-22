@@ -150,10 +150,13 @@ def compose(s: Session, row: NotificationRow, build: Build) -> Notification:
         if detail.get("plan") is True:   # R3: a repo change's plan waits for approval — no deadline
             change = s.get(RepoChange, build.id)
             plan = change.plan if change is not None and isinstance(change.plan, dict) else {}
+            # the event's own recorded facts (the plan may have been revised since); old events fall back to the plan
+            summary = detail["summary"] if isinstance(detail.get("summary"), str) else str(plan.get("summary") or "")
+            files = detail["files"] if isinstance(detail.get("files"), int) else len(plan.get("files") or [])
             title, text = messages.plan_ready(
-                build.title, str(plan.get("summary") or ""),
+                build.title, summary,
                 version=int(detail.get("plan_version") or (change.plan_version if change else 0) or 0),
-                files=len(plan.get("files") or []), build_id=build.id)
+                files=files, build_id=build.id)
         elif detail.get("publish") is True:   # R4-B: the approver's GitHub access ran out before publishing
             change = s.get(RepoChange, build.id)
             result = change.result if change is not None and isinstance(change.result, dict) else {}

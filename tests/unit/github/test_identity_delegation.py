@@ -117,8 +117,8 @@ def test_an_identity_delegation_never_replaces_one_that_lives_longer(zer0, user)
     exchange.identity_ttl_s = 60                       # Zer0 answers shorter than the 10-minute margin…
     _store(user, "z0d_ten_minutes_0001", timedelta(minutes=9))
     got = _ensure(user, signer.mint_identity(sub=user.sub, tenant="acme"))
-    assert got.token != "z0d_ten_minutes_0001"          # …the call may use the short one…
-    assert _token(user) == "z0d_ten_minutes_0001"       # …but the stored, longer-lived row is kept
+    assert got.token == "z0d_ten_minutes_0001"          # …the stored, longer-lived row is kept and returned…
+    assert _token(user) == "z0d_ten_minutes_0001"       # …so what is returned is what borrow will use
     assert timedelta(minutes=8) < _expiry(user) - utcnow() <= timedelta(minutes=9)
 
 

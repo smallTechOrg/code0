@@ -225,7 +225,9 @@ def _insert(session: Session, user: User, info, result: clone.CloneResult, build
 def _change(session: Session, build: Build) -> RepoChange:
     if build.kind != BuildKind.repo_change.value:
         raise AppError("not_found", NOT_FOUND_BUILD)
-    rc = session.get(RepoChange, build.id)
+    # populate_existing: a caller may hold a stale RepoChange (a commit between its read and the build lock does not
+    # expire it); every decision under the lock must see the stored plan_version
+    rc = session.get(RepoChange, build.id, populate_existing=True)
     if rc is None:
         raise AppError("not_found", NOT_FOUND_BUILD)
     return rc
@@ -276,7 +278,8 @@ def record_plan(session: Session, build: Build, payload: dict[str, Any]) -> int:
                             "rule": _flat(str(detected.get("rule") or ""), 300)}
     session.flush()
     events.append(session, build.id, EventKind.needs_you, PLAN_READY_TITLE,
-                  {"plan": True, "plan_version": version})
+                  {"plan": True, "plan_version": version, "summary": _flat(plan.summary, 300),
+                   "files": len(plan.files)})
     build.stage = Stage.awaiting_approval.value
     if not lifecycle.transition(session, build, BuildStatus.awaiting_approval):
         raise AppError("conflict", "This build is not running.", detail={"status": build.status})

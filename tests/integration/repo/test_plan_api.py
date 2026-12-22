@@ -209,7 +209,7 @@ async def test_repo_plan_stores_the_plan_and_parks_the_build(client, make_change
         evs = events.since(s, b.id, 0)
     needs = [e for e in evs if e.kind == "needs_you"]
     assert len(needs) == 1 and needs[0].title == "The plan is ready for your approval"
-    assert needs[0].detail == {"plan": True, "plan_version": 1}
+    assert needs[0].detail == {"plan": True, "plan_version": 1, "summary": rt.VALID_PLAN["summary"], "files": 2}
     assert [e.kind for e in evs][-2:] == ["needs_you", "status"] and evs[-1].detail["status"] == "awaiting_approval"
     # the token is retired: a second post is refused, and so is any other worker call
     again = await client.post(f"/internal/builds/{b.id}/repo-plan", headers=auth, json=_payload(b.id, rt))

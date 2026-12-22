@@ -116,8 +116,9 @@ def ensure_for_identity(session: Session, user: User, raw_identity: str,
 
     The stored one when it has more than 10 minutes left (a web sign-in's 12 h); else this call's
     ``X-Zer0-Identity`` exchanged for a 30-minute delegation (``source="identity"``), stored only when there is
-    no row or it outlives the stored one — a short identity delegation never replaces a longer-lived row.
-    Zer0 refusing the identity (an unlinked person, a reused ``jti``) is ``GitHubAccessError(no_delegation)``
+    no row or it outlives the stored one — a short identity delegation never replaces a longer-lived row. Returns
+    the delegation that is stored afterwards (the one ``access.borrow`` will use): the fresh one, or the longer-
+    lived stored one when the fresh one was not saved. Zer0 refusing the identity (an unlinked person, a reused ``jti``) is ``GitHubAccessError(no_delegation)``
     and the stored row is kept. The raw identity is never logged or stored."""
     if settings is None:
         from code0.config import get_settings
@@ -134,7 +135,8 @@ def ensure_for_identity(session: Session, user: User, raw_identity: str,
     row = session.get(Zer0Delegation, user.id)
     if row is None or row.tenant != user.tenant or fresh.expires_at > row.expires_at:
         save(session, user, fresh)
-    return fresh
+        return fresh
+    return load(session, user) or fresh
 
 
 def prune(session: Session, now: datetime | None = None) -> int:

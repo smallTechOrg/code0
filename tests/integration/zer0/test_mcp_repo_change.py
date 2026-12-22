@@ -14,7 +14,7 @@ import pytest
 from sqlalchemy import func, select
 
 from code0.db.engine import session_scope
-from code0.db.models import Build, Event, RepoChange, User, Zer0Delegation, utcnow
+from code0.db.models import Build, BuildStatus, Event, RepoChange, User, Zer0Delegation, utcnow
 from code0.storage import base_bundle_key, get_storage
 
 from .conftest import ACME_REPO, BASE, OTHER_REPO, auth_lines, text_of
@@ -591,3 +591,102 @@ async def test_a_zer0_outage_is_not_a_lapsed_approver(github_world, publishing):
     assert publish.run_once(b.id).status == "error"
     assert _row(b.id)[1].publish_error == "GitHub or Zer0 is unavailable right now. Try again in a minute."
     assert _needs_you_count(b.id) == 0
+
+
+# ---- audit fixes: state that changes between approve's early read and its lock ------------------------------------
+
+
+def _during_exchange(monkeypatch, mutate):
+    from code0.zer0 import repo_tools
+
+    orig = repo_tools.github_person
+
+    def patched(s, who, raw):
+        user = orig(s, who, raw)
+        mutate()
+        return user
+
+    monkeypatch.setattr(repo_tools, "github_person", patched)
+
+
+async def test_a_plan_recorded_during_the_exchange_is_never_approved_unseen(zer0, github_world, make_build, monkeypatch):
+    cid = _seed_change(make_build)
+
+    def mutate():       # a revision's plan v2 lands while the person's identity is being exchanged
+        with session_scope() as s:
+            rc = s.get(RepoChange, cid)
+            rc.plan_version = 2
+            rc.plan = {**rc.plan, "summary": "UNSEEN PLAN V2"}
+
+    _during_exchange(monkeypatch, mutate)
+    before = _snap(cid)
+    result = await zer0.call("approve_repo_change", {"change_id": cid, "plan_version": 1}, identity=ident(github_world))
+    assert (result.is_error, text_of(result)) == (True, PLAN_CHANGED)
+    after = _snap(cid)
+    assert after["build"] == before["build"] and after["events"] == before["events"]
+    assert after["change"]["approved_by"] is None and after["change"]["approved_plan_version"] is None
+    assert after["change"]["plan_version"] == 2 and after["build"]["status"] == "awaiting_approval"
+
+
+async def test_a_cancel_during_the_exchange_is_not_approved(zer0, github_world, make_build, monkeypatch):
+    cid = _seed_change(make_build)
+
+    def mutate():
+        from code0.builds import lifecycle
+
+        with session_scope() as s:
+            lifecycle.finish(s, lifecycle.lock_build(s, cid), BuildStatus.cancelled)
+
+    _during_exchange(monkeypatch, mutate)
+    result = await zer0.call("approve_repo_change", {"change_id": cid, "plan_version": 1}, identity=ident(github_world))
+    assert (result.is_error, text_of(result)) == (True, NOT_AWAITING)
+    b, rc = _row(cid)
+    assert b.status == "cancelled" and rc.approved_by is None and rc.next_session == "plan"
+
+
+async def test_two_racing_approves_approve_exactly_once(zer0, github_world, make_build):
+    import asyncio
+
+    cid = _seed_change(make_build)
+    w = github_world
+    results = await asyncio.gather(*[
+        zer0.call("approve_repo_change", {"change_id": cid, "plan_version": 1},
+                  identity=ident(w, sub=f"u_racer_{n}_0000000001")) for n in range(2)])
+    texts = sorted(text_of(r) for r in results)
+    assert sorted(r.is_error for r in results) == [False, True]
+    assert any(t == NOT_AWAITING for t in texts)
+    with session_scope() as s:
+        approvals = s.execute(select(func.count()).select_from(Event).where(
+            Event.build_id == cid, Event.kind == "approved")).scalar_one()
+    assert approvals == 1 and _row(cid)[1].approved_plan_version == 1
+
+
+@pytest.mark.parametrize("tool,args", [("approve_repo_change", {"plan_version": 1}), ("publish_repo_change", {})])
+@pytest.mark.parametrize("bad", ["", "   ", "x" * 65, 5, None])
+async def test_a_malformed_change_id_is_refused_before_the_jti_is_spent(zer0, github_world, tool, args, bad):
+    from code0.zer0 import identity
+
+    token = ident(github_world)
+    result = await zer0.call(tool, {"change_id": bad, **args}, identity=token)
+    assert (result.is_error, text_of(result)) == (True, NO_SUCH)
+    assert github_world.exchange.requests == []
+    jti = __import__("jwt").decode(token, options={"verify_signature": False})["jti"]
+    assert identity.replay_cache.accept(jti) is True          # not spent
+
+
+async def test_the_plan_notification_uses_the_events_own_plan_version_facts(github_world, make_build):
+    from code0.notify import outbox
+
+    cid = _seed_change(make_build)
+    with session_scope() as s:
+        s.get(Build, cid).notify = True
+        rc = s.get(RepoChange, cid)
+        rc.plan_version = 2                                       # revised since the event was written
+        rc.plan = {**rc.plan, "summary": "A NEWER PLAN", "files": rc.plan["files"][:1]}
+    outbox.enqueue_build(cid)
+    from code0.db.models import NotificationRow
+
+    with session_scope() as s:
+        row = s.execute(select(NotificationRow).where(NotificationRow.build_id == cid)).scalar_one()
+        n = outbox.compose(s, row, s.get(Build, cid))
+    assert "Change the home heading to Hello there (plan version 1, 2 files)" in n.text and "NEWER" not in n.text

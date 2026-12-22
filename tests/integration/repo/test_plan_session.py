@@ -80,7 +80,8 @@ def test_plan_session_stores_the_plan_and_parks_the_build(fake_claude, planning,
     with session_scope() as s:
         evs = events.since(s, b.id, 0)
     needs = [e for e in evs if e.kind == "needs_you"]
-    assert [e.detail for e in needs] == [{"plan": True, "plan_version": 1}]
+    assert [e.detail for e in needs] == [{"plan": True, "plan_version": 1, "summary": rc.plan["summary"][:300],
+                                          "files": len(rc.plan["files"])}]
     assert any(e.kind == "stage" and e.detail.get("stage") == "repo_plan"
                and e.title == "Reading the repository and planning" for e in evs)
     assert not any(e.kind == "stage" and e.detail.get("stage") == "build_started" for e in evs)

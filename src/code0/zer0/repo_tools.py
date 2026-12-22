@@ -196,6 +196,10 @@ def _change_or_none(s, who: ident.Zer0Identity, change_id: Any, *, for_update: b
     return build
 
 
+def _valid_change_id(change_id: Any) -> bool:
+    return isinstance(change_id, str) and bool(change_id.strip()) and len(change_id) <= CHANGE_ID_MAX
+
+
 def _approve(settings, who: ident.Zer0Identity, raw_identity: str | None, change_id: Any,
              plan_version: int) -> dict[str, Any] | None:
     from . import tools
@@ -238,6 +242,7 @@ def _publish_gate(who: ident.Zer0Identity, raw_identity: str | None, change_id: 
         if build.status != BuildStatus.publishing.value:
             raise AppError("conflict", NOTHING_TO_PUBLISH, detail={"reason": "nothing_to_publish"})
         user = github_person(s, who, raw_identity)
+        s.commit()                                   # keep the delegation even if the borrow below is refused
         # the presser's own access, up front: a lapsed or refused one is a sentence, not a recorded publish error
         access.get_access().borrow(s, user, [SCOPE_CODE_WRITE])
         return build.id, user.id
@@ -352,6 +357,9 @@ def make_repo_tools(env) -> dict[str, Callable[..., Any]]:
         if isinstance(plan_version, bool) or not isinstance(plan_version, int) or plan_version < 1:
             T._auth_log(tool, "bad_arguments", sub=who.sub, tenant=who.tenant)
             return T.error_result(BAD_VERSION)
+        if not _valid_change_id(change_id):
+            T._auth_log(tool, "bad_arguments", sub=who.sub, tenant=who.tenant)
+            return T.error_result(NO_SUCH_CHANGE)
         refused = _spend_jti(tool, who)
         if refused is not None:
             return refused
@@ -377,6 +385,9 @@ def make_repo_tools(env) -> dict[str, Callable[..., Any]]:
         if isinstance(gated, CallToolResult):
             return gated
         who, raw = gated
+        if not _valid_change_id(change_id):
+            T._auth_log(tool, "bad_arguments", sub=who.sub, tenant=who.tenant)
+            return T.error_result(NO_SUCH_CHANGE)
         refused = _spend_jti(tool, who)
         if refused is not None:
             return refused

@@ -2668,6 +2668,8 @@ merges. The orchestrator commits, pushes and opens the PR; **never merged by the
   open the pull request", detail `{publish: true}`; no other change);
 - `src/code0/notify/messages.py` (only: the plan-ready text and the new publish needs-you text, spec/agent.md
   §11 → "Round 2 R4");
+- `src/code0/notify/outbox.py` (only: `compose` — passes the plan-ready facts (the event's own plan version,
+  summary and file count) and routes `detail.publish` to the publish needs-you text);
 - `tests/fixtures/fake_zer0_exchange.py` (only: optional `signer=` — a `FakeZer0Signer` whose key verifies
   **identity** subjects: `typ` `zer0-identity`, no `nonce`, `aud` = the client, unexpired; `linked` not true or a
   `slack:` subject → 400 `invalid_grant` "This Slack account is not linked to Zer0."; each `jti` once; gives a
