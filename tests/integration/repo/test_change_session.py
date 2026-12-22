@@ -28,6 +28,16 @@ UNITTEST = "python3 -m unittest discover -s tests -q"
 RESUME_AFTER_LIMIT = prompts.render("resume_after_limit")
 
 
+@pytest.fixture(autouse=True)
+def _publishing_is_not_under_test(monkeypatch):
+    """R3-G made ``/finished`` (and the local sweep loop) publish a ``publishing`` build. These tests are about
+    the change session ending in ``publishing``; the publish itself is R3-G's (``test_publish.py``,
+    ``test_repo_change_flow.py``), so here it is a no-op that leaves the build exactly as the worker left it."""
+    from code0.repo import publish
+
+    monkeypatch.setattr(publish, "run_once", lambda *a, **k: publish.PublishOutcome("busy"))
+
+
 def _scenario_plan(path):
     results = [json.loads(ln) for ln in path.read_text().splitlines() if '"type": "result"' in ln]
     return json.loads(results[-1]["result"].split("CODE0_PLAN_BEGIN\n", 1)[1].split("\nCODE0_PLAN_END", 1)[0])

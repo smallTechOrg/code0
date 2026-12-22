@@ -67,6 +67,7 @@ router.include_router(storage_grants.router)   # GET/PUT /internal/blob/{key:pat
 
 FINISHED_WINDOW_S = 3600.0
 _PARKED = ("awaiting_approval", "publishing")   # R3: non-slot, non-terminal statuses with a retired token
+PUBLISH_BUDGET_S = 240.0
 NOTIFY_SWEEP_BUDGET_S = 5.0     # < half the worker's 10 s /finished timeout
 
 
@@ -158,6 +159,21 @@ def _notify_sweep(build_id: str) -> None:
                                                   "error_type": type(exc).__name__})
 
 
+def _publish_first(build_id: str, status: str | None) -> None:
+    """R3-G: a ``publishing`` repo change is published before this call answers (the worker waits up to 300 s;
+    ``/finished`` may be posted again meanwhile — ``run_once`` is single-flight and idempotent). Problems are
+    recorded on the change, never in the response."""
+    if status != "publishing":
+        return
+    try:
+        from code0.repo import publish
+
+        publish.run_once(build_id, budget_s=PUBLISH_BUDGET_S)
+    except Exception as exc:  # noqa: BLE001 — a publish problem never fails the worker's nudge
+        log.warning("publish_from_finished_failed", extra={"build_id": build_id,
+                                                           "error_type": type(exc).__name__})
+
+
 def _finished(build_id: str, request: Request):
     supplied = _supplied_hash(request) or "-"
     with session_scope() as s:
@@ -174,6 +190,7 @@ def _finished(build_id: str, request: Request):
         ok = hmac.compare_digest(supplied, expected[len(queue.RETIRED_PREFIX):]) and recent
     if not ok:
         raise AppError("unauthenticated", "Invalid build token.")
+    _publish_first(build_id, row.status)
     dispatcher = getattr(request.app.state, "dispatcher", None)
     if dispatcher is None:  # app without lifespan (e.g. a bare test client)
         from .runner import get_runner

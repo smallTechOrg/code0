@@ -421,7 +421,8 @@ def describe(session: Session, build: Build, user: Any = None) -> dict[str, Any]
         "tests": result.get("tests"), "summary": result.get("summary"),
         "risks": list(result.get("risks") or []), "shots": shots, "shots_note": result.get("shots_note"),
         "pr": pr, "preview_url": rc.preview_url, "ci": rc.ci, "watch_note": rc.watch_note,
-        "publish_error": rc.publish_error, "can_publish": False,
+        "publish_error": rc.publish_error,
+        "can_publish": bool(is_editor and state == "publishing"),
     }
 
 

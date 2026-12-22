@@ -261,10 +261,10 @@ def capture(ws: Path, base_sha: str, pages: list[Any], app_command: str, out_dir
     finally:
         for side in sides:
             side.stop()
-        if added:
-            subprocess.run(["git", "worktree", "remove", "--force", str(worktree)], cwd=ws,
-                           capture_output=True, text=True, timeout=120, check=False)
         shutil.rmtree(worktree, ignore_errors=True)
+        if added:      # forget the removed worktree (no forced option anywhere in code0: tests/unit/repo/test_no_merge.py)
+            subprocess.run(["git", "worktree", "prune"], cwd=ws, capture_output=True, text=True, timeout=120,
+                           check=False)
     pairs = [(n, shots["before"][n], shots["after"][n]) for n in sorted(shots["before"])
              if n in shots["after"]]
     for n in range(1, len(pages) + 1):         # a half pair is not kept

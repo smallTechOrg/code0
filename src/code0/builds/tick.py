@@ -8,7 +8,8 @@ is in flight, so correctness no longer depends on them:
   loop) runs ``run_tick(budget_s=240, wait_intake=True)``: 1. single-flight per process;
   2. ``Dispatcher.reset_expired_limits()``; 3. ``Dispatcher.watchdog()``; 4. ``Dispatcher.dispatch()``;
   5. ``intake.service.expire_overdue()``; 6. every actionable intake build (one SQL, M2) →
-  ``intake.loop.submit``; 7. ``notify.outbox.sweep(50, ≤ 10 s)``; and at most once per hour per process
+  ``intake.loop.submit``; 7. ``notify.outbox.sweep(50, ≤ 10 s)``, then (R3-G) ``repo.publish.sweep(≤ 30 s)`` and ``repo.watch.sweep(≤ 20 s)``
+  (their counts are logged by the steps, not part of ``TickResult``); and at most once per hour per process
   ``intake.service.cancel_idle()`` + pruning (sessions, notifications); 8. wait for this process's
   in-flight intake rounds up to what is left of the budget (a request holding CPU is what lets a Claude
   call run on request-based CPU). Each step is wrapped (``tick_step_failed`` with the step name; the
@@ -57,6 +58,10 @@ TICK_BUDGET_S = 240.0             # POST /internal/tick (Cloud Scheduler's attem
 HOURLY_S = 3600.0                 # idle-intake cancel + pruning: at most once per hour per process
 OUTBOX_LIMIT = 50
 OUTBOX_BUDGET_S = 10.0
+PUBLISH_BUDGET_S = 30.0
+WATCH_BUDGET_S = 20.0
+PUBLISH_LOOP_S = 10.0             # the local in-process loops (R3-G)
+WATCH_LOOP_S = 30.0
 NUDGE_STOP_WAIT_S = 15.0
 
 router = APIRouter(tags=["internal"])
@@ -176,6 +181,16 @@ def _prune() -> int:
             + _step("prune_delegations", prune_all))
 
 
+def _repo_sweep(which: str, budget_s: float, deadline: float) -> int:
+    """``repo.publish.sweep`` / ``repo.watch.sweep`` within the tick's own remaining budget."""
+    from code0.repo import publish, watch
+
+    left = min(budget_s, deadline - time.monotonic())
+    if left <= 0:
+        return 0
+    return (publish if which == "publish" else watch).sweep(budget_s=left)
+
+
 def _wait_intake(deadline: float) -> None:
     from code0.intake import loop as intake_loop
 
@@ -214,6 +229,9 @@ def run_tick_ex(*, budget_s: float, wait_intake: bool, hourly: bool = True) -> t
         left = deadline - time.monotonic()
         sent = _step("outbox", lambda: outbox.sweep(limit=OUTBOX_LIMIT,
                                                     budget_s=max(0.0, min(OUTBOX_BUDGET_S, left))))
+        # R3-G: retry stuck publishes (≤ 30 s), then watch CI / previews of opened pull requests (≤ 20 s)
+        _step("publish", lambda: _repo_sweep("publish", PUBLISH_BUDGET_S, deadline))
+        _step("watch", lambda: _repo_sweep("watch", WATCH_BUDGET_S, deadline))
         cancelled = pruned = 0
         if hourly and _hourly_due():
             cancelled = len(_step("cancel_idle", intake_service.cancel_idle, []))
@@ -327,18 +345,66 @@ def disarm_nudge(wait_s: float = NUDGE_STOP_WAIT_S) -> None:
         executor.shutdown(wait=False, cancel_futures=True)
 
 
+_LOOPS_KEY = "repo_local_loops"
+
+
+async def _local_loop(which: str, interval_s: float, budget_s: float, stopping: asyncio.Event) -> None:
+    """Locally (``CODE0_ENV=local``) the publish retries and the CI watcher run on their own: every 10 s / 30 s."""
+    while not stopping.is_set():
+        try:
+            await asyncio.to_thread(_repo_sweep, which, budget_s, time.monotonic() + budget_s)
+        except Exception:  # noqa: BLE001 — a loop never dies of one bad pass
+            log.error("repo_loop_failed", extra={"loop": which}, exc_info=True)
+        try:
+            await asyncio.wait_for(stopping.wait(), interval_s)
+        except TimeoutError:
+            pass
+
+
+def _start_local_loops(app: FastAPI) -> None:
+    if not get_settings().in_process_loops or getattr(app.state, _LOOPS_KEY, None) is not None:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:          # started outside an event loop (a test calling ``start`` directly): no loops
+        return
+    stopping = asyncio.Event()
+    tasks = [asyncio.create_task(_local_loop("publish", PUBLISH_LOOP_S, PUBLISH_BUDGET_S, stopping),
+                                 name="code0-publish-loop"),
+             asyncio.create_task(_local_loop("watch", WATCH_LOOP_S, WATCH_BUDGET_S, stopping),
+                                 name="code0-watch-loop")]
+    setattr(app.state, _LOOPS_KEY, (tasks, stopping))
+
+
+async def _stop_local_loops(app: FastAPI) -> None:
+    current = getattr(app.state, _LOOPS_KEY, None)
+    if current is None:
+        return
+    tasks, stopping = current
+    stopping.set()
+    for task in tasks:
+        try:
+            await asyncio.wait_for(asyncio.shield(task), NUDGE_STOP_WAIT_S)
+        except (TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+            task.cancel()
+    setattr(app.state, _LOOPS_KEY, None)
+
+
 def start(app: FastAPI) -> None:
-    """Lifespan: the tick uses the app's dispatcher (its watchdog serialised with ours); arm the nudge."""
+    """Lifespan: the tick uses the app's dispatcher (its watchdog serialised with ours); arm the nudge; locally
+    start the publish / watch loops."""
     global _app_dispatcher
     dispatcher = getattr(app.state, "dispatcher", None)
     if dispatcher is not None:
         with _dispatcher_lock:
             _app_dispatcher = _guard_watchdog(dispatcher)
     arm_nudge()
+    _start_local_loops(app)
 
 
 async def stop(app: FastAPI) -> None:
     global _app_dispatcher
+    await _stop_local_loops(app)
     await asyncio.to_thread(disarm_nudge)
     with _dispatcher_lock:
         if _app_dispatcher is not None and _app_dispatcher is getattr(app.state, "dispatcher", None):

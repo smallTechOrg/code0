@@ -1,5 +1,5 @@
-"""``POST /api/changes``, ``POST /api/builds/{id}/plan/approve``, ``…/plan/revise`` (R3-E; publish "Try
-again" is R3-G; spec/api.md → "Round 2 R3 — GitHub via Zer0 and repo changes").
+"""``POST /api/changes``, ``POST /api/builds/{id}/plan/approve``, ``…/plan/revise`` (R3-E) and
+``POST /api/builds/{id}/publish`` ("Try again", R3-G; spec/api.md → "Round 2 R3 — GitHub via Zer0 and repo changes").
 
 All three need an editor. A build of another tenant — or one that is not a repo change — is the R2 404
 "Build not found." (``auth.scope.load_build``, before any lock, login check or GitHub call). GitHub access
@@ -21,10 +21,10 @@ from code0.db.engine import session_scope
 from code0.db.models import BuildKind, User
 from code0.errors import AppError
 from code0.github import access
-from code0.github.exchange import GitHubAccessError
+from code0.github.exchange import SCOPE_CODE_WRITE, GitHubAccessError
 from code0.logging import get_logger
 
-from . import service
+from . import publish, service
 
 log = get_logger("code0.repo.routes")
 
@@ -132,6 +132,33 @@ def revise_plan(build_id: str, body: ReviseBody, user: CurrentUser = Depends(req
         out = detail_dict(s, build, user)
     _dispatch_soon()
     return JSONResponse(out, status_code=202)
+
+
+class PublishBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
+@router.post("/api/builds/{build_id}/publish")
+def publish_now(build_id: str, body: PublishBody | None = None, user: CurrentUser = Depends(require_editor)):
+    """"Try again" for a stuck publish: runs ``publish.run_once`` inside this request with the clicker's own
+    delegation (who becomes ``acting_user_id`` when their borrow works). Only in ``publishing`` (else 409).
+    A publish that is already running → 200 with the current state (one push only)."""
+    from code0.builds.routes import detail_dict
+
+    with session_scope() as s:
+        build = _change_build(s, user, build_id)                         # 404 before anything else
+        if build.status != "publishing":
+            raise AppError("conflict", "Nothing to publish.", detail={"status": build.status})
+        row = _user_row(s, user)
+        try:
+            access.get_access().borrow(s, row, [SCOPE_CODE_WRITE])       # the clicker's own access, up front
+        except GitHubAccessError as e:
+            raise access.to_app_error(e) from None
+    publish.run_once(build_id, user_id=user.user_id, budget_s=120)
+    with session_scope() as s:
+        build = _change_build(s, user, build_id)
+        out = detail_dict(s, build, user)
+    return JSONResponse(out, status_code=200)
 
 
 def start(app: FastAPI) -> None:

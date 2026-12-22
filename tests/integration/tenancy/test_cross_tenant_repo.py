@@ -148,3 +148,119 @@ async def test_the_matrix_lists_the_new_routes(matrix):
                 "POST /api/builds/{build_id}/plan/revise", "POST /internal/builds/{build_id}/repo-plan",
                 "POST /internal/builds/{build_id}/repo-result"):
         assert matrix[key].file == "test_cross_tenant_repo.py"
+
+
+# ---- R3-G: publish, public screenshots, MCP ----------------------------------------------------------------
+
+
+def _support():
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    name = "code0_tests_publish_support"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).resolve().parents[2] / "fixtures" / "publish_support.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+def _publishing(w, fake_github, make_build, tmp_path, tenant):
+    S = _support()
+    return S.make_publishing(make_build, fake_github, tmp_path, tenant=tenant.name, user_id=tenant.editor.user_id,
+                             repo=tenant.repo)[0]
+
+
+async def test_publish_cross_tenant_is_the_unknown_id_404(repo_world, client, snap, fake_exchange, fake_github,
+                                                          make_build, tmp_path):
+    w = repo_world
+    a = _publishing(w, fake_github, make_build, tmp_path, w.A)
+    before_rc, before_b = _rc(a.id), snap(a.id)
+    fake_exchange.requests.clear()
+    for who in (w.B.editor, w.B.admin):
+        unknown = await _post(client, who, f"/api/builds/{UNKNOWN_ID}/publish", {})
+        r = await _post(client, who, f"/api/builds/{a.id}/publish", {})
+        assert_unknown_404(r, unknown)
+    assert (await _post(client, w.B.viewer, f"/api/builds/{a.id}/publish", {})).status_code in (403, 404)
+    assert fake_exchange.requests == [] and fake_github.pushes == []
+    assert _rc(a.id) == before_rc and snap(a.id) == before_b
+
+
+async def test_each_teams_change_publishes_with_its_own_token_only(repo_world, client, fake_exchange, fake_github,
+                                                                   make_build, tmp_path):
+    from code0.repo import publish
+
+    w = repo_world
+    a = _publishing(w, fake_github, make_build, tmp_path, w.A)
+    b = _publishing(w, fake_github, make_build, tmp_path, w.B)
+    fake_exchange.requests.clear()
+    assert publish.run_once(b.id).status == "opened"
+    assert publish.run_once(a.id).status == "opened"
+    assert [(p[0], p[1], p[4]) for p in fake_github.pushes] == [
+        ("acme-org/greeter", f"refs/heads/code0/{b.id}", "acme-org"),
+        ("smallTechOrg/ledger", f"refs/heads/code0/{a.id}", "smallTechOrg")]
+    assert [(q["tenant"], q["scope"]) for q in fake_exchange.requests if q["kind"] == "github"] == [
+        ("acme", "github:code.write"), ("smalltech", "github:code.write")]
+    assert [p["head"] for p in fake_github.pulls["acme-org/greeter"]] == [f"code0/{b.id}"]
+    assert [p["head"] for p in fake_github.pulls["smallTechOrg/ledger"]] == [f"code0/{a.id}"]
+
+
+async def test_a_user_of_another_tenant_cannot_be_the_acting_user(repo_world, fake_github, make_build, tmp_path):
+    from code0.repo import publish
+
+    w = repo_world
+    S = _support()
+    a = S.make_publishing(make_build, fake_github, tmp_path, tenant=w.A.name, user_id=w.B.editor.user_id,
+                          repo=w.A.repo)[0]
+    out = publish.run_once(a.id)
+    assert out.status == "error" and fake_github.pushes == []
+
+
+async def test_get_build_of_a_repo_change_through_mcp_is_no_such_build(zer0, signer, world, make_build):
+    from types import SimpleNamespace
+
+    from code0.db.models import RepoChange, utcnow
+
+    from .conftest import text_of
+    from .test_cross_tenant_mcp import NO_SUCH, identity
+
+    A, B = world.A, world.B
+    change = make_build(idea="heading", tenant=A.name, kind="repo_change", status="publishing", skip_intake=True,
+                        bundle_kind="base", queued_at=utcnow(), stage="publishing", title="a repo change",
+                        user=SimpleNamespace(id=A.editor.user_id))
+    with session_scope() as s:
+        s.add(RepoChange(build_id=change.id, tenant=A.name, repo_full_name="o/r", repo_id=1, repo_url="u",
+                         base_branch="main", base_sha="a" * 40, branch=f"code0/{change.id}", request="x" * 12,
+                         next_session="change", shots_key="k"))
+    unknown = await zer0.call("get_build", {"build_id": "b_zzzzzzzzzz"}, identity=identity(signer, B.viewer))
+    r = await zer0.call("get_build", {"build_id": change.id}, identity=identity(signer, B.viewer))
+    assert r.is_error is True and text_of(r) == NO_SUCH and r.structured_content == unknown.structured_content
+
+
+async def test_public_shots_are_reachable_only_with_their_own_key(repo_world, client, app):
+    from code0.storage import get_storage
+
+    from .conftest import PUBLIC_BY_KEY
+
+    w = repo_world
+    png = b"\x89PNG\r\n\x1a\n" + b"\0" * 16
+    keys = {}
+    for t in (w.A, w.B):
+        get_storage().put_bytes(f"builds/{t.change.id}/shots/before-1.png", png)
+        keys[t.name] = _rc(t.change.id)["shots_key"]
+    assert (await client.get(f"/shots/{w.A.change.id}/{keys['smalltech']}/before-1.png")).status_code == 200
+    # B's key never opens A's picture, and no session is involved either way
+    r = await client.get(f"/shots/{w.A.change.id}/{keys['acme']}/before-1.png", headers=w.B.editor.h)
+    unknown = await client.get(f"/shots/{UNKNOWN_ID}/{keys['acme']}/before-1.png")
+    assert r.status_code == 404 and r.content == unknown.content
+    from .test_route_inventory import walk
+
+    paths = {f"{m} {prefix}{route.path}" for route, prefix in walk(app.routes) for m in route.methods}
+    assert set(PUBLIC_BY_KEY) <= paths
+
+
+async def test_the_matrix_lists_the_publish_route(matrix):
+    assert matrix["POST /api/builds/{build_id}/publish"].file == "test_cross_tenant_repo.py"

@@ -6,6 +6,7 @@ no raw agent output beyond the card's own context/questions, no secrets. Plain t
 | needs_you | ``code0 needs you: <title or New idea>`` | context (≤ 200) + ``Questions: q1; q2 …`` (≤ 400) + fixed line |
 | succeeded | ``Ready: <title>``                       | ``Your build is done after <total>. Open the demo: <demo_url>`` |
 | failed    | ``Failed: <title>``                      | reason + partial-demo sentence (if any) + hint sentence |
+| succeeded (repo change, R3-G) | ``Pull request opened: <title>`` | ``code0 opened <pr_url> (ready for review | a draft — the tests didn't pass). It never merges.`` |
 """
 
 from __future__ import annotations
@@ -79,6 +80,13 @@ def succeeded(title: str | None, total_s: float, demo_url: str) -> tuple[str, st
                    [f"Your build is done after {duration(total_s)}. Open the demo: {demo_url}"])
 
 
+def pr_opened(title: str | None, pr_url: str | None, draft: bool) -> tuple[str, str]:
+    """A repo change's pull request was opened (R3-G): no demo — the link is the pull request."""
+    state = "a draft — the tests didn't pass" if draft else "ready for review"
+    return _finish(f"Pull request opened: {build_title(title)}",
+                   [f"code0 opened {plain(pr_url)} ({state}). It never merges."])
+
+
 def failed(title: str | None, failure_reason: str | None, partial_url: str | None) -> tuple[str, str]:
     reason = clip(plain(failure_reason) or DEFAULT_FAILURE, 600)
     partial = f"A partial demo of the last checked version is at {partial_url}." if partial_url else ""
@@ -102,5 +110,5 @@ def absolute(public_url: str, path_or_url: str) -> str:
     return public_url.rstrip("/") + "/" + path_or_url.lstrip("/")
 
 
-__all__ = ["needs_you", "plan_ready", "succeeded", "failed", "duration", "build_url", "demo_url", "absolute",
+__all__ = ["needs_you", "plan_ready", "pr_opened", "succeeded", "failed", "duration", "build_url", "demo_url", "absolute",
            "plain", "clip"]

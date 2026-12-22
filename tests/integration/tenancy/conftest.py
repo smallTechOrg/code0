@@ -58,7 +58,7 @@ API, SSE, EXPORT, INTERNAL = ("test_cross_tenant_api.py", "test_cross_tenant_sse
 MCP, SETTINGS, DEMOS = ("test_cross_tenant_mcp.py", "test_cross_tenant_settings_notify.py",
                         "test_demos_public.py")
 GITHUB = "test_cross_tenant_github.py"   # Round 2 R3 (R3-C)
-REPO = "test_cross_tenant_repo.py"       # Round 2 R3 (R3-E)
+REPO = "test_cross_tenant_repo.py"       # Round 2 R3 (R3-E, R3-G)
 
 
 def _bridge(method: str, tail: str, test: str = "test_bridge_endpoints_refuse_another_builds_token"):
@@ -95,6 +95,7 @@ CROSS_TENANT_MATRIX: dict[str, Case] = {
     "POST /api/changes": Case(REPO, "test_start_change_resolves_repos_only_in_the_session_tenants_org"),
     "POST /api/builds/{build_id}/plan/approve": Case(REPO, "test_approve_cross_tenant_is_the_unknown_id_404"),
     "POST /api/builds/{build_id}/plan/revise": Case(REPO, "test_revise_cross_tenant_is_the_unknown_id_404"),
+    "POST /api/builds/{build_id}/publish": Case(REPO, "test_publish_cross_tenant_is_the_unknown_id_404"),
     # -- /internal
     **dict([
         _bridge("POST", "questions"), _bridge("GET", "questions/{card_id}"),
@@ -123,6 +124,15 @@ CROSS_TENANT_MATRIX: dict[str, Case] = {
     "mcp:list_builds": Case(MCP, "test_list_builds_is_the_identitys_tenant_only"),
     "mcp:get_build": Case(MCP, "test_get_build_of_another_tenant_is_no_such_build"),
     "mcp:start_build": Case(MCP, "test_start_build_runs_in_the_identitys_tenant"),
+}
+
+
+# Public routes outside ``/api/`` and ``/internal/`` that hold tenant data behind an unguessable link (R3-G):
+# not in the matrix (the inventory walks only the two guarded prefixes), listed here with the reason and the test.
+PUBLIC_BY_KEY: dict[str, tuple[str, str]] = {
+    "GET /shots/{build_id}/{key}/{name}": (
+        "public by key: the 32-byte repo_changes.shots_key in the link is the capability (like demos); GitHub's "
+        "image proxy sends no cookie", "test_cross_tenant_repo.py::test_public_shots_are_reachable_only_with_their_own_key"),
 }
 
 

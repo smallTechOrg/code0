@@ -35,6 +35,7 @@ from code0.config import get_settings
 from code0.db.engine import session_scope
 from code0.db.models import (
     Build,
+    BuildKind,
     BuildStatus,
     Event,
     EventKind,
@@ -156,6 +157,10 @@ def compose(s: Session, row: NotificationRow, build: Build) -> Notification:
             asked = [str(q.get("text", "")) for q in (card.questions if card else []) or []]
             deadline = card.deadline_at if card else None
             title, text = messages.needs_you(build.title, context, asked)
+    elif row.kind == NotificationKind.succeeded and build.kind == BuildKind.repo_change.value:
+        change = s.get(RepoChange, build.id)      # R3-G: the pull request, never a demo
+        title, text = messages.pr_opened(build.title, change.pr_url if change else None,
+                                         bool(change.pr_draft) if change else False)
     elif row.kind == NotificationKind.succeeded:
         from code0.builds import timers
 
