@@ -160,7 +160,12 @@ def _tests_lines(change: RepoChange, tail_limit: int) -> list[str]:
     t = result.get("tests") if isinstance(result.get("tests"), dict) else {}
     status = t.get("status")
     note = _line(t.get("note"), 300) if t.get("note") else None
-    if status == "passed":
+    pre = t.get("pre_existing") if isinstance(t.get("pre_existing"), int) and not isinstance(t.get("pre_existing"), bool) else 0
+    if status == "passed" and pre:
+        passed = t.get("passed")
+        head = (f"**Passed** — {passed} passed; " if isinstance(passed, int) else "**Passed** — ") + \
+            f"{pre} {'were' if pre != 1 else 'was'} already failing before this change (not touched)"
+    elif status == "passed":
         head = "**Passed**"
     elif status == "failed":
         head = "**Failed** — this pull request is a draft until the tests pass."
@@ -178,6 +183,12 @@ def _tests_lines(change: RepoChange, tail_limit: int) -> list[str]:
     if counts or (isinstance(dur, (int, float)) and dur):
         extra = f" · {float(dur):.1f} s" if isinstance(dur, (int, float)) and dur else ""
         lines += ["", ", ".join(counts) + extra if counts else extra.lstrip(" ·")]
+    ids = [i for i in (t.get("pre_existing_ids") or []) if isinstance(i, str)][:20]
+    if pre and ids:
+        lines += ["", "Already failing before this change:", ""]
+        lines += [f"- {code_span(i, 200)}" for i in ids]
+        if pre > len(ids):
+            lines.append(f"- … and {pre - len(ids)} more")
     tail = str(t.get("tail") or "")
     tail = _CONTROL.sub("", tail).strip("\n")
     if tail and tail_limit > 0:

@@ -318,6 +318,7 @@ class RepoPlan(BaseModel): summary: str; approach: str; files: list[PlanFile]; r
     mock_html: str | None
 class TestRun(BaseModel): command: str | None; status: Literal["passed", "failed", "not_run", "none"]
     exit_code: int | None; passed: int | None; failed: int | None; errors: int | None; duration_s: float; tail: str; note: str | None
+    failed_ids: list[str] = []; pre_existing: int | None = None; pre_existing_ids: list[str] = []   # ≤ 20; agent.md §4.11 baseline
 class ShotPair(BaseModel): label: str; path: str; before_key: str; after_key: str
 class RepoResult(BaseModel): head_sha: str; summary: str; risks: list[str]; tests: TestRun; shots: list[ShotPair]; shots_note: str | None
 def extract_plan(text: str) -> tuple[RepoPlan | None, list[str]]: ...     # spec/agent.md §4.11

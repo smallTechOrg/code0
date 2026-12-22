@@ -11,6 +11,11 @@ duration, the last 60 lines (≤ 8000 chars, ``KEY=VALUE`` words, URL userinfo a
 redacted) and the counts parsed from the output (pytest, unittest, jest/vitest, go, mvn/gradle, cargo).
 The *worker's* run — never the session's claims — decides whether a pull request is ready or a draft.
 
+Baseline (``baseline_failures``): when a run fails and its failing test ids are readable (pytest ``FAILED
+path::node`` / ``ERROR path::node`` summary lines, unittest ``FAIL: name (dotted.id)`` headers), the worker
+re-runs only those ids in a temporary ``git worktree`` of ``base_sha`` to learn which of them were already
+failing before the change. Anything unexpected → ``None`` (the caller keeps the plain behaviour).
+
 Runs in the worker process: no database imports.
 """
 
@@ -19,6 +24,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -271,6 +278,183 @@ def parse_counts(text: str) -> dict[str, int | None]:
     return none
 
 
+# ---- failing test ids and the baseline run ---------------------------------------------------------------
+
+FAILED_IDS_MAX = 1000             # more than this → ids are not kept (the run can't be classified)
+BASELINE_MAX_IDS = 300
+BASELINE_TIMEOUT_S = 600.0        # a test seam
+BASELINE_NOTE = "code0 couldn't check which failures were already there."
+_PYTEST_LINE = re.compile(r"^(?:FAILED|ERROR) (\S.*)$")
+_UNITTEST_LINE = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)\s*$")
+
+
+def _cut_message(rest: str) -> str:
+    """``path::node[param - x] - message`` → ``path::node[param - x]`` (a `` - `` inside ``[]`` stays)."""
+    depth = 0
+    for i, ch in enumerate(rest):
+        if ch == "[":
+            depth += 1
+        elif ch == "]" and depth:
+            depth -= 1
+        elif depth == 0 and rest.startswith(" - ", i):
+            return rest[:i]
+    return rest
+
+
+def parse_failed_ids(text: str) -> tuple[str, list[str], int]:
+    """``(framework, ids, lines)`` — the failing test ids a run's output names, in order and without repeats;
+    ``lines`` counts the lines they came from. ``("", [], 0)`` when the output names none (unknown runner)."""
+    pytest_ids: list[str] = []
+    lines = 0
+    for ln in (text or "").splitlines():
+        m = _PYTEST_LINE.match(ln.rstrip())
+        if not m:
+            continue
+        tid = _cut_message(m.group(1).strip())
+        if "::" in tid or re.search(r"\.py$", tid):
+            lines += 1
+            if tid not in pytest_ids:
+                pytest_ids.append(tid)
+    if pytest_ids:
+        return "pytest", pytest_ids, lines
+    ut_ids: list[str] = []
+    for ln in (text or "").splitlines():
+        m = _UNITTEST_LINE.match(ln.rstrip())
+        if not m:
+            continue
+        name, dotted = m.group(1), m.group(2)
+        tid = dotted if dotted.endswith("." + name) else f"{dotted}.{name}"
+        lines += 1
+        if tid not in ut_ids:
+            ut_ids.append(tid)
+    return ("unittest", ut_ids, lines) if ut_ids else ("", [], 0)
+
+
+def framework_of(ids: list[str]) -> str:
+    """``pytest`` for ids like ``path.py::node``, ``unittest`` for dotted names, ``""`` for none."""
+    if not ids:
+        return ""
+    return "pytest" if all("::" in i or i.endswith(".py") for i in ids) else "unittest"
+
+
+_UV_OPTS = {"--frozen", "--locked", "--all-extras", "--no-sync", "--offline"}
+_UV_OPTS_ARG = {"--extra", "--group", "--with"}
+_PYTEST_FLAGS = {"-q", "-qq", "-v", "-vv", "-x", "--no-header", "-s"}
+_PYTEST_FLAGS_ARG = {"-p", "-n"}
+
+
+def baseline_command(command: str | None, framework: str, ids: list[str]) -> str | None:
+    """The command that runs only ``ids`` — derived conservatively from the repository's ``command`` (a plain
+    ``[uv run|poetry run|pdm run|python -m] pytest <flags> <paths>`` or ``python -m unittest [discover -s DIR]``);
+    ``None`` when the command is anything else (no baseline)."""
+    if not command or not ids or not framework:
+        return None
+    try:
+        tok = shlex.split(command)
+    except ValueError:
+        return None
+    if not tok or any(any(c in t for c in "$`;|&<>()") for t in tok):
+        return None
+    ids_q = " ".join(shlex.quote(i) for i in ids)
+    if framework == "pytest":
+        i, prefix = 0, []
+        if tok[:2] in (["uv", "run"], ["poetry", "run"], ["pdm", "run"]):
+            prefix, i = tok[:2], 2
+            while i < len(tok) and tok[i] != "pytest":
+                if tok[i] in _UV_OPTS and tok[0] == "uv":
+                    prefix.append(tok[i])
+                    i += 1
+                elif tok[i] in _UV_OPTS_ARG and tok[0] == "uv" and i + 1 < len(tok):
+                    prefix += tok[i:i + 2]
+                    i += 2
+                else:
+                    return None
+        elif tok[0] in ("python", "python3") and tok[1:3] == ["-m", "pytest"]:
+            prefix, i = tok[:2], 2
+        if i >= len(tok) or tok[i] != "pytest":
+            return None
+        prefix.append("pytest")
+        keep: list[str] = []
+        j = i + 1
+        while j < len(tok):
+            t = tok[j]
+            if t in _PYTEST_FLAGS or re.fullmatch(r"--tb=\w+", t):
+                keep.append(t)
+            elif t in _PYTEST_FLAGS_ARG and j + 1 < len(tok):
+                keep += tok[j:j + 2]
+                j += 1
+            elif t.startswith("-"):
+                return None
+            elif not re.fullmatch(r"[\w./-]+", t):
+                return None
+            j += 1                     # a path argument: replaced by the ids
+        if "-q" not in keep:
+            keep.append("-q")
+        return " ".join(shlex.quote(t) for t in prefix + keep) + " -rfE " + ids_q
+    if framework == "unittest":
+        if tok[0] not in ("python", "python3") or tok[1:3] != ["-m", "unittest"]:
+            return None
+        rest = tok[3:]
+        if rest[:1] == ["discover"]:
+            rest = rest[1:]
+        start, j = None, 0
+        while j < len(rest):
+            t = rest[j]
+            if t == "-s" and j + 1 < len(rest) and re.fullmatch(r"[\w./-]+", rest[j + 1]):
+                start = rest[j + 1]
+                j += 2
+            elif t in ("-q", "-v", "-b", "-f"):
+                j += 1
+            else:
+                return None            # -t, -p, module names, anything else
+        env = ""
+        if start and start not in (".", "./"):
+            env = f"PYTHONPATH={shlex.quote(start)}${{PYTHONPATH:+:$PYTHONPATH}} "
+        return f"{env}{tok[0]} -m unittest -q {ids_q}"
+    return None
+
+
+def baseline_failures(ws: Path, base_sha: str, command: str, framework: str, ids: list[str], *,
+                      env: Mapping[str, str] | None = None, timeout_s: float | None = None,
+                      should_stop: Callable[[], bool] | None = None) -> tuple[set[str] | None, str | None]:
+    """Which of ``ids`` already fail at ``base_sha``: ``(failing_on_base, None)``, or ``(None, why)`` when no
+    reliable answer exists (``why`` None = baseline not applicable, nothing to say). Never raises; the
+    worktree is removed afterwards."""
+    from code0.worker.workspace import git
+
+    if len(ids) > BASELINE_MAX_IDS:
+        return None, f"{len(ids)} failing tests are too many to check against the original code."
+    cmd = baseline_command(command, framework, ids)
+    if cmd is None or not re.fullmatch(r"[0-9a-f]{7,64}", base_sha or ""):
+        return None, None
+    ws = Path(ws)
+    tree = ws.parent / f"{ws.name}.baseline"
+    shutil.rmtree(tree, ignore_errors=True)
+    added = False
+    try:
+        try:
+            git(ws, "worktree", "add", "--detach", str(tree), base_sha, timeout=300)
+            added = True
+        except Exception:  # noqa: BLE001
+            return None, BASELINE_NOTE
+        limit = BASELINE_TIMEOUT_S if timeout_s is None else timeout_s
+        run = run_tests(tree, cmd, env=env, timeout_s=limit, should_stop=should_stop)
+        if run.status == "passed":
+            return set(), None
+        if run.status == "failed" and run.exit_code == 1 and run.failed_ids:
+            return set(run.failed_ids), None
+        return None, BASELINE_NOTE
+    except Exception:  # noqa: BLE001 — never fails a build
+        return None, BASELINE_NOTE
+    finally:
+        shutil.rmtree(tree, ignore_errors=True)
+        if added:
+            try:
+                git(ws, "worktree", "prune", timeout=120)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _group_kill(proc: subprocess.Popen) -> None:
     from code0.worker.screens import _kill_group
 
@@ -337,6 +521,11 @@ def run_tests(ws: Path, command: str, *, env: Mapping[str, str] | None = None,
     tail = tail_of(text)
     counts = parse_counts(text)
     base: dict[str, Any] = dict(command=command, exit_code=code, duration_s=duration, tail=tail, **counts)
+    if code not in (0, None):
+        _, ids, lines = parse_failed_ids(text)
+        bad = (counts.get("failed") or 0) + (counts.get("errors") or 0)
+        if ids and len(ids) <= FAILED_IDS_MAX and lines >= bad:
+            base["failed_ids"] = ids
     if stopped:
         return TestRun(status="not_run", note="The tests were stopped.", **base)
     if timed_out:
@@ -349,4 +538,4 @@ def run_tests(ws: Path, command: str, *, env: Mapping[str, str] | None = None,
     return TestRun(status="failed", **base)
 
 
-__all__ = ["Detected", "detect", "NO_TEST_RULE", "run_tests", "parse_counts", "tail_of", "sanitized_env"]
+__all__ = ["Detected", "detect", "parse_failed_ids", "framework_of", "baseline_command", "baseline_failures", "NO_TEST_RULE", "run_tests", "parse_counts", "tail_of", "sanitized_env"]

@@ -512,12 +512,19 @@
     var counts = [];
     if (typeof t.passed === "number") counts.push(t.passed + " passed");
     if (typeof t.duration_s === "number" && t.duration_s > 0) counts.push(Math.max(1, Math.round(t.duration_s)) + " s");
+    var pre = typeof t.pre_existing === "number" ? t.pre_existing : 0;
+    if (t.status === "passed" && pre) {
+      return ["Tests: " + (typeof t.passed === "number" ? t.passed + " passed; " : "") + pre +
+              (pre === 1 ? " was" : " were") + " already failing before this change (not touched)"];
+    }
     if (t.status === "passed") {
       return ["Tests passed", cmd ? " — " : "", cmd, counts.length ? " (" + counts.join(", ") + ")" : ""];
     }
     if (t.status === "failed") {
       var bad = (t.failed || 0) + (t.errors || 0);
-      return ["Tests failed — the pull request stays a draft", bad && total ? " (" + bad + " of " + total + " failed)" : ""];
+      return ["Tests failed — the pull request stays a draft",
+              pre && bad >= pre ? " (" + (bad - pre) + " new, " + pre + " already failing before)"
+                : (bad && total ? " (" + bad + " of " + total + " failed)" : "")];
     }
     if (t.status === "not_run") return ["Tests weren't run: " + (t.note || "no reason was recorded") + "."];
     var rule = t.note || (rc.detected_test && rc.detected_test.rule) || "no test command found";
@@ -529,6 +536,15 @@
     if (!parts) return null;
     var block = el("div", { class: "pr-tests-block" }, [
       el("p", { class: "pr-tests", testid: "pr-tests" }, parts)]);
+    var ids = rc.tests && Array.isArray(rc.tests.pre_existing_ids) ? rc.tests.pre_existing_ids.slice(0, 20) : [];
+    if (ids.length) {
+      var more = (rc.tests.pre_existing || 0) - ids.length;
+      block.appendChild(el("details", { class: "pr-tests-details" }, [
+        el("summary", { text: "Tests that were already failing" }),
+        el("pre", { class: "tail", testid: "pr-tests-preexisting",
+                    text: ids.join("\n") + (more > 0 ? "\n… and " + more + " more" : "") }),
+      ]));
+    }
     var tail = rc.tests && rc.tests.tail ? String(rc.tests.tail) : "";
     if (tail.trim()) {
       block.appendChild(el("details", { class: "pr-tests-details" }, [

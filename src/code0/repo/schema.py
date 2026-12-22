@@ -187,6 +187,15 @@ class TestRun(BaseModel):
     duration_s: float = 0.0
     tail: str = ""
     note: str | None = None
+    # ids of the failing tests the worker could read from the output (pytest / unittest); empty = unknown.
+    # Worker-only working data: the service does not store it.
+    failed_ids: list[str] = Field(default_factory=list)
+    # failures that were already there before the change (baseline run on base_sha); None = not checked
+    pre_existing: int | None = None
+    pre_existing_ids: list[str] = Field(default_factory=list)      # at most PRE_EXISTING_IDS_MAX of them
+
+
+PRE_EXISTING_IDS_MAX = 20
 
 
 class ShotPair(BaseModel):

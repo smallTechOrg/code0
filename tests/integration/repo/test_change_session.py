@@ -184,6 +184,48 @@ def test_failing_tests_get_two_fix_rounds_then_are_recorded_not_failed(fake_clau
     assert not gates[2][1].endswith("fixing them")                     # the last run has no fix round left
 
 
+LEGACY_FAILING = {"tests/test_legacy.py": ("import unittest\n\n\nclass LegacyTest(unittest.TestCase):\n"
+                                           "    def test_old(self):\n        self.fail(\"broken before the change\")\n")}
+
+
+def test_a_test_that_already_failed_before_the_change_costs_no_fix_round_and_is_not_a_draft(
+        fake_claude, changing, run_worker, rt):
+    fake_claude.use(rt.STREAMS / "repo_change_harmless")
+    b, claim = changing(base_files=LEGACY_FAILING)
+    assert run_worker(b.id, claim) == "publishing", run_worker.last.output[-3000:]
+    row_b, rc = rt.load(b.id)
+    assert row_b.status == "publishing" and len(fake_claude.calls()) == 1          # no fix round
+    t = rc.result["tests"]
+    assert t["status"] == "passed" and t["pre_existing"] == 1
+    assert t["pre_existing_ids"] == ["test_legacy.LegacyTest.test_old"]
+    assert "already failing" in t["note"]
+    titles = [k for k in rt.kinds(b.id) if k[0] in ("gate_pass", "gate_fail")]
+    assert titles == [("gate_pass", "Tests: 1 was already failing before this change")]
+    assert not list(_ws(b.id).parent.glob("*.baseline"))                            # the worktree is gone
+    from code0.repo import prbody
+
+    lines = prbody._tests_lines(rc, 2000)
+    assert lines[0].startswith("**Passed** — ") and "1 was already failing before this change" in lines[0]
+    assert "- `test_legacy.LegacyTest.test_old`" in lines
+
+
+def test_a_change_that_breaks_a_test_sends_only_the_new_failure_to_the_fix_round(
+        fake_claude, changing, run_worker, rt):
+    fake_claude.use(rt.STREAMS / "repo_change_tests_fail")
+    b, claim = changing(base_files=LEGACY_FAILING)
+    assert run_worker(b.id, claim) == "publishing", run_worker.last.output[-3000:]
+    _, rc = rt.load(b.id)
+    calls = fake_claude.calls()
+    assert len(calls) == 3                                                          # still two fix rounds
+    for call in calls[1:]:
+        stdin = call["stdin"]
+        assert "- test_app.HomePageTest.test_heading\n" in stdin
+        assert "- test_legacy.LegacyTest.test_old" not in stdin
+        assert "already failing before your change: they are out of scope" in stdin
+    t = rc.result["tests"]
+    assert t["status"] == "failed" and t["pre_existing"] == 1                       # a draft: the change broke one
+
+
 def test_a_fix_round_that_works_ends_passed(fake_claude, changing, run_worker, rt):
     fake_claude.use(rt.STREAMS / "repo_change_fixed")
     b, claim = changing()

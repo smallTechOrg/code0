@@ -51,14 +51,15 @@ from code0 import prompts
 from code0.claude import cli, limits, onboarding
 from code0.db.models import FailureKind
 from code0.logging import get_logger
-from code0.repo.schema import RepoPlan, RepoResult, ShotPair, TestRun, extract_plan, extract_summary
+from code0.repo.schema import (PRE_EXISTING_IDS_MAX, RepoPlan, RepoResult, ShotPair, TestRun, extract_plan,
+                               extract_summary)
 from code0.storage.base import StorageError, base_bundle_key, bundle_key
 from code0.usertext import strip_user_tags
 from code0.worker import checkpoint, claude_session, failures, screens, wip, workspace
 from code0.worker.api import ApiRejected
 from code0.worker.checkpoint import Checkpointer
 from code0.worker.highlights import Extractor, Highlight
-from code0.worker.repotests import Detected, detect, run_tests, sanitized_env
+from code0.worker.repotests import Detected, baseline_failures, detect, framework_of, run_tests, sanitized_env
 from code0.worker.workspace import git
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -584,31 +585,94 @@ def _start_change(w: BuildWorker, rc: dict[str, Any]) -> tuple[str, str, str | N
     return fresh, "repo_change", None, fresh
 
 
+class _Baseline:
+    """The failures that already existed at ``base_sha`` (computed once per build, on the first failing run)."""
+
+    def __init__(self) -> None:
+        self.tried = False
+        self.failing: set[str] | None = None      # None = unknown (never checked, or the check didn't work)
+        self.note: str | None = None
+
+
+def _classify(run: TestRun, baseline: _Baseline) -> tuple[TestRun, list[str] | None]:
+    """``(run, new_ids)``: with a known baseline, split the failing ids into already-failing and new. No new
+    ids → the run counts as ``passed`` (``pre_existing`` says how many failures were there before). ``new_ids``
+    is ``None`` when the split is unknown (plain behaviour)."""
+    if run.status != "failed" or baseline.failing is None or not run.failed_ids:
+        return run, None
+    pre = [i for i in run.failed_ids if i in baseline.failing]
+    new = [i for i in run.failed_ids if i not in baseline.failing]
+    update: dict[str, Any] = {"pre_existing": len(pre), "pre_existing_ids": pre[:PRE_EXISTING_IDS_MAX]}
+    if not new and pre:
+        update.update(status="passed", failed=None, errors=None,
+                      note=f"{len(pre)} test{'s were' if len(pre) != 1 else ' was'} already failing before this change.")
+    return run.model_copy(update=update), new
+
+
 def _test_highlight(w: BuildWorker, run: TestRun, *, fixing: bool) -> None:
     from code0.worker.highlights import redact_command
 
     detail: dict[str, Any] = {k: getattr(run, k) for k in ("passed", "failed", "errors") if getattr(run, k) is not None}
     if run.command:
         detail["command"] = redact_command(run.command)[:200]
-    if run.status == "passed":
+    pre = run.pre_existing or 0
+    if pre:
+        detail["pre_existing"] = pre
+    if run.status == "passed" and pre:
+        w._append(Highlight("gate_pass", f"Tests: {pre} {'were' if pre != 1 else 'was'} already failing before this change",
+                            detail))
+    elif run.status == "passed":
         n = run.passed
         w._append(Highlight("gate_pass", f"Tests passed ({n})" if n else "The repository's tests passed", detail))
     elif run.status == "failed":
         bad = (run.failed or 0) + (run.errors or 0)
         what = f" ({bad} of {bad + (run.passed or 0)})" if bad else ""
+        if pre and bad >= pre:
+            what = f" ({bad - pre} new, {pre} already failing before)"
         w._append(Highlight("gate_fail", f"Tests failed{what}" + (" — code0 is fixing them" if fixing else ""),
                             detail))
     else:
         w._append(Highlight("note", f"The tests weren't run: {run.note or run.status}", detail))
 
 
-def _run_repo_tests(w: BuildWorker, command: str | None, *, fixing_left: bool) -> TestRun:
+def _run_repo_tests(w: BuildWorker, command: str | None, *, fixing_left: bool, base_sha: str = "",
+                    baseline: _Baseline | None = None) -> tuple[TestRun, list[str] | None]:
+    """Run the repository's tests; when they fail, find out (once) which failures were already there at
+    ``base_sha`` → ``(run, new_ids)`` (``new_ids`` None = not told apart)."""
     if not command:
         rule = detect(w.ws).rule
-        return TestRun(command=None, status="none", note=rule)
+        return TestRun(command=None, status="none", note=rule), None
     run = run_tests(w.ws, command, env=repo_command_env(w), should_stop=w._should_stop)
+    baseline = baseline if baseline is not None else _Baseline()
+    if run.status == "failed" and run.failed_ids and not baseline.tried and not w._should_stop():
+        baseline.tried = True
+        w._append(Highlight("note", "Checking which failures were already there before the change",
+                            {"stage": "repo_baseline"}))
+        try:
+            baseline.failing, baseline.note = baseline_failures(
+                w.ws, base_sha, command, framework_of(run.failed_ids), run.failed_ids,
+                env=repo_command_env(w), should_stop=w._should_stop)
+        except Exception:  # noqa: BLE001 — the baseline never fails a build
+            log.warning("baseline_crashed", extra={"build_id": w.build_id}, exc_info=True)
+            baseline.failing, baseline.note = None, None
+        if baseline.note:
+            w._append(Highlight("note", baseline.note, {"stage": "repo_baseline"}))
+    run, new = _classify(run, baseline)
     _test_highlight(w, run, fixing=fixing_left and run.status == "failed")
-    return run
+    return run, new
+
+
+def _fix_scope(new_ids: list[str] | None, pre_existing: int) -> str:
+    """The sentence of the fix prompt that says which failures are the change's own."""
+    if not new_ids:
+        return ""
+    shown = "\n".join(f"- {strip_user_tags(i)[:300]}" for i in new_ids[:30])
+    more = f"\n- … and {len(new_ids) - 30} more" if len(new_ids) > 30 else ""
+    out = f"These {len(new_ids)} failing test(s) are new — they passed before your change; fix them:\n{shown}{more}\n"
+    if pre_existing:
+        out += (f"The other {pre_existing} failure(s) in the output were already failing before your change: "
+                f"they are out of scope, leave them alone.\n")
+    return out
 
 
 def _shots(w: BuildWorker, plan: RepoPlan | None, base_sha: str) -> tuple[list[ShotPair], str | None]:
@@ -698,6 +762,7 @@ def run_change(w: BuildWorker) -> str:
     transient = 0
     rounds = _fix_rounds_from_state(w)         # the lambda above reads this same variable
     summary_text: str | None = None
+    baseline = _Baseline()
 
     while True:
         out = _change_session(w, prompt, resume_id, kind)
@@ -742,7 +807,8 @@ def run_change(w: BuildWorker) -> str:
         text = str(out.result.result_event.get("result") or "")
         summary_text = extract_summary(text) or summary_text
         w._append(Highlight("stage", TEST_STAGE_TITLE, {"stage": "repo_test"}))
-        tests = _run_repo_tests(w, command, fixing_left=rounds < MAX_FIX_ROUNDS)
+        tests, new_ids = _run_repo_tests(w, command, fixing_left=rounds < MAX_FIX_ROUNDS, base_sha=base_sha,
+                                         baseline=baseline)
         if w._should_stop():
             return w._stopped()
         if tests.status == "failed" and rounds < MAX_FIX_ROUNDS and resume_id:
@@ -752,7 +818,8 @@ def run_change(w: BuildWorker) -> str:
             w.extractor.resume_reason = "Resumed to fix the tests"
             w._append(Highlight("stage", CHANGE_STAGE_TITLE, {"stage": "repo_work"}))
             prompt = prompts.render("repo_tests_failed", command=command or "", round=rounds,
-                                    tail=strip_user_tags(tests.tail or ""))
+                                    tail=strip_user_tags(tests.tail or ""),
+                                    scope=_fix_scope(new_ids, tests.pre_existing or 0))
             kind = "repo_fix"
             continue
         break

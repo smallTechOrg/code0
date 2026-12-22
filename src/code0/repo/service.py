@@ -526,7 +526,7 @@ def record_result(session: Session, build: Build, payload: Any) -> bool:
 
     from code0 import questions
     from code0.builds import lifecycle
-    from code0.repo.schema import RepoResult
+    from code0.repo.schema import PRE_EXISTING_IDS_MAX, RepoResult
 
     rc = _change(session, build)
     if rc.next_session != "change":
@@ -558,6 +558,9 @@ def record_result(session: Session, build: Build, payload: Any) -> bool:
              "passed": t.passed, "failed": t.failed, "errors": t.errors,
              "duration_s": max(0.0, float(t.duration_s or 0.0)), "tail": (t.tail or "")[-RESULT_TAIL_MAX:],
              "note": _flat(t.note, 300) if t.note else None}
+    if t.pre_existing:
+        tests["pre_existing"] = max(0, int(t.pre_existing))
+        tests["pre_existing_ids"] = [_flat(i, 300) for i in t.pre_existing_ids[:PRE_EXISTING_IDS_MAX]]
     rc.result = {"head_sha": head, "summary": (result.summary or "").strip()[:RESULT_SUMMARY_MAX], "risks": risks,
                  "tests": tests, "shots": shots, "shots_note": note}
     rc.publish_attempts = 0

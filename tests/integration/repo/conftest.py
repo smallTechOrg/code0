@@ -82,9 +82,11 @@ def post_change(client):
 @pytest.fixture
 def fixture_bundle(tmp_path):
     """``fixture_bundle()`` → ``(bundle_path, head_sha)``: ``repo_pyapp`` as a one-commit ``main`` bundle."""
-    def _make():
+    def _make(files=None):
         repo = tmp_path / f"src-{secrets.token_hex(3)}"
         shutil.copytree(APP, repo, ignore=shutil.ignore_patterns(".git", "__pycache__", ".venv"))
+        for rel, text in (files or {}).items():
+            (repo / rel).write_text(text)
         git(repo, "init", "-q", "-b", "main")
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "initial commit")
@@ -104,7 +106,7 @@ def make_change(make_build, fixture_bundle):
     from code0.storage import base_bundle_key, get_storage
 
     def _make(status="awaiting_approval", tenant="acme", user=None, *, plan=VALID_PLAN, plan_version=1,
-              next_session="plan", bundle=True, build_fields=None, **change):
+              next_session="plan", bundle=True, build_fields=None, base_files=None, **change):
         now = utcnow()
         fields = dict(kind="repo_change", status=status, skip_intake=True, bundle_kind="base",
                       queued_at=now, tenant=tenant, title=f"acme-org/greeter: heading", idea="heading",
@@ -113,7 +115,7 @@ def make_change(make_build, fixture_bundle):
             fields.update(started_at=now, heartbeat_at=now)
         fields.update(build_fields or {})
         b = make_build(**fields)
-        path, sha = fixture_bundle() if bundle else (None, "a" * 40)
+        path, sha = fixture_bundle(base_files) if bundle else (None, "a" * 40)
         row = dict(build_id=b.id, tenant=tenant, repo_full_name=ACME_REPO, repo_id=7,
                    repo_url="https://github.com/acme-org/greeter", base_branch="main", base_sha=sha,
                    branch=f"code0/{b.id}", request="Change the home heading to Hello there",
