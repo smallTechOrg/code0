@@ -48,6 +48,12 @@ SENTENCES: dict[FailureKind, str] = {
 }
 
 
+# SIGKILL with no result event: on Cloud Run the files a build writes live in the container's memory, so the
+# kernel's OOM killer (which picks the biggest process, the CLI) is by far the likeliest sender (b_5h4auxu2uz).
+KILLED_CODES = (-9, 137)
+OUT_OF_MEMORY = ("The Claude session was killed, most likely because the build machine ran out of memory "
+                 "(exit code {code}).")
+
 # Hint & retry (spec/agent.md §4.7): for these kinds the Claude session itself is sound — only its
 # course was wrong — so a retry ``--resume``s it with the hint. Every other kind (``crashed``,
 # ``interrupted``, ``internal``, ``storage_error``, ``cli_missing``) retries in a fresh session.
@@ -76,6 +82,8 @@ def sentence(kind: FailureKind | str, **values: Any) -> str:
         return text.format(hours=f"{float(values.get('hours') or 0):g}")
     if kind == FailureKind.crashed:
         code = values.get("code")
+        if code in KILLED_CODES:
+            return OUT_OF_MEMORY.format(code=code)
         return text.format(code="unknown" if code is None else code)
     return text
 

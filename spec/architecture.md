@@ -1941,7 +1941,7 @@ gcloud run jobs execute code0-migrate --project ai-agent-boilerplate0 --region u
 # step job
 gcloud run jobs update code0-worker --image <IMAGE> --project ai-agent-boilerplate0 --region us-central1 \
   --service-account code0-worker@ai-agent-boilerplate0.iam.gserviceaccount.com --tasks 1 --max-retries 0 \
-  --task-timeout 23400s --cpu 2 --memory 4Gi --execution-environment gen2 --clear-network \
+  --task-timeout 23400s --cpu 2 --memory 8Gi --execution-environment gen2 --clear-network \
   --set-env-vars CODE0_ENV=production,CODE0_STORAGE=service,CODE0_INTERNAL_URL=https://code0-870371939888.us-central1.run.app,CODE0_LOG_LEVEL=INFO \
   --clear-secrets
 # step demos

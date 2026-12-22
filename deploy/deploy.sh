@@ -52,7 +52,7 @@ SERVICE_MAX_INSTANCES="${SERVICE_MAX_INSTANCES:-1}"  # one instance: the SSE cap
 SERVICE_CONCURRENCY="${SERVICE_CONCURRENCY:-250}"   # Phase 5 (M5): SSE streams are capped in-app (150)
 SERVICE_TIMEOUT="${SERVICE_TIMEOUT:-3600}"           # SSE streams
 JOB_CPU="${JOB_CPU:-2}"
-JOB_MEMORY="${JOB_MEMORY:-4Gi}"
+JOB_MEMORY="${JOB_MEMORY:-8Gi}"   # Cloud Run files live in RAM: repo + venv + caches + CLI + tests (b_5h4auxu2uz OOM at 4Gi)
 # Phase 5 (H3): from 5F on, a usage-limit pause checkpoints and exits, so one execution needs only the
 # 6 h active cap + 30 min (CODE0_BUILD_MAX_HOURS x 3600 + 1800). Before 5F a pause still sleeps inside the
 # execution, so the job and service steps are applied only from an image that contains 5F.

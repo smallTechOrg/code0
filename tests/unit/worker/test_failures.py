@@ -33,8 +33,12 @@ def test_classify(outcome, kind):
 
 
 def test_sentences_fill_their_values():
-    assert failures.classify(sr(None, exit_code=137)).reason == \
-        "The Claude session stopped unexpectedly (exit code 137)."
+    assert failures.classify(sr(None, exit_code=1)).reason == \
+        "The Claude session stopped unexpectedly (exit code 1)."
+    for killed in (-9, 137):
+        assert failures.classify(sr(None, exit_code=killed)).reason == (
+            "The Claude session was killed, most likely because the build machine ran out of memory "
+            f"(exit code {killed}).")
     assert failures.classify(sr({"type": "result", "subtype": "success", "is_error": False,
                                  "result": "done\nCODE0_BLOCKED: no way to store files."})).reason == \
         "The build agent got stuck: no way to store files."

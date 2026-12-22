@@ -1183,7 +1183,7 @@ stderr — never thinking blocks).
 | `no_manifest` | success, `code0.json` missing/invalid after 2 repairs | "The app was built but code0 doesn't know how to start it (no valid code0.json)." |
 | `demo_boot_failed` | verify failed after 2 repairs | "The app was built but wouldn't start as a demo." |
 | `timeout` | active time > `CODE0_BUILD_MAX_HOURS` | "The build took longer than the N-hour limit." |
-| `crashed` | CLI exited without a `result` event | "The Claude session stopped unexpectedly (exit code N)." |
+| `crashed` | CLI exited without a `result` event | "The Claude session stopped unexpectedly (exit code N)."; for exit code -9/137 (SIGKILL — on Cloud Run almost always the OOM killer, since written files live in memory): "The Claude session was killed, most likely because the build machine ran out of memory (exit code N)." |
 | `interrupted` | heartbeat older than 3 min, or the worker's process / execution is gone, while non-terminal (detected by the dispatcher) — and no resume possible (no checkpoint, or 2 resume attempts used, §4.6) | "The build machine stopped while working." (Phase 2: with a checkpoint the build is re-queued and resumed instead, §4.6) |
 | `storage_error` | bundle upload failed 3× | "code0 couldn't save the work." |
 | `internal` | any other exception in the worker | "code0 hit an internal error." |
