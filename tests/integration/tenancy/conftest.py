@@ -129,6 +129,10 @@ CROSS_TENANT_MATRIX: dict[str, Case] = {
     "mcp:start_repo_change": Case(MCP, "test_start_repo_change_runs_in_the_identitys_tenant_and_repo_scope"),
     "mcp:approve_repo_change": Case(MCP, "test_approve_repo_change_of_another_tenant_is_no_such_change"),
     "mcp:publish_repo_change": Case(MCP, "test_publish_repo_change_of_another_tenant_is_no_such_change"),
+    # Round 2 R4 (R4-D): code questions
+    "mcp:ask_code": Case(MCP, "test_ask_code_runs_in_the_identitys_tenant_and_a_question_is_its_askers_only"),
+    "POST /internal/asks/{ask_id}/claim": Case(MCP, "test_ask_claim_code_of_another_ask_is_403"),
+    "POST /internal/asks/{ask_id}/answer": Case(MCP, "test_ask_answer_refuses_another_asks_token"),
 }
 
 

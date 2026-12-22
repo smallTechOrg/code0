@@ -80,7 +80,7 @@ def test_upgrade_backfills_slot_holders_and_a_live_limit(at_0005):
         rows = conn.execute(text("SELECT pool, state, resets_at, message FROM claude_pool_status")).all()
         assert [tuple(r) for r in rows] == [("owner", "limited", soon, "Usage limit hit, resumes ~14:30")]
         assert conn.execute(text("SELECT count(*) FROM claude_status")).scalar() == 2   # not dropped
-        assert MigrationContext.configure(conn).get_current_revision() == "0007_repo_changes"
+        assert MigrationContext.configure(conn).get_current_revision() == "0008_code_asks"
 
 
 def test_an_expired_or_ok_limit_is_not_copied(at_0005):

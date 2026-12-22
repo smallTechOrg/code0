@@ -9,7 +9,7 @@ a tool result with ``isError: true`` and one plain sentence — never a JSON-RPC
   ``kind``, ``limit`` 1–50 (default 20), ``total`` / ``truncated``; ``mine`` = created by the user keyed by
   (``tenant``, ``sub``).
 - ``get_status`` (viewer, read-only; R4-C) — a build or repo change of the identity's tenant (``zer0/status.py``);
-  an ``a_`` id is "No such question." until R4-D. ``get_build`` is its alias (``build_id``) for older threads.
+  an ``a_`` id is a code question (``zer0/ask_tools.py``; its asker only). ``get_build`` is its alias (``build_id``) for older threads.
   Anything else, or another tenant's id, is "No such build".
 - ``start_build`` (editor; Zer0 asks the person to confirm since it is not read-only) — refused for
   ``linked: false`` identities, below editor, a replayed ``jti`` (remembered 10 min) and a tenant
@@ -21,6 +21,9 @@ a tool result with ``isError: true`` and one plain sentence — never a JSON-RPC
   changes as the signed-in person: start a change, approve its plan version through a Zer0 Confirm, open its pull
   request. Their handlers receive the raw identity header (``_identify`` returns it too) for a possible delegation
   exchange; it is never logged or stored.
+
+- ``ask_code`` (viewer, read-only; R4-D, ``ask_tools.py``) — a read-only answer about a repo's code from a short worker
+  execution over a snapshot (``asks/``); waits up to 170 s inside the call, else returns the question's ``a_`` id.
 
 Every handler takes ``extra`` (the arguments the tool does not declare, collected by ``_accept_extra_arguments``)
 and refuses the first one by name — after identity and role, before the tool's own checks and the ``jti``.
@@ -65,7 +68,7 @@ from code0.errors import AppError
 from code0.logging import get_logger
 
 from . import identity as ident
-from . import repo_tools
+from . import ask_tools, repo_tools
 from . import status as status_mod
 
 log = get_logger("code0.zer0")
@@ -450,9 +453,17 @@ def make_tools(env: ToolEnv) -> dict[str, Callable[..., Any]]:
         if not isinstance(ident_value, str) or not ident_value.strip() or len(ident_value) > BUILD_ID_MAX:
             return error_result(NO_SUCH_BUILD)
         wanted = ident_value.strip()
-        if questions and wanted.startswith("a_"):
-            return error_result(NO_SUCH_QUESTION)          # R4-D answers code questions here
         settings = env.settings()
+        if questions and wanted.startswith("a_"):          # R4-D: a code question — its asker only
+            try:
+                found = await anyio.to_thread.run_sync(ask_tools.status_of_question, settings, who, wanted)
+            except Exception:  # noqa: BLE001
+                log.error("mcp_tool_failed", extra={"tool": tool}, exc_info=True)
+                return error_result(INTERNAL)
+            if found is None:
+                return error_result(NO_SUCH_QUESTION)
+            data, sentence = found
+            return ok_result(sentence, data, data)
         try:
             found = await anyio.to_thread.run_sync(_get, settings, who, wanted)
         except Exception:  # noqa: BLE001
@@ -515,7 +526,7 @@ def make_tools(env: ToolEnv) -> dict[str, Callable[..., Any]]:
 
     return {"list_builds": list_builds, "get_status": get_status, "get_build": get_build,
             "start_build": start_build,
-            **repo_tools.make_repo_tools(env)}
+            **repo_tools.make_repo_tools(env), **ask_tools.make_ask_tools(env)}
 
 
 TOOL_SPECS: dict[str, dict[str, Any]] = {
@@ -530,6 +541,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                     "annotations": ToolAnnotations(title="Start a code0 build", read_only_hint=False,
                                                    destructive_hint=False, idempotent_hint=False)},
     **repo_tools.TOOL_SPECS,
+    **ask_tools.TOOL_SPECS,
 }
 
 

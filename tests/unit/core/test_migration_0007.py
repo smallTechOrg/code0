@@ -66,14 +66,16 @@ def _names(kind: str) -> set[str]:
     return set(getattr(insp, kind)())
 
 
-def test_head_is_0007_on_top_of_0006():
+def test_0007_is_on_top_of_0006_and_beneath_head():
+    """Head moved on to 0008_code_asks (Round 2 R4-D); 0007 stays directly on 0006."""
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory(str(ROOT / "src" / "code0" / "db" / "migrations"))
-    assert script.get_current_head() == "0007_repo_changes"
+    assert script.get_current_head() == "0008_code_asks"
+    assert script.get_revision("0008_code_asks").down_revision == "0007_repo_changes"
     assert script.get_revision("0007_repo_changes").down_revision == "0006_multi_tenant"
     with get_engine().connect() as conn:
-        assert MigrationContext.configure(conn).get_current_revision() == "0007_repo_changes"
+        assert MigrationContext.configure(conn).get_current_revision() == "0008_code_asks"
 
 
 def test_upgrade_gives_old_rows_kind_mvp_and_defaults_new_ones(at_0006):

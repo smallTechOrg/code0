@@ -34,6 +34,7 @@ SLICE_MODULES = (
     "code0.github.routes",     # Round 2 R3 (R3-B stub → R3-C): /api/github/*
     "code0.repo.routes",       # Round 2 R3 (R3-B stub → R3-E/G): /api/changes, plan approve/revise, publish
     "code0.repo.internal_routes",   # Round 2 R3 (R3-B stub → R3-E/F): /internal/builds/{id}/repo-plan, repo-result
+    "code0.asks.internal_routes",   # Round 2 R4 (R4-D): /internal/asks/{id}/claim, answer
     "code0.repo.shots",        # Round 2 R3 (R3-B stub → R3-G): public /shots/… (outside the /api origin guard)
     "code0.tenants.routes",    # Phase 4 (4A stub → 4C): /api/tenant/claude (admin)
     "code0.demos.routes",

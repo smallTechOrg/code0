@@ -21,7 +21,7 @@ import os
 import signal
 import sys
 
-USAGE = "usage: python -m code0.worker run <build_id>"
+USAGE = "usage: python -m code0.worker run <build_id> | ask <ask_id>"
 CLAIM_ENV = "CODE0_BUILD_CLAIM"
 # Legacy (Phases 1–3) token hand-over variables: never honoured, always dropped from the env.
 LEGACY_ENV = ("CODE0_BUILD_TOKEN", "CODE0_BUILD_TOKEN_SOURCE")
@@ -38,10 +38,14 @@ def seal_database() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 2 or argv[0] != "run" or not argv[1]:
+    if len(argv) != 2 or argv[0] not in ("run", "ask") or not argv[1]:
         print(USAGE, file=sys.stderr)
         return 2
     seal_database()  # both entry forms: `python -m code0.worker` and `python -m code0 worker`
+    if argv[0] == "ask":     # Round 2 R4: a code question (spec/agent.md §4.12) — its own claim, no build
+        from code0.worker.ask import run_ask
+
+        return run_ask(argv[1])
     # Pop the claim before anything else runs (the CLI's env is scrubbed of CODE0_* anyway).
     claim_code = os.environ.pop(CLAIM_ENV, "")
     for k in LEGACY_ENV:

@@ -62,6 +62,7 @@ PUBLISH_BUDGET_S = 30.0
 WATCH_BUDGET_S = 20.0
 PUBLISH_LOOP_S = 10.0             # the local in-process loops (R3-G)
 WATCH_LOOP_S = 30.0
+ASKS_LOOP_S = 30.0                # R4-D: the local loop that fails overdue code questions
 NUDGE_STOP_WAIT_S = 15.0
 
 router = APIRouter(tags=["internal"])
@@ -177,12 +178,19 @@ def _prune() -> int:
     from code0.github.delegations import prune_all
     from code0.notify.outbox import prune
 
+    from code0.asks import service as asks
+
     return (_step("prune_sessions", prune_expired) + _step("prune_notifications", prune)
-            + _step("prune_delegations", prune_all))
+            + _step("prune_delegations", prune_all) + _step("prune_asks", asks.prune))
 
 
 def _repo_sweep(which: str, budget_s: float, deadline: float) -> int:
-    """``repo.publish.sweep`` / ``repo.watch.sweep`` within the tick's own remaining budget."""
+    """``repo.publish.sweep`` / ``repo.watch.sweep`` within the tick's own remaining budget (R4-D: ``asks`` —
+    ``asks.sweep()``, which needs no budget)."""
+    if which == "asks":
+        from code0.asks import service as asks
+
+        return asks.sweep()
     from code0.repo import publish, watch
 
     left = min(budget_s, deadline - time.monotonic())
@@ -232,6 +240,7 @@ def run_tick_ex(*, budget_s: float, wait_intake: bool, hourly: bool = True) -> t
         # R3-G: retry stuck publishes (≤ 30 s), then watch CI / previews of opened pull requests (≤ 20 s)
         _step("publish", lambda: _repo_sweep("publish", PUBLISH_BUDGET_S, deadline))
         _step("watch", lambda: _repo_sweep("watch", WATCH_BUDGET_S, deadline))
+        _step("asks", lambda: _repo_sweep("asks", 0.0, deadline))      # R4-D: fail overdue code questions
         cancelled = pruned = 0
         if hourly and _hourly_due():
             cancelled = len(_step("cancel_idle", intake_service.cancel_idle, []))
@@ -372,7 +381,8 @@ def _start_local_loops(app: FastAPI) -> None:
     tasks = [asyncio.create_task(_local_loop("publish", PUBLISH_LOOP_S, PUBLISH_BUDGET_S, stopping),
                                  name="code0-publish-loop"),
              asyncio.create_task(_local_loop("watch", WATCH_LOOP_S, WATCH_BUDGET_S, stopping),
-                                 name="code0-watch-loop")]
+                                 name="code0-watch-loop"),
+             asyncio.create_task(_local_loop("asks", ASKS_LOOP_S, 0.0, stopping), name="code0-asks-loop")]
     setattr(app.state, _LOOPS_KEY, (tasks, stopping))
 
 

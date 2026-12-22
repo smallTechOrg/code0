@@ -37,6 +37,11 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def new_ask_id() -> str:
+    """``a_`` + 10 lowercase base32 chars (a code question, Round 2 R4)."""
+    return "a_" + base64.b32encode(os.urandom(10)).decode("ascii").lower()[:10]
+
+
 def new_build_id() -> str:
     """``b_`` + 10 lowercase base32 chars."""
     return "b_" + base64.b32encode(os.urandom(10)).decode("ascii").lower()[:10]
@@ -586,4 +591,49 @@ class Zer0Delegation(Base):
 
 ALL_TABLES = ("users", "web_sessions", "builds", "question_cards", "events", "claude_status",
               "notifications", "tenant_settings", "exports", "claude_pool_status",
-              "repo_changes", "zer0_delegations")
+              "repo_changes", "zer0_delegations", "code_asks")
+
+
+class AskStatus(StrEnum):
+    queued = "queued"
+    running = "running"
+    answered = "answered"
+    failed = "failed"
+
+
+class CodeAsk(Base):
+    """One code question asked through Zer0 (0008; spec/data.md → code_asks). Not a build: it holds no slot."""
+
+    __tablename__ = "code_asks"
+    __table_args__ = (
+        CheckConstraint("status IN ('queued', 'running', 'answered', 'failed')", name="ck_code_asks_status"),
+        Index("ix_code_asks_tenant_created", "tenant", "created_at"),
+        Index("ix_code_asks_status_created", "status", "created_at"),
+        Index("ix_code_asks_reuse", "tenant", "repo_id", "base_sha"),
+    )
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True, default=new_ask_id)
+    tenant: Mapped[str] = mapped_column(Text, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    repo_full_name: Mapped[str] = mapped_column(Text, nullable=False)
+    repo_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    repo_url: Mapped[str] = mapped_column(Text, nullable=False)
+    base_branch: Mapped[str] = mapped_column(Text, nullable=False)
+    base_sha: Mapped[str] = mapped_column(Text, nullable=False)
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default=AskStatus.queued.value)
+    claude_pool: Mapped[str] = mapped_column(Text, nullable=False)
+    claim_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    token_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    runner_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    files: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    failure_kind: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, default=utcnow,
+                                                 server_default=text("now()"))
+    started_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)

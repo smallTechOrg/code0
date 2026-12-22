@@ -41,6 +41,23 @@ def issue_claim(build_id: str) -> str:
         return worker_ops.issue_claim(b)
 
 
+def issue_ask_claim(ask_id: str) -> str:
+    """A fresh one-time claim for a queued code question (what ``asks.service.start_ask`` stores)."""
+    from datetime import timedelta
+
+    from code0.builds import worker_ops
+    from code0.db.engine import session_scope
+    from code0.db.models import CodeAsk, utcnow
+    from code0.tokens import new_token
+
+    code = new_token()
+    with session_scope() as s:
+        ask = s.get(CodeAsk, ask_id)
+        ask.claim_hash = worker_ops.hash_claim(code)
+        ask.claim_expires_at = utcnow() + timedelta(minutes=15)
+    return code
+
+
 def worker_env(base_url: str, claim: str, extra: dict[str, str] | None = None) -> dict[str, str]:
     from code0.builds.runner import worker_env as scrub
 
@@ -48,6 +65,8 @@ def worker_env(base_url: str, claim: str, extra: dict[str, str] | None = None) -
                                    "CODE0_INTERNAL_URL": base_url})
     env.setdefault("CODE0_WORKER_API_RETRY_BUDGET_S", API_RETRY_BUDGET_S)
     env.update(extra or {})
+    if "CODE0_ASK_CLAIM" in env:        # Round 2 R4: a code question's worker holds no build claim
+        env.pop("CODE0_BUILD_CLAIM", None)
     leaked = [k for k in FORBIDDEN_ENV if k in env]
     assert not leaked, f"the worker env must not carry {leaked}"
     return env
@@ -131,6 +150,30 @@ class WorkerHarness:
                                     stderr=subprocess.STDOUT, start_new_session=True)
         proc.log_path = log_path  # type: ignore[attr-defined]
         return proc
+
+    def run_ask(self, ask_id: str, claim: str | None = None, *, env: dict[str, str] | None = None,
+                timeout: float = 150) -> RunResult:
+        """Round 2 R4: the real ask worker (``worker_shim.py ask <ask_id>``) in a subprocess with no database
+        access and ``CODE0_ASK_CLAIM`` = ``claim`` (a fresh one when omitted) against the live service."""
+        self.runs += 1
+        claim = issue_ask_claim(ask_id) if claim is None else claim
+        e = worker_env(self.base_url, "", {**(env or {}), "CODE0_ASK_CLAIM": claim})
+        e.pop("CODE0_BUILD_CLAIM", None)
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        log_path = self.tmp_dir / f"ask-{ask_id}-{time.monotonic_ns()}.log"
+        with open(log_path, "wb") as out:
+            proc = subprocess.Popen([sys.executable, str(SHIM), "ask", ask_id], env=e, stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            raise AssertionError(f"ask worker did not finish in {timeout}s:\n"
+                                 f"{log_path.read_text(errors='replace')[-4000:]}") from None
+        finally:
+            kill_cli_groups(ask_id)
+        self.last = RunResult(f"exit:{proc.returncode}", proc.returncode, log_path.read_text(errors="replace"))
+        return self.last
 
     def run(self, build_id: str, claim: str | None = None, *, verify: Callable | None = None,
             wait: Callable | None = None, chunk_bytes: int | None = None,

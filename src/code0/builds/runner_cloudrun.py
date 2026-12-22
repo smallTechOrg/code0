@@ -44,7 +44,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Literal
 
 from code0.config import Settings, get_settings
 from code0.logging import get_logger
@@ -54,6 +54,7 @@ from .runner import WORKER_ENV_STRIPPED, RunnerError
 log = get_logger("code0.runner.cloudrun")
 
 REF_PREFIX = "cloudrun:"
+ASK_TIMEOUT_S = 900          # Round 2 R4: a code question's execution (the same job, args ``worker ask <id>``)
 REQUEST_TIMEOUT_S = 30.0
 RETRY_DEADLINE_S = 60.0
 ALIVE_TTL_S = 10.0
@@ -157,7 +158,7 @@ class CloudRunJobRunner:
             return self._executions
 
     # -- protocol ------------------------------------------------------------------------------------
-    def build_request(self, build_id: str, env: dict[str, str]):
+    def build_request(self, build_id: str, env: dict[str, str], *, command: Literal["run", "ask"] = "run"):
         from google.cloud import run_v2
 
         settings = self.settings
@@ -165,14 +166,15 @@ class CloudRunJobRunner:
                     if k not in WORKER_ENV_STRIPPED]
         overrides = run_v2.RunJobRequest.Overrides(
             container_overrides=[run_v2.RunJobRequest.Overrides.ContainerOverride(
-                args=["worker", "run", build_id], env=env_vars)],
+                args=["worker", command, build_id], env=env_vars)],
             task_count=1,
-            timeout=f"{settings.effective_job_timeout_s}s",   # Phase 5 (H3): active cap + 30 min
+            # Phase 5 (H3): active cap + 30 min; a code question (R4-D) is short: 900 s
+            timeout=f"{ASK_TIMEOUT_S if command == 'ask' else settings.effective_job_timeout_s}s",
         )
         return run_v2.RunJobRequest(name=job_path(settings), overrides=overrides)
 
-    def start(self, build_id: str, env: dict[str, str]) -> str:
-        request = self.build_request(build_id, env)
+    def start(self, build_id: str, env: dict[str, str], *, command: Literal["run", "ask"] = "run") -> str:
+        request = self.build_request(build_id, env, command=command)
         try:
             operation = self._jobs_client().run_job(request=request,
                                                     retry=_run_retry(self.retry_deadline_s),

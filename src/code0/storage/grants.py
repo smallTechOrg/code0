@@ -32,7 +32,7 @@ from starlette.concurrency import run_in_threadpool
 
 from code0.errors import AppError, envelope
 from code0.logging import get_logger
-from code0.storage.base import ChunkExists, Grant, StorageError, key_in_build, validate_key
+from code0.storage.base import ChunkExists, Grant, StorageError, ask_tree_key, key_in_build, validate_key
 
 log = get_logger("code0.storage.grants")
 
@@ -91,6 +91,22 @@ def issue(storage, build_id: str, ops: list[GrantOp], *, ttl_s: int,
         else:
             out.append(storage.grant(op.key, op.method, ttl_s=ttl_s, create_only=op.create_only))
     return out
+
+
+def grant_ask_tree(storage, ask_id: str, *, base_url: str | None = None, ttl_s: int = 900) -> Grant:
+    """Round 2 R4: ONE GET grant for ``asks/<id>/tree.tar.gz`` — the only object a code question's worker may
+    read (``ASK_TREE_KEY_RE``; a malformed id is refused with ``GrantRefused``). Nothing else is grantable
+    through this path, and no PUT."""
+    try:
+        key = ask_tree_key(ask_id)
+    except StorageError:
+        log.warning("grant_refused", extra={"ask_id": str(ask_id)[:20], "n": 1})
+        raise GrantRefused("not an ask tree key") from None
+    from code0.storage.local import LocalBucket
+
+    if isinstance(storage, LocalBucket):
+        return storage.grant(key, "GET", ttl_s=ttl_s, base_url=base_url)
+    return storage.grant(key, "GET", ttl_s=ttl_s)
 
 
 def grant_dict(g: Grant) -> dict:

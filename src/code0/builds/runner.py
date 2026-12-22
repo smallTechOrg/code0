@@ -31,7 +31,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from code0.config import Settings, get_settings
 from code0.logging import get_logger
@@ -59,20 +59,24 @@ class RunnerError(RuntimeError):
 
 
 class BuildRunner(Protocol):
-    def start(self, build_id: str, env: dict[str, str]) -> str: ...      # returns runner_ref
+    # returns runner_ref; ``command="ask"`` (Round 2 R4) runs ``worker ask <id>`` for a code question
+    def start(self, build_id: str, env: dict[str, str], *, command: Literal["run", "ask"] = "run") -> str: ...
     def is_alive(self, runner_ref: str) -> bool: ...
     def stop(self, runner_ref: str) -> None: ...                        # SIGTERM group, SIGKILL after 5 s
 
 
-def worker_argv(build_id: str, settings: Settings | None = None) -> list[str]:
-    """``shlex.split(CODE0_WORKER_CMD) + ["run", build_id]``."""
+def worker_argv(build_id: str, settings: Settings | None = None, *,
+                command: Literal["run", "ask"] = "run") -> list[str]:
+    """``shlex.split(CODE0_WORKER_CMD) + [command, build_id]`` (``command`` is ``ask`` for a code question)."""
     settings = settings or get_settings()
-    return shlex.split(settings.worker_cmd) + ["run", build_id]
+    return shlex.split(settings.worker_cmd) + [command, build_id]
 
 
-def worker_log_path(build_id: str, settings: Settings | None = None) -> Path:
+def worker_log_path(build_id: str, settings: Settings | None = None, *,
+                    command: Literal["run", "ask"] = "run") -> Path:
     settings = settings or get_settings()
-    return settings.data_path / "logs" / f"worker-{build_id}.log"
+    name = f"ask-{build_id}.log" if command == "ask" else f"worker-{build_id}.log"
+    return settings.data_path / "logs" / name
 
 
 def parse_ref(runner_ref: str) -> int:
@@ -94,9 +98,9 @@ class LocalRunner:
     def settings(self) -> Settings:
         return self._settings or get_settings()
 
-    def start(self, build_id: str, env: dict[str, str]) -> str:
-        argv = worker_argv(build_id, self.settings)
-        log_path = worker_log_path(build_id, self.settings)
+    def start(self, build_id: str, env: dict[str, str], *, command: Literal["run", "ask"] = "run") -> str:
+        argv = worker_argv(build_id, self.settings, command=command)
+        log_path = worker_log_path(build_id, self.settings, command=command)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         child_env = worker_env(dict(os.environ), env)
         try:

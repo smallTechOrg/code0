@@ -121,6 +121,12 @@ def test_0007_is_checked():
                                  "0007_repo_changes.py") == []
 
 
+def test_0008_is_checked():
+    assert "0008_code_asks.py" in {p.name for p in _expand_only_revisions()}
+    assert check_revision_source((VERSIONS / "0008_code_asks.py").read_text(),
+                                 "0008_code_asks.py") == []
+
+
 @pytest.mark.parametrize("path", _expand_only_revisions(), ids=lambda p: p.name)
 def test_every_revision_from_0005_is_expand_only(path):
     assert check_revision_source(path.read_text(), path.name) == []

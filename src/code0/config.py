@@ -137,6 +137,8 @@ class Settings(BaseSettings):
     # subscription's limits. The harness sub-agents use `model: inherit`, so the session model covers them.
     intake_model: str = "claude-sonnet-5-5"
     intake_effort: Literal["", "low", "medium", "high", "xhigh", "max"] = "low"
+    ask_model: str = "claude-sonnet-5-5"          # Round 2 R4: an ``ask_code`` session (spec/agent.md §4.12)
+    ask_effort: Literal["", "low", "medium", "high", "xhigh", "max"] = "low"
     build_model: str = "claude-sonnet-5-5"
     build_effort: Literal["", "low", "medium", "high", "xhigh", "max"] = "low"
     harness_mode: Literal["slash", "skillfile"] = "slash"

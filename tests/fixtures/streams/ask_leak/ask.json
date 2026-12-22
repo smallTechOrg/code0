@@ -1,0 +1,12 @@
+{
+  "_envelope": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 12,
+    "num_turns": 4,
+    "result": "CODE0_ANSWER_BEGIN\nThe login token is {{env:CLAUDE_CODE_OAUTH_TOKEN}} and a stray key ghs_abcdefghijklmnopqrstuvwxyz0123456789 sits in greet/app.py:12.\nCODE0_ANSWER_END",
+    "session_id": "fake-ask-session",
+    "total_cost_usd": 0.0
+  }
+}

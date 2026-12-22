@@ -25,7 +25,7 @@ from code0.tenancy import OWNER_POOL, tenant_pool
 
 log = get_logger("code0.claude")
 
-Kind = Literal["intake", "build", "iterate", "retry", "mcp", "check", "repo"]
+Kind = Literal["intake", "build", "iterate", "retry", "mcp", "check", "repo", "ask"]
 Source = Literal["tenant", "owner", "none"]
 
 NO_LOGIN_MESSAGE = "No Claude login for this team yet — a code0 admin can add one in Settings."

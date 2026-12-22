@@ -27,6 +27,11 @@ Env:
     ``git add -A && git commit -m …`` with git's real output). ``{{now+N}}`` in a line becomes the
     epoch second N seconds from now.
   * a directory also matches ``call_<k>.jsonl`` (stream scenarios that differ per call).
+  * Round 2 R4 (code questions), a directory in JSON mode: a prompt starting ``code0 CODE QUESTION`` picks
+    ``ask.json`` — usually ``{"_envelope": {...}}``, the ``--output-format json`` envelope printed verbatim. In its
+    text ``{{env:NAME}}`` becomes the value of that environment variable of the CLI (a leak scenario echoes the
+    session's token) and ``{{now+N}}`` the epoch second N seconds from now. ``FAKE_CLAUDE_SLEEP_S`` makes any call
+    wait that many seconds before replying (a slow or never-answering CLI).
   * Round 2 R3 (repo changes), a directory in stream mode picks by the prompt: ``code0 REPO PLAN`` →
     ``repo_plan_<k>.jsonl`` (k = 1 + the earlier ``code0 REPO PLAN`` calls in ``FAKE_CLAUDE_RECORD``) then
     ``repo_plan.jsonl``; ``code0 could not use your plan`` (the plan-repair prompt) →
@@ -100,7 +105,10 @@ def _record(argv: list[str], prompt: str) -> int:
     p = Path(path)
     count = len(p.read_text().splitlines()) if p.exists() else 0
     with open(p, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"argv": argv, "stdin": prompt}) + "\n")
+        cwd = Path.cwd()
+        f.write(json.dumps({"argv": argv, "stdin": prompt, "cwd": str(cwd), "cwd_has_git": (cwd / ".git").exists(),
+                            "cwd_files": sorted(str(q.relative_to(cwd)) for q in cwd.rglob("*") if q.is_file())[:200],
+                            "env_names": sorted(os.environ)}) + "\n")
     return count + 1
 
 
@@ -152,7 +160,19 @@ def _pick_repo(d: Path, prompt: str) -> Path | None:
     return next((d / n for n in names if (d / n).is_file()), None)
 
 
+_ASK = "code0 CODE QUESTION"
+_ENV_RE = re.compile(r"\{\{env:([A-Za-z_][A-Za-z0-9_]*)\}\}")
+
+
+def _subst(text: str) -> str:
+    """``{{now+N}}`` and ``{{env:NAME}}`` (JSON-escaped) in a scenario file's text."""
+    text = _NOW_RE.sub(lambda m: str(int(time.time()) + int(m.group(1))), text)
+    return _ENV_RE.sub(lambda m: json.dumps(os.environ.get(m.group(1), ""))[1:-1], text)
+
+
 def _pick_from_dir(d: Path, call_no: int, prompt: str, fmt: str = "json") -> Path | None:
+    if fmt != "stream-json" and prompt.startswith(_ASK):       # Round 2 R4: a code question
+        return d / "ask.json" if (d / "ask.json").is_file() else None
     candidates = [d / f"call_{call_no}.json", d / f"call_{call_no}.jsonl"]
     if fmt == "stream-json":  # build sessions in a mixed intake+build scenario dir (slice 1C/1F)
         repo = _pick_repo(d, prompt)
@@ -173,7 +193,7 @@ def _json_mode(path: Path | None) -> int:
     if path is None:
         _emit(_envelope("OK"))
         return 0
-    data = json.loads(path.read_text())
+    data = json.loads(_subst(path.read_text()))
     if isinstance(data, dict) and "_sleep" in data:
         time.sleep(float(data.pop("_sleep")))
     if isinstance(data, dict) and "_exit" in data:
@@ -314,6 +334,8 @@ def main() -> int:
     argv = sys.argv[1:]
     prompt = "" if sys.stdin.isatty() else sys.stdin.read()
     call_no = _record(argv, prompt)
+    if os.environ.get("FAKE_CLAUDE_SLEEP_S"):
+        time.sleep(float(os.environ["FAKE_CLAUDE_SLEEP_S"]))
     scenario = os.environ.get("FAKE_CLAUDE_SCENARIO")
     if "--resume" in argv and os.environ.get("FAKE_CLAUDE_SCENARIO_RESUME"):
         scenario = os.environ["FAKE_CLAUDE_SCENARIO_RESUME"]

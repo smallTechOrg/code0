@@ -181,6 +181,7 @@ EVERY_TOOL = [
     ("start_repo_change", {"repo": "acme-org/greeter", "request": "Change the heading to Hello", "foo": 1}, "editor"),
     ("approve_repo_change", {"change_id": "b_x", "plan_version": 1, "foo": 1}, "editor"),
     ("publish_repo_change", {"change_id": "b_x", "foo": 1}, "editor"),
+    ("ask_code", {"repo": "acme-org/greeter", "question": "What does it do?", "foo": 1}, "viewer"),
 ]
 
 
@@ -237,7 +238,7 @@ async def test_another_tenants_build_or_change_is_no_such_build_and_not_listed(z
 async def test_tools_list_read_hints_schemas_and_instructions(zer0):
     tools = {t.name: t for t in await zer0.list_tools()}
     assert set(tools) == {"list_builds", "get_status", "get_build", "start_build", "start_repo_change",
-                          "approve_repo_change", "publish_repo_change"}
+                          "approve_repo_change", "publish_repo_change", "ask_code"}
     for name in ("get_status", "get_build", "list_builds"):
         assert tools[name].annotations.read_only_hint is True, name
     assert tools["get_status"].input_schema["required"] == ["id"]

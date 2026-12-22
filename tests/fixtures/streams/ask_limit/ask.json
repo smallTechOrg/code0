@@ -1,0 +1,12 @@
+{
+  "_envelope": {
+    "type": "result",
+    "subtype": "error_during_execution",
+    "is_error": true,
+    "duration_ms": 12,
+    "num_turns": 4,
+    "result": "Claude AI usage limit reached|{{now+7200}}",
+    "session_id": "fake-ask-session",
+    "total_cost_usd": 0.0
+  }
+}

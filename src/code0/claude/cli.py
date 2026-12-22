@@ -60,7 +60,7 @@ HARNESS_PLUGIN = "zero-shot-harness"
 HARNESS_SLASH = "/zero-shot-harness:zero-shot-build"
 # ``event=claude_call`` kinds (spec/agent.md §10). Phase 3 adds ``retry`` (hint & retry, §4.7);
 # Phase 4 ``iterate`` (a revision's first call, §4.8) and ``credential_check`` (tenant "Test login").
-CALL_KINDS = frozenset({"intake", "intake_repair", "build", "resume", "repair", "spike", "retry",
+CALL_KINDS = frozenset({"intake", "intake_repair", "build", "resume", "repair", "spike", "retry", "ask",
                         "iterate", "credential_check"})
 INTAKE_DISALLOWED = ("Bash Edit Write Read Glob Grep NotebookEdit WebFetch WebSearch Task "
                      "TodoWrite AskUserQuestion")
@@ -206,6 +206,26 @@ def intake_argv(settings: Settings | None = None, *, tools_flag: bool = True) ->
     else:
         argv += ["--disallowedTools", INTAKE_DISALLOWED]
     argv += ["--max-turns", "2", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+    return argv
+
+
+ASK_TOOLS = "Read,Grep,Glob"
+ASK_DISALLOWED = ("Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch", "Task",
+                  "AskUserQuestion")
+ASK_MAX_TURNS = 40
+
+
+def ask_argv(settings: Settings | None = None) -> list[str]:
+    """Code-question session (spec/agent.md §4.12): JSON output, ONLY ``Read``, ``Grep`` and ``Glob`` (``--tools``
+    takes a comma-separated list on the pinned CLI; ``--disallowedTools`` is the belt to its braces), no MCP server,
+    no ``--permission-mode`` (the default mode refuses anything else in ``-p``), no plugin, no resume. The prompt
+    goes on stdin."""
+    settings = settings or get_settings()
+    argv = claude_cmd(settings) + ["-p", "--output-format", "json", "--model", settings.ask_model]
+    if settings.ask_effort:
+        argv += ["--effort", settings.ask_effort]
+    argv += ["--tools", ASK_TOOLS, "--disallowedTools", *ASK_DISALLOWED,
+             "--max-turns", str(ASK_MAX_TURNS), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
     return argv
 
 

@@ -83,6 +83,18 @@ def key_in_build(key: str, build_id: str) -> bool:
     return all(_GRANT_PART_RE.match(p) for p in parts)
 
 
+# Round 2 R4: a code question's snapshot, ``asks/<id>/tree.tar.gz`` (``a_`` + 10 base32 chars).
+ASK_TREE_KEY_RE = re.compile(r"^asks/a_[a-z2-7]{10}/tree\.tar\.gz$")
+
+
+def ask_tree_key(ask_id: str) -> str:
+    """``asks/<ask_id>/tree.tar.gz``; ``StorageError`` for anything that is not a code-question id."""
+    key = f"asks/{ask_id}/tree.tar.gz"
+    if not isinstance(ask_id, str) or not ASK_TREE_KEY_RE.match(key):
+        raise StorageError(f"invalid ask id: {ask_id!r}")
+    return key
+
+
 def stream_prefix(build_id: str) -> str:
     validate_key(f"builds/{build_id}")
     return f"builds/{build_id}/stream/"

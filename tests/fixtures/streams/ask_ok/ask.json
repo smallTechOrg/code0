@@ -1,0 +1,12 @@
+{
+  "_envelope": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 12,
+    "num_turns": 4,
+    "result": "I looked at the app and its tests (Glob, Grep, Read).\n\nCODE0_ANSWER_BEGIN\n/api/greet returns a JSON greeting: `{\"greeting\": \"Hello, <name>\"}`. It is implemented in `greet/app.py:12` and covered by tests/test_app.py.\nCODE0_ANSWER_END",
+    "session_id": "fake-ask-session",
+    "total_cost_usd": 0.0
+  }
+}

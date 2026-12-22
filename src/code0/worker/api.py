@@ -147,6 +147,43 @@ class Claim:
     result_key: str = field(repr=False, default="")   # R3-F: kept in memory only, sent with repo-result
 
 
+@dataclass
+class AskInfo:
+    """The question as the worker sees it (spec/api.md → ``POST /internal/asks/{id}/claim``)."""
+    id: str
+    repo_full_name: str
+    base_branch: str
+    base_sha: str
+    question: str
+
+
+@dataclass
+class AskConfig:
+    ask_model: str = "claude-sonnet-5-5"
+    ask_effort: str = "low"
+    max_turns: int = 40
+    session_timeout_s: float = 420.0
+    internal_url: str | None = None
+
+
+@dataclass
+class AskGrant:
+    url: str = field(repr=False, default="")
+    headers: dict[str, str] = field(repr=False, default_factory=dict)
+    expires_at: str | None = None
+
+
+@dataclass
+class AskClaim:
+    """What ``POST /internal/asks/<id>/claim`` hands the worker. ``repr`` never shows the token, the Claude
+    env or the grant."""
+    token: str = field(repr=False)
+    ask: AskInfo
+    claude_env: dict[str, str] = field(repr=False, default_factory=dict)
+    config: AskConfig = field(default_factory=AskConfig)
+    tree: AskGrant = field(default_factory=AskGrant)
+
+
 def _error_detail(r: httpx.Response) -> dict[str, Any]:
     """The ``error.detail`` object of a service error envelope ({} when there is none)."""
     try:
@@ -315,3 +352,52 @@ class WorkerApi:
         """Phase 5 (H5/H2): ``builds/<id>/repo.bundle`` at ``head`` is in storage → the service sets
         ``bundle_kind = 'repo'`` (204)."""
         self._request("POST", "checkpoint", json={"head": head}, budget_s=budget_s)
+
+
+ASK_RETRY_BUDGET_S = 60.0
+
+
+class AskApi(WorkerApi):
+    """The ask worker's interface (Round 2 R4, spec/api.md → "Internal — code questions"): ``claim`` and
+    ``answer`` on ``/internal/asks/<id>/…``, with the §4.9 retry rules and a 60 s budget (a question is short).
+    ``401``/``409`` → ``ApiGone`` (the question ended server-side), ``403`` → ``ApiRefused`` (claim refused)."""
+
+    CLAIM_ENV = "CODE0_ASK_CLAIM"
+
+    def __init__(self, base_url: str, ask_id: str, token: str = "", *,
+                 transport: httpx.BaseTransport | None = None,
+                 retry_budget_s: float | None = None, sleep=time.sleep):
+        budget = min(_budget(), ASK_RETRY_BUDGET_S) if retry_budget_s is None else retry_budget_s
+        super().__init__(base_url, ask_id, token, transport=transport, retry_budget_s=budget, sleep=sleep)
+
+    def __repr__(self) -> str:  # never the token
+        return f"AskApi({self.base_url!r}, {self.build_id!r})"
+
+    def _path(self, tail: str) -> str:
+        return f"/internal/asks/{self.build_id}/{tail}"
+
+    def ask_claim(self, code: str, execution: str | None = None) -> AskClaim:
+        r = self._request("POST", "claim", json={"execution": execution or current_execution()}, bearer=code)
+        data = r.json()
+        self._token = str(data["token"])
+        a = data["ask"]
+        cfg = data.get("config") or {}
+        tree = data.get("tree") or {}
+        return AskClaim(
+            token=self._token,
+            ask=AskInfo(id=str(a["id"]), repo_full_name=str(a.get("repo_full_name") or ""),
+                        base_branch=str(a.get("base_branch") or ""), base_sha=str(a.get("base_sha") or ""),
+                        question=str(a.get("question") or "")),
+            claude_env={str(k): str(v) for k, v in (data.get("claude_env") or {}).items()},
+            config=AskConfig(ask_model=str(cfg.get("ask_model") or "claude-sonnet-5-5"),
+                             ask_effort=str(cfg.get("ask_effort") or ""),
+                             max_turns=int(cfg.get("max_turns") or 40),
+                             session_timeout_s=float(cfg.get("session_timeout_s") or 420),
+                             internal_url=cfg.get("internal_url")),
+            tree=AskGrant(url=str(tree.get("url") or ""),
+                          headers={str(k): str(v) for k, v in (tree.get("headers") or {}).items()},
+                          expires_at=tree.get("expires_at")))
+
+    def answer(self, payload: dict[str, Any]) -> None:
+        """``{answer, files}`` or ``{failure_kind, resets_at?}``."""
+        self._request("POST", "answer", json=payload)
