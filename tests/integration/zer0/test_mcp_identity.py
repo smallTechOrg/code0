@@ -32,7 +32,7 @@ async def test_valid_token_is_accepted(zer0, signer, all_logs):
     sub = "u_valid0000000000000"
     result = await _list(zer0, signer.mint_identity(sub=sub, role="viewer"))
     assert result.is_error is False
-    assert result.structured_content == {"builds": []}
+    assert result.structured_content == {"builds": [], "total": 0, "truncated": False}
     (line,) = auth_lines(all_logs)
     assert (line.sub, line.tenant, line.tool, line.decision) == (sub, "smalltech", "list_builds",
                                                                  "allowed")

@@ -206,7 +206,7 @@ async def test_build_summary_detail_notification_and_mcp_carry_the_absolute_demo
     # MCP get_build / list_builds data
     who = ident.Zer0Identity(sub="dev:x", tenant="smalltech", email="x@smalltech.in", name="X",
                              role="viewer", linked=True, slack_user_id=None, jti="j")
-    assert tools._get(get_settings(), who, b.id)["demo_url"] == url
+    assert tools._get(get_settings(), who, b.id)[0]["demo_url"] == url
     assert tools._demo_url(get_settings(), _load(b.id)) == url
 
 

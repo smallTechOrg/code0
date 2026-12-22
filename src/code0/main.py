@@ -183,7 +183,8 @@ def create_app() -> FastAPI:
     @app.get("/healthz")
     async def healthz():
         db_ok = await run_in_threadpool(ping)
-        body = {"ok": db_ok, "db": "ok" if db_ok else "error", "claude_bin": claude_available()}
+        body = {"ok": db_ok, "db": "ok" if db_ok else "error", "claude_bin": claude_available(),
+                "status": "ok" if db_ok else "error", "version": get_settings().version}
         return JSONResponse(body, status_code=200 if db_ok else 503)
 
     for module in modules:

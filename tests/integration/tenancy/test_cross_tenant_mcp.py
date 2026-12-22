@@ -65,6 +65,48 @@ async def test_get_build_of_another_tenant_is_no_such_build(zer0, signer, world)
     assert theirs.is_error is False and theirs.structured_content["id"] == A.succeeded.id
 
 
+def _make_change(make_build, tenant: str, user_id) -> object:
+    """A repo change of ``tenant`` (R4-C: ``list_builds`` / ``get_status`` / ``get_build`` now cover changes)."""
+    from types import SimpleNamespace
+
+    from code0.db.models import RepoChange, utcnow
+
+    change = make_build(idea="heading", tenant=tenant, kind="repo_change", status="awaiting_approval",
+                        skip_intake=True, bundle_kind="base", queued_at=utcnow(), title=f"{tenant} change",
+                        user=SimpleNamespace(id=user_id))
+    with session_scope() as s:
+        s.add(RepoChange(build_id=change.id, tenant=tenant, repo_full_name="o/r", repo_id=1, repo_url="u",
+                         base_branch="main", base_sha="a" * 40, branch=f"code0/{change.id}", request="x" * 12,
+                         next_session="plan", shots_key="k", plan_version=1,
+                         plan={"summary": "Make the heading blue", "approach": "x" * 30,
+                               "files": [{"path": "a.html", "change": "modify", "why": "y"}]}))
+    return change
+
+
+async def test_get_status_of_another_tenants_build_or_change_is_no_such_build(zer0, signer, world, make_build):
+    A, B = world.A, world.B
+    a_change = _make_change(make_build, A.name, A.editor.user_id)
+    b_change = _make_change(make_build, B.name, B.editor.user_id)
+    token = lambda who: identity(signer, who)   # noqa: E731
+    unknown = await zer0.call("get_status", {"id": "b_zzzzzzzzzz"}, identity=token(B.viewer))
+    assert unknown.is_error is True and text_of(unknown) == NO_SUCH
+    for tool, key in (("get_status", "id"), ("get_build", "build_id")):
+        for victim in [*A.builds, a_change]:
+            r = await zer0.call(tool, {key: victim.id}, identity=token(B.viewer))
+            assert r.is_error is True and text_of(r) == NO_SUCH, (tool, victim.id)
+            assert r.structured_content == unknown.structured_content
+            assert "smalltech" not in text_of(r).lower() and A.succeeded.title not in text_of(r)
+        own = await zer0.call(tool, {key: b_change.id}, identity=token(B.viewer))
+        assert own.is_error is False and own.structured_content["kind"] == "repo_change"
+        assert own.structured_content["id"] == b_change.id
+    # the list: each tenant sees its own change and never the other's
+    for kind in ("all", "changes"):
+        got_b = _ids(await zer0.call("list_builds", {"kind": kind, "limit": 50}, identity=token(B.viewer)))
+        got_a = _ids(await zer0.call("list_builds", {"kind": kind, "limit": 50}, identity=token(A.viewer)))
+        assert b_change.id in got_b and a_change.id not in got_b
+        assert a_change.id in got_a and b_change.id not in got_a
+
+
 async def test_start_build_runs_in_the_identitys_tenant(zer0, signer, world, all_logs):
     sub = "u_acme_newcomer0000000"
     with session_scope() as s:

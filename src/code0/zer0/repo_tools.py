@@ -264,8 +264,9 @@ def make_repo_tools(env) -> dict[str, Callable[..., Any]]:
     tools: the checks here are the only validator."""
     from . import tools as T
 
-    async def _gate(tool: str, ctx: Context | None):
-        """identity → linked → role (editor). → ``(who, raw)``, or a ``CallToolResult`` refusal."""
+    async def _gate(tool: str, ctx: Context | None, extra: dict[str, Any] | None = None):
+        """identity → linked → role (editor) → unknown arguments. → ``(who, raw)``, or a ``CallToolResult``
+        refusal."""
         try:
             who, raw = await T._identify(env, ctx, tool)
         except T._Refused as exc:
@@ -276,6 +277,11 @@ def make_repo_tools(env) -> dict[str, Callable[..., Any]]:
         if not T._role_at_least(who, Role.editor):
             T._auth_log(tool, "below_editor", sub=who.sub, tenant=who.tenant, role=who.role.value)
             return T.error_result(BELOW_EDITOR)
+        try:
+            T.check_extra(extra)
+        except T._Refused as exc:
+            T._auth_log(tool, exc.decision, sub=who.sub, tenant=who.tenant)
+            return T.error_result(exc.reason)
         return who, raw
 
     def _spend_jti(tool: str, who: ident.Zer0Identity) -> CallToolResult | None:
@@ -307,9 +313,10 @@ def make_repo_tools(env) -> dict[str, Callable[..., Any]]:
         except Exception:  # noqa: BLE001 — the tick / loops pick the build up anyway
             log.error("dispatch_soon_failed", exc_info=True)
 
-    async def start_repo_change(ctx: Context, repo: Any = None, request: Any = None) -> CallToolResult:
+    async def start_repo_change(ctx: Context, repo: Any = None, request: Any = None,
+                                extra: Any = None) -> CallToolResult:
         tool = "start_repo_change"
-        gated = await _gate(tool, ctx)
+        gated = await _gate(tool, ctx, extra)
         if isinstance(gated, CallToolResult):
             return gated
         who, raw = gated
@@ -335,9 +342,10 @@ def make_repo_tools(env) -> dict[str, Callable[..., Any]]:
                     "message you in Slack when the plan is ready to approve.")
         return T.ok_result(sentence, out, out)
 
-    async def approve_repo_change(ctx: Context, change_id: Any = None, plan_version: Any = None) -> CallToolResult:
+    async def approve_repo_change(ctx: Context, change_id: Any = None, plan_version: Any = None,
+                                  extra: Any = None) -> CallToolResult:
         tool = "approve_repo_change"
-        gated = await _gate(tool, ctx)
+        gated = await _gate(tool, ctx, extra)
         if isinstance(gated, CallToolResult):
             return gated
         who, raw = gated
@@ -363,9 +371,9 @@ def make_repo_tools(env) -> dict[str, Callable[..., Any]]:
                     "will message you when the pull request is open.")
         return T.ok_result(sentence, out, out)
 
-    async def publish_repo_change(ctx: Context, change_id: Any = None) -> CallToolResult:
+    async def publish_repo_change(ctx: Context, change_id: Any = None, extra: Any = None) -> CallToolResult:
         tool = "publish_repo_change"
-        gated = await _gate(tool, ctx)
+        gated = await _gate(tool, ctx, extra)
         if isinstance(gated, CallToolResult):
             return gated
         who, raw = gated

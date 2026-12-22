@@ -121,7 +121,7 @@ async def test_unlinked_slack_identity_may_list_but_not_start(zer0, signer, make
     got = await zer0.call("get_build", {"build_id": b.id}, identity=signer.mint_unlinked())
     assert got.is_error is False
     mine = await zer0.call("list_builds", {"mine": True}, identity=signer.mint_unlinked())
-    assert mine.structured_content == {"builds": []}
+    assert mine.structured_content == {"builds": [], "total": 0, "truncated": False}
     result = await zer0.call("start_build", {"idea": IDEA},
                              identity=signer.mint_unlinked(role="editor"))
     assert result.is_error is True and text_of(result) == UNLINKED
@@ -222,14 +222,14 @@ async def test_list_builds_newest_first_with_the_spec_fields(zer0, signer, make_
     assert result.is_error is False
     builds = result.structured_content["builds"]
     assert [b["id"] for b in builds] == [new.id, old.id]
-    assert set(builds[0]) == {"id", "title", "status", "stage", "revision", "created_by",
-                              "created_at", "url", "demo_url"}
+    assert set(builds[0]) == {"id", "kind", "title", "status", "stage", "state", "repo", "revision", "created_by",
+                              "created_at", "url", "demo_url", "pr_url"}      # R4-C: + kind, state, repo, pr_url
     # Phase 5: demo URLs are on the demos origin (default local demos server), not under BASE
     assert builds[1]["demo_url"] == f"http://127.0.0.1:8002/apps/{old.id}/" and builds[0]["demo_url"] is None
     assert builds[0]["url"] == f"{BASE}/b/{new.id}"
     assert builds[0]["created_by"] == "Ana" and builds[0]["revision"] == 1
     assert builds[0]["created_at"].endswith("+00:00")
-    assert _json_block(result) == builds
+    assert _json_block(result) == {"builds": builds, "total": 2, "truncated": False}
     assert text_of(result).startswith("2 builds, newest first.")
 
 
@@ -259,19 +259,19 @@ async def test_list_builds_mine_and_limit(zer0, signer, make_build, make_user):
     assert [b["id"] for b in mine.structured_content["builds"]] == [me.structured_content["build_id"]]
     assert mine.structured_content["builds"][0]["created_by"] == "Ana Rao"
     nobody = await zer0.call("list_builds", {"mine": True}, identity=signer.mint_identity())
-    assert nobody.structured_content == {"builds": []}
+    assert nobody.structured_content == {"builds": [], "total": 0, "truncated": False}
     assert text_of(nobody).startswith("You haven't started any builds yet.")
     two = await zer0.call("list_builds", {"limit": 2}, identity=signer.mint_identity())
     assert len(two.structured_content["builds"]) == 2
 
 
 async def test_list_builds_bad_arguments_are_plain_errors(zer0, signer):
-    for args in ({"limit": 0}, {"limit": 21}, {"limit": "5"}, {"limit": True}, {"status": "done"},
+    for args in ({"limit": 0}, {"limit": 51}, {"limit": "5"}, {"limit": True}, {"status": "done"},
                  {"mine": "yes"}):
         result = await zer0.call("list_builds", args, identity=signer.mint_identity())
         assert result.is_error is True, args
         assert "\n" not in text_of(result)
-    edge = await zer0.call("list_builds", {"limit": 20, "status": "all", "mine": False},
+    edge = await zer0.call("list_builds", {"limit": 50, "status": "all", "mine": False},
                            identity=signer.mint_identity())
     assert edge.is_error is False
 
@@ -300,7 +300,7 @@ async def test_get_build_returns_the_spec_fields_only(zer0, signer, make_build):
     assert result.is_error is False
     data = result.structured_content
     assert set(data) == {"id", "title", "status", "stage", "needs_you", "queue_position", "timers",
-                         "failure_reason", "url", "demo_url", "partial_demo_url"}
+                         "failure_reason", "url", "demo_url", "partial_demo_url", "kind", "next_step"}
     assert set(data["timers"]) == {"total_s", "active_s"}
     assert (data["id"], data["status"], data["failure_reason"]) == (b.id, "failed",
                                                                      "The build agent got stuck.")
@@ -308,6 +308,7 @@ async def test_get_build_returns_the_spec_fields_only(zer0, signer, make_build):
     text = text_of(result)
     assert "SECRET-TAIL" not in text and "the brief" not in text and "a shared grocery" not in text
     assert text.startswith("Grocery list is failed.")
+    assert (data["kind"], data["next_step"]) == ("mvp", "none")
     assert _json_block(result) == data
 
 
@@ -325,7 +326,8 @@ async def test_get_build_needs_you_and_queue_position(zer0, signer, make_build):
     assert r.structured_content["queue_position"] == 2
     r = await zer0.call("get_build", {"build_id": waiting.id}, identity=signer.mint_identity())
     assert r.structured_content["needs_you"] is True
-    assert text_of(r).startswith("Needs you is waiting and needs someone to answer.")
+    assert text_of(r).startswith("Needs you is waiting. It needs someone to answer questions in code0.")
+    assert r.structured_content["next_step"] == "answer_questions"
     assert q1
 
 

@@ -6,7 +6,7 @@ from code0.main import SLICE_MODULES
 async def test_healthz_ok(client):
     r = await client.get("/healthz")
     assert r.status_code == 200
-    assert r.json() == {"ok": True, "db": "ok", "claude_bin": True}
+    assert r.json() == {"ok": True, "db": "ok", "claude_bin": True, "status": "ok", "version": "dev"}
 
 
 async def test_health_alias_matches_healthz(client, monkeypatch):
@@ -15,7 +15,7 @@ async def test_health_alias_matches_healthz(client, monkeypatch):
 
     r = await client.get("/health")
     assert r.status_code == 200
-    assert r.json() == {"ok": True, "db": "ok", "claude_bin": True}
+    assert r.json() == {"ok": True, "db": "ok", "claude_bin": True, "status": "ok", "version": "dev"}
     monkeypatch.setattr(main, "ping", lambda: False)
     r = await client.get("/health")
     assert r.status_code == 503 and r.json()["db"] == "error"
@@ -45,7 +45,8 @@ async def test_healthz_db_down_is_503(client, monkeypatch):
     monkeypatch.setattr(main, "ping", lambda: False)
     r = await client.get("/healthz")
     assert r.status_code == 503
-    assert r.json() == {"ok": False, "db": "error", "claude_bin": True}
+    assert r.json() == {"ok": False, "db": "error", "claude_bin": True, "status": "error",
+                        "version": "dev"}
 
 
 async def test_unknown_api_path_uses_error_envelope(client):

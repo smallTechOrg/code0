@@ -189,6 +189,7 @@ class Settings(BaseSettings):
     github_source: Literal["zer0", "pat"] = "zer0"
     repo_max_mb: int = Field(default=500, ge=1, le=5000)
     mcp_token: SecretStr | None = None        # unset → /mcp answers 404
+    version: str = "dev"                      # CODE0_VERSION: set by a deploy; shown on /health (blank → "dev")
 
     # Phase 5 (spec/architecture.md → Configuration, "Hardening (Phase 5)")
     demos_url: str | None = None              # unset → local in-process demos on demos_port
@@ -220,7 +221,7 @@ class Settings(BaseSettings):
         return _default_worker_cmd() if isinstance(v, str) and v.strip() == "" else v
 
     @field_validator("github_org", "github_api_url", "google_certs_url", "google_issuers",
-                     mode="before")
+                     "version", mode="before")
     @classmethod
     def _empty_is_default(cls, v, info):
         if isinstance(v, str) and v.strip() == "":

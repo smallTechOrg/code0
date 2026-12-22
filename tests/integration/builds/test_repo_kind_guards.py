@@ -254,7 +254,9 @@ async def test_internal_demos_answers_404_for_a_repo_change(client, make_change)
     assert r.status_code == 404
 
 
-def test_mcp_read_tools_see_mvp_builds_only(make_change, make_build):
+def test_mcp_read_tools_see_repo_changes_too(make_change, make_build):
+    """R4-C replaces R3-B's "mvp builds only": ``list_builds`` lists the change and ``get_build`` returns a change
+    result (``get_status``'s shape)."""
     from code0.config import get_settings
     from code0.zer0 import identity as ident
     from code0.zer0 import tools
@@ -265,9 +267,14 @@ def test_mcp_read_tools_see_mvp_builds_only(make_change, make_build):
                              linked=False, slack_user_id=None, jti="j")
     settings = get_settings()
     for status in ("all", "active"):
-        assert [b["id"] for b in tools._list(settings, who, status, False, 20)] == [mvp.id]
-    assert tools._get(settings, who, change.id) is None           # → "No such build."
-    assert tools._get(settings, who, mvp.id)["id"] == mvp.id
+        rows, total = tools._list(settings, who, status, "all", False, 20)
+        assert {b["id"] for b in rows} == {mvp.id, change.id} and total == 2
+        assert {b["id"]: b["kind"] for b in rows} == {mvp.id: "mvp", change.id: "repo_change"}
+    assert [b["id"] for b in tools._list(settings, who, "all", "apps", False, 20)[0]] == [mvp.id]
+    assert [b["id"] for b in tools._list(settings, who, "all", "changes", False, 20)[0]] == [change.id]
+    data, _sentence = tools._get(settings, who, change.id)
+    assert (data["id"], data["kind"], data["state"]) == (change.id, "repo_change", "awaiting_approval")
+    assert tools._get(settings, who, mvp.id)[0]["id"] == mvp.id
 
 
 # ---- R3-H: what the new UI reads (the builds list links to the PR; the panel knows if the watcher is still looking) --

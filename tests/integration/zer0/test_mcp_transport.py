@@ -129,21 +129,23 @@ async def test_raw_tools_call_identity_failure_is_a_tool_result_not_a_jsonrpc_er
 
 async def test_tools_list_is_unfiltered_with_annotations_and_schemas(zer0):
     tools = {t.name: t for t in await zer0.list_tools()}       # no identity header at all
-    assert set(tools) == {"list_builds", "get_build", "start_build", "start_repo_change",
+    assert set(tools) == {"list_builds", "get_status", "get_build", "start_build", "start_repo_change",
                           "approve_repo_change", "publish_repo_change"}
     assert tools["list_builds"].annotations.read_only_hint is True
     assert tools["get_build"].annotations.read_only_hint is True
     assert tools["start_build"].annotations.read_only_hint is not True   # Zer0 asks to confirm
     assert tools["start_build"].input_schema["required"] == ["idea"]
     assert tools["start_build"].input_schema["properties"]["idea"]["maxLength"] == 4000
-    assert tools["list_builds"].input_schema["properties"]["limit"]["maximum"] == 20
+    assert tools["list_builds"].input_schema["properties"]["limit"]["maximum"] == 50
     assert tools["get_build"].input_schema["required"] == ["build_id"]
 
 
-async def test_unknown_arguments_zer0_may_inject_are_ignored(zer0, signer):
+async def test_unknown_arguments_are_refused_by_name_not_ignored(zer0, signer):
+    # R4-C (zer0 agent standard §3): code0 no longer ignores arguments it does not declare
     result = await zer0.call("list_builds", {"audience": {"x": 1}, "asker_slack_id": "U1"},
                              identity=signer.mint_identity())
-    assert result.is_error is False
+    assert result.is_error is True
+    assert result.content[0].text == "Unknown argument: audience."
 
 
 async def test_modern_protocol_client_works_too(zer0, signer):

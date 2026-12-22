@@ -123,6 +123,7 @@ CROSS_TENANT_MATRIX: dict[str, Case] = {
     # -- MCP tools
     "mcp:list_builds": Case(MCP, "test_list_builds_is_the_identitys_tenant_only"),
     "mcp:get_build": Case(MCP, "test_get_build_of_another_tenant_is_no_such_build"),
+    "mcp:get_status": Case(MCP, "test_get_status_of_another_tenants_build_or_change_is_no_such_build"),
     "mcp:start_build": Case(MCP, "test_start_build_runs_in_the_identitys_tenant"),
     # Round 2 R4 (R4-B)
     "mcp:start_repo_change": Case(MCP, "test_start_repo_change_runs_in_the_identitys_tenant_and_repo_scope"),

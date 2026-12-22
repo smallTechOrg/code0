@@ -77,9 +77,10 @@ async def test_missing_header_is_refused_without_any_fetch(settings, monkeypatch
 
 
 @pytest.mark.parametrize("status,mine,limit,expected", [
-    (None, None, None, ("all", False, 10)),
+    (None, None, None, ("all", False, 20)),
     ("active", True, 1, ("active", True, 1)),
     ("failed", False, 20, ("failed", False, 20)),
+    ("all", False, 50, ("all", False, 50)),
 ])
 def test_list_args_ok(status, mine, limit, expected):
     assert tools._check_list_args(status, mine, limit) == expected
@@ -87,7 +88,7 @@ def test_list_args_ok(status, mine, limit, expected):
 
 @pytest.mark.parametrize("status,mine,limit", [
     ("done", None, None), (1, None, None), (None, "true", None), (None, 1, None),
-    (None, None, 0), (None, None, 21), (None, None, 2.5), (None, None, True), (None, None, "3"),
+    (None, None, 0), (None, None, 51), (None, None, 2.5), (None, None, True), (None, None, "3"),
 ])
 def test_list_args_refused(status, mine, limit):
     with pytest.raises(tools._Refused):
