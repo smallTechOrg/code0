@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from code0.repo.schema import TestRun
 from code0.worker import repo, repotests
@@ -86,6 +89,7 @@ def _repo(tmp_path: Path) -> tuple[Path, str]:
     g("config", "user.email", "t@t")
     g("config", "user.name", "t")
     (ws / "a.txt").write_text("base\n")
+    (ws / "t.py").write_text("")          # the ids below live here (a file absent on base is left out up front)
     g("add", "-A")
     g("commit", "-q", "-m", "base")
     return ws, g("rev-parse", "HEAD")
@@ -150,3 +154,43 @@ def test_without_a_baseline_or_ids_nothing_changes():
     r2, new = repo._classify(run, b)
     assert new == ["a::1"] and r2.pre_existing == 0 and r2.status == "failed"
     assert repo._fix_scope(None, 0) == ""
+
+
+# ---- a real pytest repo: tests the change added are new, never "unknown" (exit 4) -------------------------
+
+
+def test_not_found_lines_name_the_missing_ids():
+    out = ("ERROR: not found: /w/ws.baseline/tests/test_a.py::test_new\n(no match in any of [<Module test_a.py>])\n"
+           "ERROR: not found: tests/test_c.py::test_x\n")
+    ids = ["tests/test_a.py::test_new", "tests/test_c.py::test_x", "tests/test_a.py::test_legacy"]
+    assert repotests._not_found(out, ids) == {"tests/test_a.py::test_new", "tests/test_c.py::test_x"}
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv")
+def test_baseline_on_a_real_pytest_repo_with_tests_the_change_added(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "tests").mkdir(parents=True)
+
+    def git(*a):
+        subprocess.run(["git", *a], cwd=ws, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@t")
+    git("config", "user.name", "t")
+    (ws / "tests" / "test_a.py").write_text("def test_legacy():\n    assert False\n\ndef test_ok():\n    pass\n")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ws, capture_output=True, text=True).stdout.strip()
+    with (ws / "tests" / "test_a.py").open("a") as f:
+        f.write("\ndef test_new_in_old_file():\n    assert False\n")
+    (ws / "tests" / "test_b.py").write_text("def test_new_file():\n    assert False\n")
+    git("add", "-A")
+    git("commit", "-qm", "head")
+    cmd = "uv run --with pytest pytest -q"
+    head = repotests.run_tests(ws, cmd)
+    assert sorted(head.failed_ids) == ["tests/test_a.py::test_legacy", "tests/test_a.py::test_new_in_old_file",
+                                       "tests/test_b.py::test_new_file"]
+    failing, why = repotests.baseline_failures(ws, base, cmd, repotests.framework_of(head.failed_ids),
+                                               head.failed_ids)
+    assert (failing, why) == ({"tests/test_a.py::test_legacy"}, None)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ws"]          # the baseline worktree is gone

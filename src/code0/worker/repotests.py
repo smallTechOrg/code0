@@ -414,6 +414,15 @@ def baseline_command(command: str | None, framework: str, ids: list[str]) -> str
     return None
 
 
+_NOT_FOUND = re.compile(r"^ERROR: not found: (.+?)\s*$", re.M)
+
+
+def _not_found(output: str, ids: list[str]) -> set[str]:
+    """The ``ids`` pytest reported as ``ERROR: not found: <path>::<node>`` (the path may be absolute)."""
+    hits = [m.group(1) for m in _NOT_FOUND.finditer(output or "")]
+    return {i for i in ids if any(h == i or h.endswith("/" + i) for h in hits)}
+
+
 def baseline_failures(ws: Path, base_sha: str, command: str, framework: str, ids: list[str], *,
                       env: Mapping[str, str] | None = None, timeout_s: float | None = None,
                       should_stop: Callable[[], bool] | None = None) -> tuple[set[str] | None, str | None]:
@@ -424,8 +433,7 @@ def baseline_failures(ws: Path, base_sha: str, command: str, framework: str, ids
 
     if len(ids) > BASELINE_MAX_IDS:
         return None, f"{len(ids)} failing tests are too many to check against the original code."
-    cmd = baseline_command(command, framework, ids)
-    if cmd is None or not re.fullmatch(r"[0-9a-f]{7,64}", base_sha or ""):
+    if baseline_command(command, framework, ids) is None or not re.fullmatch(r"[0-9a-f]{7,64}", base_sha or ""):
         return None, None
     ws = Path(ws)
     tree = ws.parent / f"{ws.name}.baseline"
@@ -438,11 +446,25 @@ def baseline_failures(ws: Path, base_sha: str, command: str, framework: str, ids
         except Exception:  # noqa: BLE001
             return None, BASELINE_NOTE
         limit = BASELINE_TIMEOUT_S if timeout_s is None else timeout_s
-        run = run_tests(tree, cmd, env=env, timeout_s=limit, should_stop=should_stop)
-        if run.status == "passed":
-            return set(), None
-        if run.status == "failed" and run.exit_code == 1 and run.failed_ids:
-            return set(run.failed_ids), None
+        # A test the change added (often in a file it added) doesn't exist on base: it can't be failing there.
+        # pytest refuses the whole run for one unknown id (exit 4), so such ids are left out — up front when the
+        # file is missing, else from pytest's own "not found" lines, with one retry.
+        todo = [i for i in ids if framework != "pytest" or (tree / i.split("::", 1)[0]).exists()]
+        for _ in range(2):
+            if not todo:
+                return set(), None
+            cmd = baseline_command(command, framework, todo)
+            if cmd is None:
+                return None, BASELINE_NOTE
+            run = run_tests(tree, cmd, env=env, timeout_s=limit, should_stop=should_stop)
+            if run.status == "passed":
+                return set(), None
+            if run.status == "failed" and run.exit_code == 1 and run.failed_ids:
+                return set(run.failed_ids), None
+            missing = _not_found(run.tail, todo) if framework == "pytest" and run.exit_code == 4 else set()
+            if not missing:
+                break
+            todo = [i for i in todo if i not in missing]
         return None, BASELINE_NOTE
     except Exception:  # noqa: BLE001 — never fails a build
         return None, BASELINE_NOTE
