@@ -26,7 +26,7 @@ database credentials or secrets (B3). No labelled stubs remain.
 uv sync
 createdb code0; createdb code0_test        # once
 uv run alembic upgrade head
-uv run alembic current                       # → 0005_hardening (head)
+uv run alembic current                       # → 0007_repo_changes (head)
 cp .env.example .env                         # optional; every variable has a local default
 ```
 
@@ -281,7 +281,7 @@ migration once (expand-only: new nullable build columns, a `bundle_kind` check, 
 trigger), or the live server answers 500 on the new fields:
 
 ```sh
-uv run alembic upgrade head && uv run alembic current    # → 0005_hardening (head)
+uv run alembic upgrade head && uv run alembic current    # → 0007_repo_changes (head)
 ```
 
 **Two origins.** User-built demos run on their own origin so a demo's JavaScript can't reach code0's

@@ -2463,7 +2463,7 @@ second caller gets `PublishOutcome(status="busy")` at once and the API answers w
    `publish_refused` with its sentence (no push happened): `refs/heads/code0/<id>` exists and equals
    `result.head_sha`; `git merge-base --is-ancestor <base_sha> <head>`; head ≠ base; `git rev-list --count
    base..head` ≤ 500; `git diff --name-only -z --no-renames base head` has no path under `.github/workflows/`
-   ("code0 changed the repo's CI workflow files, which it never pushes.") and none under `.code0/`; no blob
+   ("code0 changed the repo's CI workflow files, which it never pushes.") and none under `.code0/`; no symlink (mode 120000) at or under `.github` or `.code0`; no blob
    added/changed over 50 MB (`git diff --raw` + `cat-file -s`).
 3. Re-read the repo (`GET /repos/{full}`): it must still answer with `repo_id` (else `publish_error` "The
    repository was renamed or replaced on GitHub."); `default_branch` must not be the push target.
@@ -2478,7 +2478,8 @@ second caller gets `PublishOutcome(status="busy")` at once and the API answers w
    maintainer_can_modify=false)`. A 422 for a missing base branch → `publish_error` "The base branch <b> no
    longer exists on GitHub."
 6. Re-check the build is still `publishing` (a cancel while pushing → stop: the branch stays, no PR, logged
-   `publish_cancelled`); store `pushed_sha`, `pr_*`, `watch_until = now + 30 min`, `next_watch_at = now`;
+   `publish_cancelled`; a cancel that lands after the PR opened → the PR is recorded, the build ends `cancelled`,
+   note event "Pull request #N was opened before the cancel landed — close it on GitHub if unwanted."); store `pushed_sha`, `pr_*`, `watch_until = now + 30 min`, `next_watch_at = now`;
    `transition(publishing → succeeded, title "Pull request opened")`; event `pr_opened`.
 
 **Who runs it:** `POST /internal/builds/{id}/finished` for a `publishing` build runs `run_once(budget_s=240)`

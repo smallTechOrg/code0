@@ -66,7 +66,19 @@ class PlanFile(_Strict):
 
 class PlanPage(_Strict):
     path: str = Field(min_length=1, max_length=200)
-    label: str = Field(max_length=80)
+    label: str = Field(default="", max_length=80)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_bare_path(cls, v: object) -> object:
+        # Real models sometimes write a page as a bare "/path" string; accept it (label defaults to the path).
+        return {"path": v} if isinstance(v, str) else v
+
+    @model_validator(mode="after")
+    def _default_label(self) -> "PlanPage":
+        if not self.label.strip():
+            self.label = self.path[:80]
+        return self
 
     @field_validator("path")
     @classmethod

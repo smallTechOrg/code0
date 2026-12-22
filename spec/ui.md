@@ -413,8 +413,7 @@ Headings (UI polish round 1): the code area is **"Get the code"** and the chat *
   plain text, first 300 chars + "Show all"); meta "Started by <name> · from <base_branch> @ <base_sha 7> · created
   12m ago" with a link to the repo (`repo-link`, new tab).
 - **Stage rail** (`stage-rail`, same component): Waiting → Reading → Plan → Approval → Working → Testing →
-  Pull request (keys `queued`, `repo_plan`, `awaiting_approval`, `repo_work`, `repo_test`, `publishing`,
-  `done`); on a phone "Step 4 of 7 · Approval · 3m".
+  Pull request (keys `queued`, `repo_plan`, `plan`, `awaiting_approval`, `repo_work`, `repo_test`, `done` — as built, see below); on a phone "Step 4 of 7 · Approval · 3m".
 - **Now line:** planning "code0 is reading the repository and writing a plan."; awaiting_approval "The plan is
   ready — an editor needs to approve it below." (viewers: "…waiting for an editor to approve it."); working /
   testing as for builds; publishing "code0 is pushing branch code0/<id> and opening the pull request."; stuck

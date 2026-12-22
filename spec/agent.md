@@ -748,7 +748,7 @@ else from `base.bundle`; `git checkout -B code0/<id>` at the bundle's `code0/<id
 | `test_command` | ≤ 300 chars, one line, or null (null + `detected.command` set → the detected one is used) |
 | `test_reason` | ≤ 300 chars: why this command (or why none) |
 | `ui_change` | bool |
-| `pages` | 0–5 × `{path: starts with "/", ≤ 200, no whitespace; label ≤ 80}`; must be empty when `app_command` is null |
+| `pages` | 0–5 × `{path: starts with "/", ≤ 200, no whitespace; label ≤ 80, optional — defaults to the path}` (a bare `"/path"` string is accepted as `{path}`); must be empty when `app_command` is null |
 | `app_command` | ≤ 300 chars, one line, or null: how to start the app so it serves on `127.0.0.1:$PORT` |
 | `mock_html` | ≤ 60 000 chars or null; **required** when `ui_change` (a self-contained static page: inline CSS, no scripts, no external URLs) |
 
@@ -788,8 +788,8 @@ RULES
   right command; null only when the repo truly has no tests.
 - If the change touches anything a person sees (pages, components, styles, copy): set ui_change true, write
   mock_html — ONE self-contained static HTML page (inline CSS only, no scripts, no external URLs or fonts)
-  showing the intended look of the affected page or component after the change — list up to 5 pages (URL
-  paths) to screenshot, and give app_command: one shell command that starts the app serving on
+  showing the intended look of the affected page or component after the change — list up to 5 pages to screenshot (each
+  {"path": "/url/path", "label": "short name"}), and give app_command: one shell command that starts the app serving on
   127.0.0.1:$PORT (installing dependencies first if needed), or null if the app can't run without external
   services.
 - Questions for the person go in "questions"; do not ask them any other way.

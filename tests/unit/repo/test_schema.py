@@ -165,3 +165,17 @@ def test_extract_summary_last_pair_wins_none_when_missing_and_capped():
     assert extract_summary("CODE0_SUMMARY_BEGIN\nonly begin") is None
     long = extract_summary("CODE0_SUMMARY_BEGIN\n" + "x" * 3000 + "\nCODE0_SUMMARY_END")
     assert long is not None and len(long) <= 1500
+
+
+def test_a_page_may_be_a_bare_path_or_lack_a_label():
+    # Seen with a real model at the R3 gate: "pages": ["/"] and then [{"path": "/"}] were both refused.
+    assert PlanPage.model_validate("/") == PlanPage(path="/", label="/")
+    assert PlanPage.model_validate({"path": "/about"}).label == "/about"
+    assert PlanPage.model_validate({"path": "/", "label": "Home"}).label == "Home"
+
+
+def test_the_plan_prompt_spells_out_the_page_shape():
+    from pathlib import Path
+    import code0
+    text = (Path(code0.__file__).parent / "prompts" / "repo_plan.md").read_text()
+    assert '{"path": "/url/path", "label": "short name"}' in text

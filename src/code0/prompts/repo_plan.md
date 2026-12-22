@@ -24,8 +24,8 @@ RULES
   right command; null only when the repo truly has no tests.
 - If the change touches anything a person sees (pages, components, styles, copy): set ui_change true, write
   mock_html — ONE self-contained static HTML page (inline CSS only, no scripts, no external URLs or fonts)
-  showing the intended look of the affected page or component after the change — list up to 5 pages (URL
-  paths) to screenshot, and give app_command: one shell command that starts the app serving on
+  showing the intended look of the affected page or component after the change — list up to 5 pages to screenshot (each
+  {"path": "/url/path", "label": "short name"}), and give app_command: one shell command that starts the app serving on
   127.0.0.1:$PORT (installing dependencies first if needed), or null if the app can't run without external
   services.
 - Questions for the person go in "questions"; do not ask them any other way.
