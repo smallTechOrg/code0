@@ -184,6 +184,9 @@ def claim(s: Session, build_id: str, code: str, execution: str) -> dict[str, Any
     }
     if build.kind == BuildKind.repo_change.value:   # an mvp claim's config stays byte-identical to R2
         payload["config"]["repo_plan_max_min"] = REPO_PLAN_MAX_MIN
+        from code0.repo import service as repo_service
+
+        payload["result_key"] = repo_service.result_key(build_id, build.bridge_token_hash)
     log.info("worker_claimed", extra={"build_id": build_id, "execution": execution,
                                       "retry": retry is not None, "after_limit": after_limit,
                                       "claude_env": sorted(claude_env)})  # names only, never values

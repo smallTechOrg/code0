@@ -467,10 +467,16 @@ def posting(make_change, client):
             get_storage().put_bytes(bundle_key(b.id), b"bundle")
             get_storage().put_bytes(state_key(b.id), json.dumps({"head": head}).encode())
 
-        async def post(body, tok=token):
+        from code0.repo import service as repo_service
+
+        key = repo_service.result_key(b.id, queue.hash_token(token))
+
+        async def post(body, tok=token, result_key=key):
             payload = body if "result" in body else {"result": body}
-            return await client.post(f"/internal/builds/{b.id}/repo-result", json=payload,
-                                     headers={"Authorization": f"Bearer {tok}"})
+            headers = {"Authorization": f"Bearer {tok}"}
+            if result_key is not None:
+                headers["X-Code0-Result-Key"] = result_key
+            return await client.post(f"/internal/builds/{b.id}/repo-result", json=payload, headers=headers)
 
         return b, post
 
@@ -598,3 +604,91 @@ async def test_pending_cards_are_cancelled_when_the_result_arrives(posting, rt):
 
         statuses = [c.status for c in s.execute(select(QuestionCard).where(QuestionCard.build_id == b.id)).scalars()]
     assert statuses == ["cancelled"]
+
+
+async def test_the_bearer_token_alone_cannot_post_a_result(posting, rt, snap_build):
+    b, post = posting()
+    before = snap_build(b.id)
+    for key in (None, "", "wrong", "0" * 64):
+        r = await post(_body(), result_key=key)
+        assert r.status_code == 401, (key, r.text)
+    assert snap_build(b.id) == before
+    # a key of another claim (another build / token) is no key either
+    from code0.repo import service as repo_service
+
+    other = repo_service.result_key(b.id, "some-other-hash")
+    assert (await post(_body(), result_key=other)).status_code == 401
+    assert snap_build(b.id) == before and rt.load(b.id)[0].status == "running"
+    assert (await post(_body())).status_code == 200
+
+
+async def test_a_cancel_that_lost_the_race_is_cancelled_never_published(posting, rt):
+    from code0 import events as ev
+    from code0.db.models import Build
+
+    b, post = posting()
+    with session_scope() as s:
+        s.get(Build, b.id).cancel_requested = True
+        ev.append(s, b.id, "note", "Cancel requested", {"cancel_requested_by": "Editor Eve"})
+    r = await post(_body())
+    assert r.status_code == 409 and r.json()["error"]["detail"]["reason"] == "cancelled"
+    row_b, rc = rt.load(b.id)
+    assert row_b.status == "cancelled" and row_b.finished_at is not None
+    assert row_b.bridge_token_hash.startswith("retired:")
+    assert rc.result is None and rc.next_publish_at is None
+    assert ("cancelled", "Cancelled by Editor Eve") in rt.kinds(b.id)
+
+
+def test_the_worker_treats_a_cancelled_409_as_the_build_ending():
+    from code0.worker import repo
+    from code0.worker.api import ApiGone
+
+    class Api:
+        n = 0
+
+        def repo_result(self, payload):
+            self.n += 1
+            raise ApiGone("POST repo-result: HTTP 409")
+
+    api = Api()
+    from code0.repo.schema import RepoResult, TestRun
+
+    w = SimpleNamespace(api=api, build_id="b_x", _final_checkpoint=lambda **kw: None)
+    with pytest.raises(ApiGone):
+        repo._post_result(w, RepoResult(head_sha="a" * 40, summary="s", tests=TestRun(status="none")))
+    assert api.n == 1                                       # not retried
+
+
+def test_the_result_key_stays_in_the_workers_memory_and_the_fix_rounds_in_the_checkpoint(
+        fake_claude, changing, run_worker, rt):
+    from code0.repo import service as repo_service
+
+    fake_claude.use(rt.STREAMS / "repo_change_tests_fail")
+    b, claim = changing()
+    assert run_worker(b.id, claim) == "publishing", run_worker.last.output[-3000:]
+    row_b, _ = rt.load(b.id)
+    key = repo_service.result_key(b.id, row_b.bridge_token_hash.removeprefix("retired:"))
+    for path in (_ws(b.id) / ".code0").rglob("*"):
+        if path.is_file():
+            assert key not in path.read_text(errors="ignore"), path
+    assert key not in run_worker.last.output
+    assert key not in get_storage().read_log(b.id).decode()
+    state = json.loads(get_storage().get_bytes(state_key(b.id)))
+    assert state["fix_rounds"] == 2
+
+
+def test_a_resumed_session_keeps_the_fix_rounds_already_used():
+    from code0.worker import repo
+
+    class Storage:
+        def get_bytes(self, key):
+            return json.dumps({"fix_rounds": 2}).encode()
+
+    w = SimpleNamespace(storage=Storage(), build_id="b_x")
+    assert repo._fix_rounds_from_state(w) == 2
+    seen = {}
+    w2 = SimpleNamespace(_state=lambda: {"a": 1}, _captured_state=lambda: {"b": 2})
+    box = [1]
+    repo._carry_fix_rounds(w2, lambda: box[0])
+    box[0] = 2
+    assert w2._state() == {"a": 1, "fix_rounds": 2} and w2._captured_state() == {"b": 2, "fix_rounds": 2}

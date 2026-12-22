@@ -144,6 +144,7 @@ class Claim:
     build: WorkerBuild
     claude_env: dict[str, str] = field(repr=False, default_factory=dict)
     config: ClaimConfig = field(default_factory=ClaimConfig)
+    result_key: str = field(repr=False, default="")   # R3-F: kept in memory only, sent with repo-result
 
 
 def _error_detail(r: httpx.Response) -> dict[str, Any]:
@@ -176,6 +177,7 @@ class WorkerApi:
         self.base_url = base_url.rstrip("/")
         self.build_id = build_id
         self._token = token
+        self._result_key = ""
         self._transport = transport
         self.retry_budget_s = _budget() if retry_budget_s is None else retry_budget_s
         self._sleep = sleep
@@ -201,13 +203,14 @@ class WorkerApi:
 
     def _request(self, method: str, tail: str, *, json: Any = None, params: dict | None = None,
                  bearer: str | None = None, budget_s: float | None = None,
-                 conflict_reasons: tuple[str, ...] = ()) -> httpx.Response:
+                 conflict_reasons: tuple[str, ...] = (),
+                 extra_headers: dict[str, str] | None = None) -> httpx.Response:
         budget = self.retry_budget_s if budget_s is None else budget_s
         with self._calls_lock:
             call_no = next(self._calls)
         request_id = f"{self.build_id}.{self._run_id}.{call_no}"   # L6: logged on both sides
         headers = {"Authorization": f"Bearer {bearer if bearer is not None else self._token}",
-                   "X-Request-Id": request_id}
+                   "X-Request-Id": request_id, **(extra_headers or {})}
         deadline = time.monotonic() + budget
         delay = BACKOFF_FIRST_S
         attempt = 0
@@ -253,8 +256,10 @@ class WorkerApi:
                           bearer=code)
         data = r.json()
         self._token = str(data["token"])
+        self._result_key = str(data.get("result_key") or "")
         cfg = data.get("config") or {}
         return Claim(token=self._token, build=WorkerBuild.from_dict(data["build"]),
+                     result_key=self._result_key,
                      claude_env={str(k): str(v) for k, v in (data.get("claude_env") or {}).items()},
                      config=ClaimConfig(answer_timeout_min=cfg.get("answer_timeout_min"),
                                         build_model=cfg.get("build_model"),
@@ -303,7 +308,8 @@ class WorkerApi:
         """Round 2 R3 (R3-F): hand the change session's ``RepoResult`` to the service. A 409 whose reason is
         ``work_not_saved`` ("The work wasn't saved yet.") raises ``ApiRejected`` with ``status == 409`` — the
         worker re-checkpoints and retries; any other 401/409 is ``ApiGone`` like everywhere else."""
-        self._request("POST", "repo-result", json={"result": result}, conflict_reasons=("work_not_saved",))
+        self._request("POST", "repo-result", json={"result": result}, conflict_reasons=("work_not_saved",),
+                      extra_headers={"X-Code0-Result-Key": self._result_key})
 
     def checkpoint(self, head: str, *, budget_s: float | None = None) -> None:
         """Phase 5 (H5/H2): ``builds/<id>/repo.bundle`` at ``head`` is in storage → the service sets

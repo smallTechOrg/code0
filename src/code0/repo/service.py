@@ -443,6 +443,25 @@ _SHOT_RE = re.compile(r"^builds/(?P<id>[^/]+)/shots/(?P<side>before|after)-(?P<n
 _HEAD_FULL_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
+def result_key(build_id: str, bridge_token_hash: str | None) -> str:
+    """The per-claim ``repo-result`` key: ``HMAC(session secret, build id + this claim's bridge-token hash)``.
+    The service hands it to the worker process in the claim (memory only: never in ``.code0/mcp.json``, never in
+    the session's or the tests' env), so the bridge token the session can read is not enough to post a result.
+    Nothing is stored; a new claim (a new token) is a new key, a retired token's key never matches."""
+    import hashlib
+    import hmac
+
+    secret = get_settings().session_secret.get_secret_value().encode()
+    return hmac.new(secret, f"repo-result:{build_id}:{bridge_token_hash or ''}".encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def result_key_ok(build: Build, supplied: str | None) -> bool:
+    import hmac
+
+    return hmac.compare_digest(supplied or "-", result_key(build.id, build.bridge_token_hash))
+
+
 def _checkpoint_head(build_id: str) -> str | None:
     """The head of the build's last checkpoint (``state.json`` is written with each ``repo.bundle`` upload,
     just before the worker registers it with ``POST …/checkpoint``); None without a bundle or state."""
@@ -486,14 +505,16 @@ def _clean_shots(build_id: str, shots: Any) -> tuple[list[dict[str, str]], bool]
     return out, dropped
 
 
-def record_result(session: Session, build: Build, payload: Any) -> None:
+def record_result(session: Session, build: Build, payload: Any) -> bool:
     """``POST …/repo-result`` (spec/api.md): store the change session's ``RepoResult`` and move the build
     ``running``/``waiting → publishing`` (token retired, slot freed, pending cards cancelled); the first
     publish is due at once. ``build`` is locked by the caller and holds its slot.
 
     409 unless the build is a ``repo_change`` whose ``next_session`` is ``change``; 409 ``work_not_saved``
     "The work wasn't saved yet." when ``head_sha`` is not the head of the last checkpoint (the worker
-    re-uploads and retries); 422 ``validation`` when the result does not validate."""
+    re-uploads and retries); 422 ``validation`` when the result does not validate. A build with
+    ``cancel_requested`` is cancelled here and never published: returns ``False`` (the caller commits, then
+    answers 409 ``cancelled``); otherwise ``True``."""
     from pydantic import ValidationError
 
     from code0 import questions
@@ -504,6 +525,10 @@ def record_result(session: Session, build: Build, payload: Any) -> None:
     if rc.next_session != "change":
         raise AppError("conflict", "This build is not waiting for a result.",
                        detail={"reason": "not_change_session", "status": build.status})
+    if build.cancel_requested:     # a cancel that lost the race to this post: cancelled, never published
+        lifecycle.finish(session, build, BuildStatus.cancelled,
+                         by_name=lifecycle.cancel_requested_by(session, build.id))
+        return False
     raw = payload.get("result") if isinstance(payload, dict) else None
     if not isinstance(raw, dict):
         raise AppError("validation", "Send {result: RepoResult}.")
@@ -536,3 +561,4 @@ def record_result(session: Session, build: Build, payload: Any) -> None:
     if not lifecycle.transition(session, build, BuildStatus.publishing):
         raise AppError("conflict", "This build is not running.", detail={"status": build.status})
     log.info("repo_result_stored", extra={"build_id": build.id, "tests": t.status, "shots": len(shots)})
+    return True

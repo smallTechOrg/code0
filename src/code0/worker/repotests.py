@@ -20,7 +20,7 @@ import json
 import os
 import re
 import subprocess
-import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -178,6 +178,7 @@ NOT_FOUND_NOTE = "The tests couldn't start: command not found on the build machi
 NOT_EXECUTABLE_NOTE = "The tests couldn't start: the command isn't executable on the build machine."
 TAIL_LINES = 60
 TAIL_CHARS = 8000
+OUTPUT_CAP_BYTES = 5 * 1024 * 1024    # only the last ~5 MB of a run's output is kept in memory
 _READ_TAIL_BYTES = 400_000
 _DROPPED_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_API_KEY", "GH_TOKEN", "GH_ENTERPRISE_TOKEN")
 _DROPPED_PREFIXES = ("CODE0_", "ANTHROPIC_")
@@ -276,6 +277,20 @@ def _group_kill(proc: subprocess.Popen) -> None:
     _kill_group(proc)
 
 
+def _drain(stream, buf: bytearray) -> None:
+    """Read a run's output to the end, keeping only the last ``OUTPUT_CAP_BYTES`` (the head is dropped)."""
+    try:
+        while True:
+            chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
+            if not chunk:
+                return
+            buf += chunk
+            if len(buf) > 2 * OUTPUT_CAP_BYTES:
+                del buf[:len(buf) - OUTPUT_CAP_BYTES]
+    except (OSError, ValueError):
+        return
+
+
 def run_tests(ws: Path, command: str, *, env: Mapping[str, str] | None = None,
               timeout_s: float | None = None, should_stop: Callable[[], bool] | None = None) -> TestRun:
     """Run ``command`` (``bash -lc``) in ``ws`` and describe what happened (module doc). Never raises.
@@ -283,16 +298,19 @@ def run_tests(ws: Path, command: str, *, env: Mapping[str, str] | None = None,
     ws = Path(ws)
     limit = TEST_TIMEOUT_S if timeout_s is None else timeout_s
     started = time.monotonic()
-    out_file = tempfile.TemporaryFile()
+    buf = bytearray()
+    reader: threading.Thread | None = None
     proc: subprocess.Popen | None = None
     timed_out = stopped = False
     try:
         try:
             proc = subprocess.Popen(["bash", "-lc", command], cwd=ws, env=sanitized_env(env),
-                                    stdin=subprocess.DEVNULL, stdout=out_file, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     start_new_session=True)
         except OSError as e:
             return TestRun(command=command, status="not_run", note=f"The tests couldn't start: {e.strerror or e}.")
+        reader = threading.Thread(target=_drain, args=(proc.stdout, buf), daemon=True)
+        reader.start()
         deadline = started + limit
         try:
             while True:
@@ -310,11 +328,11 @@ def run_tests(ws: Path, command: str, *, env: Mapping[str, str] | None = None,
         finally:
             _group_kill(proc)       # also anything the tests left running
         duration = round(time.monotonic() - started, 1)
-        size = out_file.seek(0, os.SEEK_END)
-        out_file.seek(max(0, size - _READ_TAIL_BYTES))
-        text = out_file.read().decode("utf-8", "replace")
+        reader.join(timeout=5)
+        text = bytes(buf[-_READ_TAIL_BYTES:]).decode("utf-8", "replace")
     finally:
-        out_file.close()
+        if proc is not None and proc.stdout is not None:
+            proc.stdout.close()
     code = proc.returncode if proc is not None and not (timed_out or stopped) else None
     tail = tail_of(text)
     counts = parse_counts(text)
@@ -325,8 +343,8 @@ def run_tests(ws: Path, command: str, *, env: Mapping[str, str] | None = None,
         return TestRun(status="not_run", note=TIMEOUT_NOTE, **base)
     if code == 0:
         return TestRun(status="passed", **base)
-    if code in (126, 127) or "command not found" in text:
-        note = NOT_EXECUTABLE_NOTE if code == 126 and "command not found" not in text else NOT_FOUND_NOTE
+    if code in (126, 127) or "command not found" in tail:
+        note = NOT_EXECUTABLE_NOTE if code == 126 and "command not found" not in tail else NOT_FOUND_NOTE
         return TestRun(status="not_run", note=note, **base)
     return TestRun(status="failed", **base)
 

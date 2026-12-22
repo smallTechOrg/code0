@@ -893,6 +893,11 @@ metadata server — can reach only **its own build**.
   (to project viewers, not to other tenants' sessions) until the worker redeems it, which it does within
   seconds of starting. It cannot reach the database, other builds' objects, the session secret, the Zer0
   client secret, the GitHub token, the MCP token or other tenants' Claude logins.
+  **Round 2 R3-F:** the bridge token alone cannot post a repo change's result. `POST …/repo-result` also needs
+  the per-claim result key (`X-Code0-Result-Key` = `HMAC(session secret, build id + the claim's bridge-token
+  hash)`, `repo.service.result_key`; nothing stored) which the service hands only to the worker process in the
+  claim — never in `.code0/mcp.json`, never in the session's or the tests' environment. A session or the
+  repo's test code can therefore not forge `tests.status = passed`; a wrong or missing key is a 401.
 
 ### Tenant Claude logins (`tenants/`, `claude/credentials.py`, Phase 4, slice 4C)
 

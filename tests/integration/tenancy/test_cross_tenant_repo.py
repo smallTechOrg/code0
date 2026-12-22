@@ -130,8 +130,15 @@ async def test_repo_result_refuses_another_builds_token(repo_world, client, snap
     assert (await client.post(f"/internal/builds/{w.A.planning.id}/repo-result", json=body)).status_code == 401
     assert _rc(w.A.planning.id) == before_rc and snap(w.A.planning.id) == before_b
     # a build's own token reaches the route — and a plan session's token is refused there (next_session plan)
+    from code0.builds import queue
+    from code0.repo import service as repo_service
+
+    key = repo_service.result_key(w.B.planning.id, queue.hash_token(w.B.planning_token))
+    assert (await client.post(f"/internal/builds/{w.B.planning.id}/repo-result", json=body,
+                              headers={"Authorization": f"Bearer {w.B.planning_token}"})).status_code == 401
     r = await client.post(f"/internal/builds/{w.B.planning.id}/repo-result", json=body,
-                          headers={"Authorization": f"Bearer {w.B.planning_token}"})
+                          headers={"Authorization": f"Bearer {w.B.planning_token}",
+                                   "X-Code0-Result-Key": key})
     assert r.status_code == 409 and r.json()["error"]["detail"]["reason"] == "not_change_session"
     assert _rc(w.A.planning.id) == before_rc
 

@@ -112,3 +112,17 @@ def test_the_tail_is_bounded_and_redacted(tmp_path):
     assert "https://example.com/x" in run.tail
     big = run_tests(tmp_path, "python3 -c \"print('x' * 20000)\"; exit 1")
     assert len(big.tail) <= 8000 and big.status == "failed"
+
+
+def test_command_not_found_early_in_the_output_of_a_normal_failure_is_still_failed(tmp_path):
+    run = run_tests(tmp_path, "echo 'bash: foo: command not found'; for i in $(seq 1 100); do echo l$i; done; exit 1")
+    assert run.status == "failed" and run.exit_code == 1
+    late = run_tests(tmp_path, "echo 'bash: foo: command not found'; exit 1")
+    assert late.status == "not_run" and "command not found" in late.note
+
+
+def test_a_huge_output_is_capped_and_the_tail_survives(tmp_path, monkeypatch):
+    monkeypatch.setattr(repotests, "OUTPUT_CAP_BYTES", 100_000)
+    run = run_tests(tmp_path, "python3 -c \"import sys; sys.stdout.write('x' * 3_000_000 + '\\nRan 3 tests in 1s\\nOK\\n')\"")
+    assert run.status == "passed" and (run.passed, run.failed) == (3, 0)
+    assert run.tail.splitlines()[-1] == "OK"

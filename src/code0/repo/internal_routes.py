@@ -27,6 +27,7 @@ log = get_logger("code0.repo.internal")
 router = APIRouter(prefix="/internal")
 
 PLAN_BODY_MAX = 1024 * 1024      # 1 MiB
+RESULT_KEY_HEADER = "X-Code0-Result-Key"
 RESULT_BODY_MAX = 256 * 1024     # a RepoResult is a few KB (summary ≤ 1500, tail ≤ 8000, ≤ 5 shot pairs)
 
 
@@ -60,7 +61,10 @@ def _repo_plan(build_id: str, request: Request, payload: Any):
 @router.post("/builds/{build_id}/repo-result")
 async def repo_result(build_id: str, request: Request):
     payload = await _body(request, RESULT_BODY_MAX)
-    return await run_in_threadpool(_repo_result, build_id, request, payload)
+    published = await run_in_threadpool(_repo_result, build_id, request, payload)
+    if not published:     # committed as cancelled; the worker treats the 409 as "the build ended"
+        raise AppError("conflict", "This build was cancelled.", detail={"reason": "cancelled"})
+    return {}
 
 
 def _repo_result(build_id: str, request: Request, payload: Any):
@@ -68,8 +72,9 @@ def _repo_result(build_id: str, request: Request, payload: Any):
         build = _worker_auth(s, request, build_id, slot_only=True)
         if build.kind != "repo_change":
             raise AppError("conflict", "This build is not a repo change.", detail={"status": build.status})
-        service.record_result(s, build, payload)
-        return {}
+        if not service.result_key_ok(build, request.headers.get(RESULT_KEY_HEADER)):
+            raise AppError("unauthenticated", "Invalid result key.")
+        return service.record_result(s, build, payload)
 
 
 def start(app: FastAPI) -> None:

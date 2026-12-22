@@ -642,6 +642,23 @@ def _shots(w: BuildWorker, plan: RepoPlan | None, base_sha: str) -> tuple[list[S
     return shots, note
 
 
+def _fix_rounds_from_state(w: BuildWorker) -> int:
+    """Fix rounds already used before an interruption / usage-limit park (``state.json``), so a resume does
+    not grant two more."""
+    state = checkpoint.read_state(w.storage, w.build_id)
+    try:
+        return max(0, min(MAX_FIX_ROUNDS, int((state or {}).get("fix_rounds") or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _carry_fix_rounds(w: BuildWorker, current) -> None:
+    """Every ``state.json`` this worker writes carries ``fix_rounds`` (``current()`` is read at capture time)."""
+    state, captured = w._state, w._captured_state
+    w._state = lambda: {**state(), "fix_rounds": current()}
+    w._captured_state = lambda: {**captured(), "fix_rounds": current()}
+
+
 def _post_result(w: BuildWorker, result: RepoResult) -> None:
     """``POST …/repo-result``; "The work wasn't saved yet." (409) → checkpoint again (forced) and retry."""
     attempt = 0
@@ -672,10 +689,12 @@ def run_change(w: BuildWorker) -> str:
             plan = None
     command = rc.get("test_command") or None
     prompt, kind, resume_id, fresh = _start_change(w, rc)
+    rounds = 0
+    _carry_fix_rounds(w, lambda: rounds)
     w.checkpointer = Checkpointer(w.ws, w.build_id, w.storage, w._state, on_bundle=w._register_checkpoint)
     fresh_fallback = resume_id is not None
     transient = 0
-    rounds = 0
+    rounds = _fix_rounds_from_state(w)         # the lambda above reads this same variable
     summary_text: str | None = None
 
     while True:
