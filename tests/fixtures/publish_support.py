@@ -59,6 +59,15 @@ def craft_code0_path(work: Path, build_id: str) -> None:
     git(work, "commit", "-qm", "commit .code0")
 
 
+def craft_symlink(work: Path, build_id: str) -> None:
+    """``.github/hooks`` as a symbolic link (outside ``workflows/``, so only the symlink rule catches it)."""
+    default_craft(work, build_id)
+    (work / ".github").mkdir()
+    os.symlink("../greet", work / ".github" / "hooks")
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "add a symlink under .github")
+
+
 def craft_big_file(work: Path, build_id: str) -> None:
     default_craft(work, build_id)
     with open(work / "big.bin", "wb") as f:

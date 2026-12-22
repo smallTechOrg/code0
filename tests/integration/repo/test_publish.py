@@ -97,6 +97,7 @@ def test_failing_tests_open_a_draft(pub, gh, rt):
     (S.craft_unrelated, publish.NOT_BASED),
     (S.craft_big_file, publish.TOO_BIG),
     (S.craft_code0_path, publish.NO_CODE0_PATHS),
+    (S.craft_symlink, publish.NO_SYMLINKS),
 ])
 def test_refusals_happen_before_any_push(pub, gh, craft, sentence):
     b, _, _ = pub(craft=craft)
@@ -340,3 +341,22 @@ async def test_a_second_click_while_publishing_returns_the_current_state(client,
     finally:
         publish._unlock(lock, b.id)
     assert r.status_code == 200 and r.json()["status"] == "publishing" and gh.pushes == []
+
+
+def test_a_cancel_after_the_pr_opened_still_records_the_pr(pub, gh, monkeypatch, rt):
+    real = publish._open_pull_request
+
+    def then_cancel(*a, **kw):
+        pr = real(*a, **kw)
+        with session_scope() as s:
+            lifecycle.request_cancel(s, lifecycle.lock_build(s, a[1].build_id), "Ana")
+        return pr
+
+    monkeypatch.setattr(publish, "_open_pull_request", then_cancel)
+    b, head, _ = pub()
+    assert publish.run_once(b.id).status == "cancelled"
+    build, rc = _rows(b.id)
+    assert build.status == "cancelled" and (rc.pr_number, rc.pushed_sha, rc.pr_draft) == (1, head, False)
+    assert rc.pr_url.endswith("/pull/1")
+    assert ("note", "Pull request #1 was opened before the cancel landed — close it on GitHub if unwanted.") \
+        in rt.kinds(b.id)

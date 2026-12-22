@@ -85,6 +85,7 @@ ZEROS = "0" * 40
 
 NOTHING = "Nothing to publish."
 NO_WORKFLOWS = "code0 changed the repo's CI workflow files, which it never pushes."
+NO_SYMLINKS = "code0 changed a symbolic link at or under .github or .code0, which it never pushes."
 NO_CODE0_PATHS = "code0 changed files under .code0/, which it never pushes."
 NOT_BASED = "The work isn't based on the repository's branch the plan was written for."
 UNCHANGED = "The change contains no new commits."
@@ -367,7 +368,11 @@ def _check_bundle(snap: _Snap, work: Path, deadline: float) -> tuple[Path, list[
     raw = _git(["git", "diff", "--raw", "-z", "--no-renames", "--no-abbrev", base, head], repo, env, deadline)
     if raw.returncode != 0:
         raise _Refused(UNREADABLE)
-    changes, blobs = _parse_raw(raw.stdout)
+    changes, blobs, symlinks = _parse_raw(raw.stdout)
+    for path in symlinks:
+        low = path.lower()
+        if low in (".github", ".code0") or low.startswith((".github/", ".code0/")):
+            raise _Refused(NO_SYMLINKS)
     for _, path in changes:
         low = path.lower()
         if low == ".github/workflows" or low.startswith(".github/workflows/"):
@@ -379,11 +384,13 @@ def _check_bundle(snap: _Snap, work: Path, deadline: float) -> tuple[Path, list[
     return repo, changes
 
 
-def _parse_raw(text: str) -> tuple[list[tuple[str, str]], list[str]]:
-    """``git diff --raw -z`` → ``([(status letter, path)], [new blob shas of added/changed regular files])``."""
+def _parse_raw(text: str) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+    """``git diff --raw -z`` → ``([(status letter, path)], [new blob shas of added/changed regular files],
+    [paths that became symlinks (mode 120000)])``."""
     parts = text.split("\0")
     changes: list[tuple[str, str]] = []
     blobs: list[str] = []
+    symlinks: list[str] = []
     i = 0
     while i < len(parts) - 1:
         meta = _RAW_RE.match(parts[i])
@@ -393,10 +400,12 @@ def _parse_raw(text: str) -> tuple[list[tuple[str, str]], list[str]]:
         path = parts[i + 1] if i + 1 < len(parts) else ""
         changes.append((meta.group(5), path))
         new_mode, new_sha = meta.group(2), meta.group(4)
+        if new_mode == "120000":
+            symlinks.append(path)
         if new_sha != ZEROS and new_mode != "160000":      # not a deletion, not a submodule
             blobs.append(new_sha)
         i += 2
-    return changes, blobs
+    return changes, blobs, symlinks
 
 
 def _blob_sizes(repo: Path, env: dict[str, str], shas: list[str], deadline: float) -> list[int]:
@@ -578,7 +587,20 @@ def _finish(snap: _Snap, pr) -> PublishOutcome:
     with session_scope() as s:
         build = lifecycle.lock_build(s, snap.build_id)
         rc = s.get(RepoChange, snap.build_id)
-        if build is None or rc is None or build.status != BuildStatus.publishing or build.cancel_requested:
+        if build is None or rc is None:
+            return PublishOutcome("cancelled", CANCELLED)
+        if build.status != BuildStatus.publishing or build.cancel_requested:
+            # the cancel landed after the pull request was opened: record it (the person must be able to find
+            # and close it), never publish further
+            rc.pushed_sha = snap.head_sha
+            rc.pr_number, rc.pr_url, rc.pr_draft = int(pr.number), str(pr.html_url), bool(pr.draft)
+            rc.next_publish_at = None
+            if build.status == BuildStatus.publishing:
+                lifecycle.finish(s, build, BuildStatus.cancelled,
+                                 by_name=lifecycle.cancel_requested_by(s, build.id))
+            events.append(s, build.id, EventKind.note,
+                          f"Pull request #{pr.number} was opened before the cancel landed — close it on GitHub "
+                          "if unwanted.", {"url": rc.pr_url, "number": rc.pr_number})
             log.info("publish_cancelled", extra={"build_id": snap.build_id, "phase": "after_pr"})
             return PublishOutcome("cancelled", CANCELLED)
         now = utcnow()

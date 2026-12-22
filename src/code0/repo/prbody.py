@@ -40,11 +40,22 @@ _NAME_STATUS = {"A": "added", "M": "modified", "D": "deleted", "T": "type change
                 "C": "copied"}
 
 
+_MD_PUNCT = re.compile(r"([\\\[\]()#*_|`])")
+_LEADING = re.compile(r"(?m)^([ \t]*)([-+>])")
+_HASH_REF = re.compile(r"\\#(?=\d)")
+
+
 def escape(text: Any) -> str:
-    """Untrusted text as plain text in Markdown: control characters dropped, ``<`` / ``>`` escaped, no
-    ``@mention``."""
+    """Untrusted text as plain text in Markdown (never markup): control characters dropped; ``&`` first, then
+    ``<`` / ``>`` → entities; Markdown punctuation ``\\ [ ] ( ) # * _ |`` and backticks backslash-escaped; a line's
+    leading ``-`` / ``+`` / ``>`` escaped; ``#123`` / ``owner/repo#123`` cross-references broken with a
+    zero-width space; ``@name`` gets one after the ``@`` (no mention)."""
     text = _CONTROL.sub("", str(text or "")).replace("\r\n", "\n").replace("\r", "\n")
-    return _MENTION.sub("@" + ZWSP, text.replace("<", "&lt;").replace(">", "&gt;"))
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = _MD_PUNCT.sub(r"\\\1", text)
+    text = _HASH_REF.sub("\\#" + ZWSP, text)
+    text = _LEADING.sub(r"\1\\\2", text)
+    return _MENTION.sub("@" + ZWSP, text)
 
 
 def _line(text: Any, limit: int = 300) -> str:
@@ -196,7 +207,7 @@ def _build(change: RepoChange, build: Build, *, requester: str, approver: str | 
     plan = change.plan if isinstance(change.plan, dict) else {}
     result = change.result if isinstance(change.result, dict) else {}
     summary = result.get("summary") or plan.get("summary") or build.title or ""
-    out = ["## Summary", "", escape(summary).strip() or "(no summary)", "",
+    out = ["## Summary", "", quote(summary), "",
            f"Requested by {_line(requester, 100)} in code0 ({_line(team, 60)}):", "", quote(change.request), ""]
     if approver:
         out.append(f"Plan approved by {_line(approver, 100)} on {_date(change.approved_at)}.")

@@ -2499,23 +2499,29 @@ Page | Before | After with `![before](<CODE0_PUBLIC_URL>/shots/<id>/<key>/before
 checks the repo's deployments and statuses for 30 minutes.", or after the watch "This repo's CI didn't report
 a preview deploy."); **CI** ("3 checks: 2 passed, 1 pending · updated 14:32 UTC"); footer "Opened by code0 for
 <team>. code0 never merges — review and merge it yourself." and `<!-- code0:change:<build id> -->`.
-Untrusted text (request, plan, summary, risks, test tail, file paths) is escaped: `<`/`>` → `&lt;`/`&gt;`,
-`@name` → `@​name` (no mentions), and code tails go in a fence longer than any backtick run inside them.
+Untrusted prose (request, plan, summary, risks, notes, page labels) is plain text, never markup: `&` is escaped
+first, then `<`/`>` → `&lt;`/`&gt;`; Markdown punctuation `\ [ ] ( ) # * _ |` and backticks are backslash-escaped (so a `|`
+in a table cell cannot break the table), a line's leading `-`/`+`/`>` is escaped, `#123` and `owner/repo#123`
+cross-references are broken with a zero-width space after the `#`, `@name` → `@​name` (no mentions). The summary is
+rendered as a blockquote, like the request. Paths and commands go in code spans, and the test tail in a fence, each
+longer than any backtick run inside them. A screenshot's path is only ever such text, and only paths of the approved
+plan's pages are kept.
 Total ≤ 60 000 chars (GitHub's limit is 65 536): the test tail is cut first, then the changes list.
 
 ### CI and preview watcher (`repo/watch.py`, R3-G)
 
 `sweep(budget_s)` (tick, after the outbox; locally every 30 s): changes with `watch_until > now` and
-`next_watch_at ≤ now`, oldest first. Per change: borrow `github:read` for `acting_user_id` (failure → stop:
+`next_watch_at ≤ now`, oldest first. Per change: borrow `github:code.write` for `acting_user_id` (the only scope with `deployments: read`, and the same
+token serves the body PATCH) (failure → stop:
 `watch_until = now`, `watch_note` "code0 stopped checking CI: GitHub access ran out."); read `GET
 /repos/{full}/commits/{sha}/check-runs`, `GET …/commits/{sha}/status`, `GET /repos/{full}/deployments?sha=
 {sha}` and, for the newest deployments (≤ 5), `GET …/deployments/{id}/statuses`. **Preview rule:** the
 newest deployment whose `environment` does not match `(?i)prod` and that is not `production_environment`,
 with a `success` status → its `environment_url`, else its `target_url`; else a commit status whose `context`
 matches `(?i)(preview|deploy|vercel|netlify|render|staging|pages)` and `state == "success"` → `target_url`;
-only `https://` URLs count. When `ci` or `preview_url` changed: borrow `github:code.write`, re-render the body,
-`PATCH /repos/{full}/pulls/{n}` (body only). `next_watch_at = now + 60 s`. At `watch_until` one last body
-update. The watcher never touches the PR's draft state, title, branch or merge.
+only `https://` URLs count. When `ci` or `preview_url` changed: re-render the body,
+`PATCH /repos/{full}/pulls/{n}` (body only). `next_watch_at = now + 60 s`. The last run (the one whose next try would fall at or after `watch_until`) also settles the body; after it
+there are no more GitHub calls. The watcher never touches the PR's draft state, title, branch or merge.
 
 ### Screenshots and the mock: where they live and how they are linked (R3-E/F/G)
 

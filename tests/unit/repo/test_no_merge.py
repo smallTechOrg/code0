@@ -65,10 +65,35 @@ def test_the_github_client_has_no_merge_delete_or_protect_method():
     bad = sorted(n for n in names if any(w in n.lower() for w in BAD_METHOD_WORDS))
     assert not bad, bad
     # the only write methods are the ones the feature needs
-    writers = {"create_repo", "create_pull_request", "update_pull_request"}
-    assert writers <= names
+    writers = {n for n in names if n.startswith(("create_", "update_", "set_", "put_", "post_", "patch_"))}
+    assert writers == {"create_repo", "create_pull_request", "update_pull_request"}
 
 
 def test_update_pull_request_sends_only_the_body():
     source = inspect.getsource(HttpGitHubClient.update_pull_request)
     assert 'json={"body": body}' in source and "state" not in source.split('json=')[1].split(")")[0]
+
+
+def test_the_client_uses_only_the_http_verbs_it_needs():
+    source = (SRC / "export" / "github.py").read_text()
+    assert '"DELETE"' not in source and '"PUT"' not in source
+    verbs = re.findall(r'_request\(\s*"([A-Z]+)"\s*,\s*([^\n]*)', source)
+    assert {v for v, _ in verbs} == {"GET", "POST", "PATCH"}
+    assert all("/pulls/" in target for verb, target in verbs if verb == "PATCH")
+    assert {t for v, t in verbs if v == "POST"} and all(
+        ("/orgs/" in t or "/pulls" in t) for v, t in verbs if v == "POST")
+
+
+def test_no_forced_refspec_outside_the_local_bundle_fetches():
+    allowed = {"worker/checkpoint.py", "worker/iterate.py", "worker/repo.py"}      # `git fetch <local bundle>`
+    hits = []
+    for path, text in _sources():
+        rel = str(path.relative_to(SRC))
+        for n, line in enumerate(text.splitlines(), start=1):
+            if re.search(r"""["']\+(refs/\S*|\*:\S*|[A-Za-z][A-Za-z0-9_./-]*:\S+)["']""", line) and rel not in allowed:
+                hits.append(f"{rel}:{n} {line.strip()[:100]}")
+    assert not hits, hits
+    for rel in allowed:      # and there it is only ever a fetch from a local bundle, never a push
+        for line in (SRC / rel).read_text().splitlines():
+            if "+refs/heads/*" in line:
+                assert "fetch" in line and "push" not in line

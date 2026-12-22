@@ -1,6 +1,6 @@
 ## Summary
 
-Changed the heading.
+> Changed the heading.
 
 Requested by Ana in code0 (acme):
 

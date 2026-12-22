@@ -53,7 +53,7 @@ def test_golden_body_and_section_order():
 def test_untrusted_text_is_escaped():
     change, build = make(request="<script>x</script> @octocat", result={"summary": "<script>alert(1)</script> @octocat"})
     body = render(change, build)
-    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body and "<script>" not in body
+    assert "&lt;script&gt;alert\\(1\\)&lt;/script&gt;" in body and "<script>" not in body
     assert "@​octocat" in body and "@octocat" not in body
 
 
@@ -102,3 +102,26 @@ def test_preview_and_ci_lines():
 def test_no_tests_found_names_the_detection_rule():
     body = render(*make(result={"tests": {"status": "none"}}, detected_test={"command": None, "rule": "no test setup found"}))
     assert "**No tests found** — no test setup found" in body
+
+
+def test_markdown_in_the_summary_cannot_make_headings_bold_links_or_references():
+    summary = "## Tests\n**Passed**\n[x](https://evil.example) fixes #123 and acme/other#7 & `code` _it_\n- item\n> quote"
+    body = render(*make(result={"summary": summary}))
+    section = body.split("## Summary\n", 1)[1].split("\n## Changes", 1)[0]
+    assert all(ln.startswith(">") or not ln for ln in section.split("Requested by", 1)[0].splitlines())
+    assert "\n## Tests" not in section and "> \\#\\# Tests" in section        # no heading from the summary
+    assert "\\*\\*Passed\\*\\*" in section and "**Passed**" not in section.replace("\\*\\*Passed\\*\\*", "")
+    assert "\\[x\\]\\(https://evil.example\\)" in section and "[x](" not in section
+    assert "\\#\u200b123" in section and "other\\#\u200b7" in section and "#123" not in section
+    assert "&amp;" in section and "\\`code\\`" in section and "\\_it\\_" in section
+    assert "> \\- item" in section and "> \\&gt; quote" not in section
+    # the real headings are still exactly the seven
+    assert [ln for ln in body.splitlines() if ln.startswith("## ")] == [
+        "## Summary", "## Changes", "## Tests", "## Risks", "## Screenshots", "## Preview", "## CI"]
+
+
+def test_a_pipe_in_a_label_does_not_break_the_table():
+    plan = {**PLAN, "pages": [{"path": "/", "label": "Home | Start\nx"}]}
+    body = render(*make(plan=plan))
+    row = next(ln for ln in body.splitlines() if ln.startswith("| Home"))
+    assert "Home \\| Start" in row and row.count("|") - row.count("\\|") == 4
