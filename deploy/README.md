@@ -104,7 +104,9 @@ image as below. The schema stays (expand-only).
 
 ## Round 2 R4 — Zer0 MCP: repo changes, status and `ask_code` (PENDING-DEPLOY / PENDING-HUMAN)
 
-No `deploy.sh`, `cloudbuild.yaml`, `Dockerfile`, env, secret or IAM change for code0: a code question runs on the
+No `deploy.sh`, `cloudbuild.yaml`, env, secret or IAM change for code0, and the only `Dockerfile` change is the
+`libatomic1` apt package (commit 5310203: Playwright's bundled node needs it; Cloud Build failed at install-deps
+without it): a code question runs on the
 existing `code0-worker` job (`worker ask <id>`, a 900 s timeout set per execution), and `/health` shows
 `version: dev` until a later deploy sets `CODE0_VERSION`. In this order (spec/architecture.md → "R4 deploy plan"):
 

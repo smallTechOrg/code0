@@ -943,7 +943,7 @@ no checkpoint, no resume, no retry: a failed question is asked again by the pers
 2. Download the snapshot (≤ `CODE0_REPO_MAX_MB`, 300 s) into `{CODE0_DATA_DIR}/asks/<id>/tree.tar.gz` and
    **extract safely** (`extract_tree`) into `{CODE0_DATA_DIR}/asks/<id>/repo/`: only regular files and
    directories; a member that is a symlink, hard link, device or FIFO, an absolute path, or has a `..` part is
-   skipped; more than 50 000 members or 1 GiB extracted → `ExtractError` → answer `{failure_kind: "too_big"}`.
+   skipped, as is anything under a top-level `.claude/` or `.mcp.json` (the CLI must never see a repo's own config); more than 50 000 members or 1 GiB extracted → `ExtractError` → answer `{failure_kind: "too_big"}`.
 3. CLI (`cli.ask_argv`), prompt on stdin, `cwd` = the extracted repo, own process group, `cli.run_json` with
    `timeout = config.session_timeout_s` (420 s), call kind `ask`, env = `cli.child_env(tenant,
    credential_env=claim.claude_env)` (§4.2 scrub — no `CODE0_*`, no API keys, no code0 venv):
@@ -959,7 +959,9 @@ no checkpoint, no resume, no retry: a failed question is asked again by the pers
    `-p`), no `--plugin-dir`, no `--resume`. > **Assumed:** `--tools` takes a comma-separated list on the pinned
    CLI (the scaffold spike proved `--tools ""`); R4-D confirms the separator with `claude --help` and the argv
    test pins whichever form the CLI documents. `--disallowedTools` is the belt to `--tools`' braces.
-4. Result → answer: the text between the last `CODE0_ANSWER_BEGIN` and the following `CODE0_ANSWER_END`, else the
+4. Result → answer (an empty answer is stored by the service as "(empty answer)"; a raw question over 8000
+   characters is refused before any cleaning with "Ask the question in 5–2000 characters."):
+    the text between the last `CODE0_ANSWER_BEGIN` and the following `CODE0_ANSWER_END`, else the
    whole result text; `cited_files(answer, repo_dir)` = the backticked or bare tokens matching
    `[A-Za-z0-9_./-]+\.[A-Za-z0-9]+(:\d+)?` that name an existing regular file under the extracted repo, first 20,
    de-duplicated, with the line when given. Usage limit (§7 shapes 1–4) → `{failure_kind: "usage_limit",
@@ -1266,8 +1268,9 @@ login, no API key in the env. Fixtures: `tests/fixtures/streams/spike_ask_user.j
   deployments|create_repo), `tenant`, `build_id`, `repo`, `status`, `ms`; `event=repo_tests`: `build_id`,
   `command` (redacted), `status`, `exit_code`, `duration_s`; `event=publish`: `build_id`, `outcome`,
   `pr_number`, `draft`, `ms`. Never a token, a PR body or test output in logs (the tail lives in `repo_changes`).
-- (Round 2 R4) `event=ask`: `ask_id`, `tenant`, `repo`, `outcome` (`started`|`answered`|`failed`|`refused`),
-  `failure_kind`, `reused_snapshot` (bool), `wait_s`, `ms` — never the question or the answer;
+- (Round 2 R4) split events, never the question or the answer: `event=ask_started` (`ask_id`, `tenant`, `repo`,
+  `user_id`, `reused` — the snapshot was reused), `event=ask_claimed` (`ask_id`, `execution`, `claude_env` names
+  only), `event=ask_failed` (`ask_id`, `failure_kind`), `event=ask_answered` (`ask_id`, `chars`, `files`);
   `event=zer0_exchange` gains `source` (`id_token`|`identity`) on delegation exchanges; `event=auth` lines for MCP
   calls gain `ask_id` / `build_id` when one was created or acted on.
 

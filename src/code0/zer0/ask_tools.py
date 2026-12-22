@@ -22,7 +22,7 @@ from sqlalchemy import select
 
 from code0.asks import service
 from code0.db.engine import session_scope
-from code0.db.models import AskStatus, CodeAsk, Role, User
+from code0.db.models import AskStatus, CodeAsk, Role, User, utcnow
 from code0.errors import AppError
 from code0.github.exchange import GitHubAccessError
 from code0.logging import get_logger
@@ -93,6 +93,7 @@ def status_of_question(settings, who: ident.Zer0Identity, ask_id: str) -> tuple[
 def _start(who: ident.Zer0Identity, raw_identity: str | None, repo: str, question: str) -> str:
     with session_scope() as s:
         service.precheck(s, who.tenant)           # no Claude login / pool at its limit: before any Zer0 exchange
+        service._check_limits(s, who.tenant, utcnow())   # a busy team: before any Zer0 exchange too (re-checked at insert)
         user = repo_tools.github_person(s, who, raw_identity)
         s.commit()                    # the delegation outlives a refused or failed start
         ask = service.start_ask(s, user, repo, question)

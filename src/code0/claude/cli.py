@@ -338,8 +338,9 @@ def _close_pipes(*pipes: tuple[Any, threading.Thread | None]) -> None:
 def _log_call(kind: str, *, build_id: str | None, model: str | None, duration_ms: int,
               num_turns: int | None, is_error: bool, failure_kind: str | None,
               total_cost_usd: float | None) -> None:
+    id_field = "ask_id" if kind == "ask" else "build_id"
     log.info("claude_call", extra={
-        "kind": kind, "build_id": build_id, "model": model, "duration_ms": duration_ms,
+        "kind": kind, id_field: build_id, "model": model, "duration_ms": duration_ms,
         "num_turns": num_turns, "is_error": is_error, "failure_kind": failure_kind,
         "total_cost_usd": total_cost_usd,
     })

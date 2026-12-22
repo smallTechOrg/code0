@@ -303,6 +303,7 @@ async def test_a_third_unanswered_question_of_the_team_is_refused(zer0, github_w
         _seed_ask(user, "running")
     await _refused(zer0, w, {"repo": ACME_REPO, "question": QUESTION}, BUSY)
     assert len(asks()) == 2 and _clones(w) == []
+    assert w.exchange.requests == []          # a busy team never triggers a Zer0 exchange
 
 
 async def test_a_team_with_no_open_questions_but_four_in_this_process_is_refused(zer0, github_world, make_user):

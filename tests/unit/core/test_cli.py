@@ -533,3 +533,16 @@ def test_mcp_config_bridge_cannot_be_shadowed_by_workspace_package(tmp_path):
     real = subprocess.run(argv, cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, timeout=30)
     assert "SHADOWED" not in real.stdout
+
+
+def test_claude_call_log_uses_ask_id_for_kind_ask(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    cli._log_call("ask", build_id="ask_1", model=None, duration_ms=1, num_turns=1, is_error=False,
+                  failure_kind=None, total_cost_usd=None)
+    cli._log_call("build", build_id="b_1", model=None, duration_ms=1, num_turns=1, is_error=False,
+                  failure_kind=None, total_cost_usd=None)
+    ask, build = [r.__dict__ for r in caplog.records if r.getMessage() == "claude_call"]
+    assert ask["ask_id"] == "ask_1" and "build_id" not in ask
+    assert build["build_id"] == "b_1" and "ask_id" not in build

@@ -2786,11 +2786,12 @@ build kinds (R3's `kind = 'mvp'` filter on MCP is removed).
   pool's FIFO queue; a 30-second question would wait behind a 3-hour build. A question holds no slot; the
   open-question limits bound what it can take from the shared Pro quota.
 
-**Answer hygiene** (`asks.service.record_answer` / `redact`, service side): replace with `[redacted]` every
-occurrence of (a) each value in `PoolCredentialProvider.env_for_pool(ask.claude_pool)` of length ≥ 16, (b)
+**Answer hygiene** (`asks.service.record_answer` / `redact`, service side): first strip control characters (tabs →
+4 spaces, `\r\n` and `\r` → `\n`, every other control character except newlines removed), then replace with
+`[redacted]` every occurrence of (a) each value in `PoolCredentialProvider.env_for_pool(ask.claude_pool)` of length ≥ 16, (b)
 `sk-ant-[A-Za-z0-9_-]{10,}`, `ghs_[A-Za-z0-9]{20,}`, `gh[pousr]_[A-Za-z0-9]{20,}`, `github_pat_[A-Za-z0-9_]{20,}`, `z0d_[A-Za-z0-9_-]{20,}`,
 `eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}` (JWTs), `-----BEGIN [A-Z ]*PRIVATE KEY-----`;
-then strip control characters except newlines and clip to 3000 chars. File paths: relative, no `..`/`\`/NUL,
+clip to 3000 chars. File paths: relative, no `..`/`\`/NUL,
 ≤ 300 chars, ≤ 20. The answer is stored and returned only after this.
 
 ### Isolation (R4)

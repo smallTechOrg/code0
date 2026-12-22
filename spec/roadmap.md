@@ -2514,7 +2514,8 @@ spec/ui.md → "Round 2 R4" (no new screen).
   through the fake Zer0 exchange (R3's precedent); "ask code0 in Slack about a sandbox repo" is the PENDING
   deployed check.
 - > **Assumed:** no `deploy/deploy.sh`, env, secret, IAM or code0 Terraform change; the image is unchanged
-  except code.
+  except code and one `deploy/Dockerfile` line, `libatomic1` in the apt install (commit 5310203: Playwright's
+  bundled node needs it; Cloud Build failed without it).
 
 **Build order (strictly sequential):** R4-A → R4-B → R4-C → R4-D → R4-E → R4 gate. R4-A is first so the two
 external PRs' CI runs while code0 is built; no code0 slice depends on them being merged (the fakes stand in).
@@ -2929,9 +2930,10 @@ by the signer with `linked: true`, tenant `acme` unless named):
 "acme-org/greeter", question: "What does GET /api/greet?name=Ada return, and which file implements it?"}`; if it
 returns `running`, poll `get_status` ≤ 10 min. Asserts: status `answered`; the answer contains `greet/app.py` and
 `Hello, Ada` (or `Hello, <name>`); `files` includes `greet/app.py` with a `/blob/<base_sha>/` URL; ≤ 3000
-chars; the probe's records contain no `*GITHUB*` / `GH_TOKEN` name and no `CODE0_*` name other than
-`CODE0_ASK_CLAIM`, `CODE0_STORAGE` and `CODE0_INTERNAL_URL`; the server log has one
-`event=claude_call` with `kind ask` and one `event=ask` with `outcome answered`; nothing was written to storage
+chars; the probe's records contain no `*GITHUB*` / `GH_TOKEN` name and no secret-bearing `CODE0_*` name (on
+Cloud Run the only `CODE0_*` names are `CODE0_ASK_CLAIM`, `CODE0_STORAGE` and `CODE0_INTERNAL_URL`); the server
+log has one `event=claude_call` with `kind ask` (field `ask_id`) and one `event=ask_answered` (after one
+`ask_started` and one `ask_claimed`); nothing was written to storage
 outside `asks/<id>/`.
 
 **Gate R4-E:** the R4 slice gate with `code0_r2p4_r4e_1_test` (skipped count 9), plus
@@ -2941,7 +2943,7 @@ outside `asks/<id>/`.
 1. **Migration round-trip** on a scratch DB: `createdb code0_r2p4_r4gate_1_mig && export CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_r4gate_1_mig?host=/tmp' && uv run alembic upgrade head && uv run alembic current | grep -q '0008_code_asks (head)' && uv run alembic downgrade -1 && uv run alembic upgrade head && unset CODE0_DATABASE_URL`.
 2. **Full pytest:** `createdb code0_r2p4_r4gate_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_r4gate_1_test?host=/tmp' uv run pytest -q` → 0 failed, 9 skipped, passed ≥ B + every test R4 added (incl. `tests/e2e/test_mcp_zer0.py` and the isolation suite).
 3. **Playwright:** `CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_r4gate_1_test?host=/tmp' CODE0_SHOTS_DIR=/Users/sai/workspace/code/.code0-reviews/round2-p4-shots uv run pytest tests/e2e/test_ui_fake.py tests/e2e/test_landing.py -q` → green, ≥ P.
-4. **Deploy dry run (unchanged by R4):** `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_r2p4_r4gate_plan.txt` → exit 0; `git diff c198843 -- deploy/deploy.sh deploy/cloudbuild.yaml deploy/Dockerfile` is empty.
+4. **Deploy dry run (unchanged by R4 apart from `libatomic1`):** `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_r2p4_r4gate_plan.txt` → exit 0; `git diff c198843 -- deploy/deploy.sh deploy/cloudbuild.yaml deploy/Dockerfile` shows only the `libatomic1` line in `deploy/Dockerfile` (commit 5310203).
 5. **ONE real-CLI e2e:** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_ask_code.py -q -s` → passes (a real `ask_code` answer about the fixture repo served by the fake GitHub through the fake Zer0 exchange; never real GitHub).
 6. **zer0 PR open** on `smallTechOrg/zer0` (branch `code0-mcp-agent-<YYYYMMDD-HHMM>`) with CI `test` and `site` green, and the `LiveCode0RoutingCheck` result (or its PENDING note) in the report; **infra PR open** on `smallTechOrg/infra` (branch `code0-zer0-agent-<YYYYMMDD-HHMM>`) with `tofu fmt -check` / `tofu validate` green and the plan (or CI's plan comment) meeting R4-A's check; both URLs in the gate report; neither merged.
 7. **Whole-tree drift audit** (qa-auditor) → CLEAN: R3 gate step 7's list, plus: no spec, doc or code comment says MCP read tools show `mvp` builds only, that a repo change's id is "No such build." over MCP, or that Zer0 registers code0 through `MCP_AGENTS` (history notes marked "until R4" / "R3" excepted); spec/architecture.md "Zer0 MCP (Round 2 R4)" = the code (`zer0/*.py`, `asks/*`, `worker/ask.py`, `ask_argv`, the redaction rule, the wait budget, the limits); spec/api.md's R4 tool schemas, sentences and internal routes = the code; spec/data.md's `0008` = the migration; spec/agent.md §4.12's prompt = `prompts/ask_code.md` verbatim and §11's R4 texts = `notify/messages.py`; the zer0 PR's diff = R4-A's list and its prompt text = spec/architecture.md's; the infra PR's HCL = "The infra PR (R4-A)"; README describes the R4 local setup.

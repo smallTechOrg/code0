@@ -276,7 +276,7 @@ person in their team."
 | `start_repo_change` (R4-B) | editor | `readOnlyHint: false` | `{repo: str ≤ 140, request: str (10–4000 after trimming and strip_user_tags; raw > 16 000 → the length sentence)}` | `{change_id, url, status: "queued", state: "planning", repo}` |
 | `approve_repo_change` (R4-B) | editor | `readOnlyHint: false` | `{change_id: str ≤ 64, plan_version: int ≥ 1}` | `{change_id, url, status: "queued", state: "working", approved_plan_version}` |
 | `publish_repo_change` (R4-B) | editor | `readOnlyHint: false` | `{change_id: str ≤ 64}` | `{change_id, url, status, state, pr: {number, url, draft}\|null, publish_error: str\|null}` |
-| `ask_code` (R4-D) | viewer | `readOnlyHint: true` | `{repo: str ≤ 140, question: str (5–2000 after trimming and strip_user_tags)}` | `{ask_id, repo, status: "answered"\|"queued"\|"running"\|"failed", answer: str\|null, files: [{path, line: int\|null, url}], base_sha, error: str\|null}` |
+| `ask_code` (R4-D) | viewer | `readOnlyHint: true` | `{repo: str ≤ 140, question: str (5–2000 after trimming and strip_user_tags; a raw question over 8000 characters is refused before any cleaning with "Ask the question in 5–2000 characters.")}` | `{ask_id, repo, status: "answered"\|"queued"\|"running"\|"failed", answer: str\|null, files: [{path, line: int\|null, url}], base_sha, error: str\|null}` |
 
 Tool descriptions (what Zer0's model reads — they decide routing; verbatim in `TOOL_SPECS`):
 - `list_builds`: "List this team's code0 builds and repo changes, newest first: id, kind, title, status, who
@@ -355,7 +355,7 @@ started (a runner error → the question `failed` and "code0 couldn't start read
 minute."). Then it waits until the question is answered or failed or **170 s** have passed since the call began
 (polling every 2 s): answered → "code0's answer about <repo>:" + the answer; failed → isError with the stored
 sentence; still open → not an error, status `queued`/`running`, sentence "code0 is still reading <repo>. Ask me
-again in a minute for the answer to <ask_id>." Each `files[].url` = `<repo_url>/blob/<base_sha>/<path>` (each path
+again in a minute for the answer to <ask_id>." An empty answer is stored as "(empty answer)". Each `files[].url` = `<repo_url>/blob/<base_sha>/<path>` (each path
 segment percent-encoded) + `#L<line>` when a line was cited.
 
 ## Internal — code questions (Round 2 R4, slice R4-D; called by `python -m code0.worker ask <id>`)
@@ -367,7 +367,7 @@ wrong one.
 | Method | Path | Auth | Behaviour |
 |---|---|---|---|
 | POST | `/internal/asks/{id}/claim` | `Authorization: Bearer <claim code>` (one-time, from `CODE0_ASK_CLAIM`, 15 min) | Body `{execution: "cloudrun:<name>"\|"local:<pid>"}`. Valid only while the ask is `queued`, the code unused and unexpired, and `runner_ref` unset or naming `execution`. Mints the ask token (SHA-256 stored), clears the claim, `queued → running`, `started_at = now` → 200 `{token, ask: {id, repo_full_name, base_branch, base_sha, question}, claude_env: {..}, config: {ask_model, ask_effort, max_turns: 40, session_timeout_s: 420, internal_url}, tree: {url, headers, expires_at}}` (`tree` = a GET grant for `asks/<id>/tree.tar.gz`, TTL 900 s; `claude_env` = `PoolCredentialProvider.env_for_pool(code_asks.claude_pool)`). Refused → 403 `forbidden` with no hint; a pool whose login is gone → the ask `failed` with the `auth` sentence, committed, then 403; a credential store that can't be read → 503 (the claim stays redeemable) |
-| POST | `/internal/asks/{id}/answer` | `Authorization: Bearer <ask token>` | Body `{answer: str ≤ 20 000, files: [{path: str ≤ 300, line: int\|null}] ≤ 20}` **or** `{failure_kind: "usage_limit"\|"auth"\|"timeout"\|"too_big"\|"crashed"\|"internal", resets_at?: ISO-8601}`. Only while `running` (else 409 `conflict`); wrong/missing token → 401. The service redacts (spec/architecture.md → "Answer hygiene"), clips the answer to 3000 chars, drops file paths that are absolute, contain `..`/`\`/NUL or are over 300 chars, stores the answer or the failure sentence (spec/agent.md §4.12), `→ answered` / `failed`, `finished_at = now`, retires the token → 200 `{}` |
+| POST | `/internal/asks/{id}/answer` | `Authorization: Bearer <ask token>` | Body `{answer: str ≤ 20 000, files: [{path: str ≤ 300, line: int\|null}] ≤ 20}` **or** `{failure_kind: "usage_limit"\|"auth"\|"timeout"\|"too_big"\|"crashed"\|"internal", resets_at?: ISO-8601}`. Only while `running` (else 409 `conflict`); wrong/missing token → 401. The service redacts (spec/architecture.md → "Answer hygiene"), clips the answer to 3000 chars, drops file paths that are absolute, have a `..` path segment, contain `\`/NUL or are over 300 chars, stores the answer or the failure sentence (spec/agent.md §4.12), `→ answered` / `failed`, `finished_at = now`, retires the token → 200 `{}` |
 
 ## Internal — ask bridge + worker nudge (slice 1D/2B; called by `code0.askbridge` and the worker)
 
