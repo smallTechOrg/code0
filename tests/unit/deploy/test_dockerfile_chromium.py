@@ -43,3 +43,8 @@ def test_playwright_is_a_runtime_dependency():
 
 def test_header_comment_names_chromium():
     assert "Chromium" in DOCKERFILE.split("FROM ", 1)[0]
+
+
+def test_playwright_driver_runtime_lib_is_installed_before_install_deps():
+    # Cloud Build (2026-12-22): playwright's bundled node failed with "libatomic.so.1: cannot open shared object".
+    assert "libatomic1" in DOCKERFILE[:DOCKERFILE.index("playwright install-deps chromium")]

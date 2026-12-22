@@ -31,7 +31,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # git (workspaces, bundles, the harness's commits), ca-certificates (TLS), procps (process groups),
 # tini (PID 1: reaps the CLI's and demos' child processes).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ca-certificates procps tini \
+ && apt-get install -y --no-install-recommends git ca-certificates procps tini libatomic1 \
  && rm -rf /var/lib/apt/lists/*
 
 # Node LTS from the official image (node + npm + npx), then the Claude Code CLI, globally.
