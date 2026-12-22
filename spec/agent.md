@@ -1296,7 +1296,7 @@ event (`(build_id, event_seq)` unique). The `Notifier` is chosen by `CODE0_NOTIF
 
 | trigger | title | text |
 |---|---|---|
-| `needs_you` with `detail.plan` (replaces R3-E's text) | `code0 needs your approval: <title>` | `<plan summary ≤ 300> (plan version <v>, <n> files). Approve it in code0 or tell Zer0 "approve code0 plan <build id>" — code0 never approves a plan by itself.` |
+| `needs_you` with `detail.plan` (replaces R3-E's text) | `code0 needs your approval: <title>` | `<plan summary ≤ 300> (plan version <v>, <n> files).` then lines `Files: <path> (<change>), … (+N more)` (≤ 8), `Tests: <test_command>`, `Risk: …` (≤ 2) — current plan version only — then `Approve it here (the Approve button, or reply "approve"), or in code0 (plan <build id>). code0 never approves a plan by itself.` The notify body also carries `ref` = build id (Zer0 answers in the thread the change was started from) and `action` = `{"tool": "approve_repo_change", "label": "Approve plan", "args": {"change_id", "plan_version"}}` (Zer0 renders an Approve button; the click runs the tool as the clicker, so code0 still checks editor role and the current version) (2026-12-22). |
 | `needs_you` with `detail.publish` (new) | `code0 needs you to open the pull request: <title>` | `The change is done (tests <passed\|failed\|not run\|none found>), but code0 can no longer use GitHub for the person who approved it. Open code0 and press Try again, or tell Zer0 "publish code0 change <build id>".` |
 
 `deadline_at` is null for both. The publish event is written by `repo/publish.py` at most once per change, when

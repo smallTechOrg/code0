@@ -321,8 +321,12 @@ async def test_the_plan_notification_names_the_summary_and_never_sets_a_deadline
         assert [x.kind for x in rows] == ["needs_you"]
         n = outbox.compose(s, rows[0], s.get(Build, b.id))
     assert n.title == "code0 needs your approval: acme-org/greeter: heading"
-    assert n.text == (f"{rt.VALID_PLAN['summary']} (plan version 1, 2 files). Approve it in code0 or tell Zer0 "
-                      f'"approve code0 plan {b.id}" — code0 never approves a plan by itself.')
+    assert n.text.startswith(f"{rt.VALID_PLAN['summary']} (plan version 1, 2 files).\nFiles: ")
+    for f in rt.VALID_PLAN["files"]:
+        assert f"{f['path']} ({f['change']})" in n.text
+    assert n.text.endswith(f"(plan {b.id}). code0 never approves a plan by itself.")
+    assert n.action == {"tool": "approve_repo_change", "label": "Approve plan",
+                        "args": {"change_id": b.id, "plan_version": 1}}
     assert n.deadline_at is None and n.url.endswith(f"/b/{b.id}")
 
 

@@ -40,7 +40,7 @@ def test_contract_body_and_basic_auth(fake_notify):
         "v": 1, "agent": "code0", "tenant": "smalltech", "recipient_sub": "u_8f3a",
         "kind": "needs_you", "title": "code0 needs you: Grocery list", "text": "Questions: Colour?",
         "url": "https://c/b/b_abc", "demo_url": None, "deadline_at": "2026-12-04T15:10:00Z",
-        "dedupe_key": "code0:b_abc:7",
+        "dedupe_key": "code0:b_abc:7", "ref": "b_abc",
     }
 
 

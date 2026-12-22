@@ -67,6 +67,8 @@ def payload(n: Notification, agent: str) -> dict[str, Any]:
         "demo_url": n.demo_url,
         "deadline_at": _iso_z(n.deadline_at),
         "dedupe_key": n.dedupe_key,
+        "ref": n.build_id,     # lets Zer0 answer in the Slack thread the change was started from
+        **({"action": n.action} if n.action else {}),
     }
 
 

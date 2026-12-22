@@ -6,7 +6,7 @@ no raw agent output beyond the card's own context/questions, no secrets. Plain t
 | needs_you | ``code0 needs you: <title or New idea>`` | context (≤ 200) + ``Questions: q1; q2 …`` (≤ 400) + fixed line |
 | succeeded | ``Ready: <title>``                       | ``Your build is done after <total>. Open the demo: <demo_url>`` |
 | failed    | ``Failed: <title>``                      | reason + partial-demo sentence (if any) + hint sentence |
-| needs_you (plan, R4-B) | ``code0 needs your approval: <title>`` | ``<summary ≤ 300> (plan version <v>, <n> files). Approve it in code0 or tell Zer0 "approve code0 plan <id>" — code0 never approves a plan by itself.`` |
+| needs_you (plan, R4-B) | ``code0 needs your approval: <title>`` | ``<summary ≤ 300> (plan version <v>, <n> files).`` + Files/Tests/Risk lines + ``Approve it here (the Approve button, or reply "approve"), or in code0 (plan <id>). code0 never approves a plan by itself.`` (spec/agent.md §11) |
 | needs_you (publish, R4-B) | ``code0 needs you to open the pull request: <title>`` | ``The change is done (tests <…>), but code0 can no longer use GitHub for the person who approved it. Open code0 and press Try again, or tell Zer0 "publish code0 change <id>".`` |
 | succeeded (repo change, R3-G) | ``Pull request opened: <title>`` | ``code0 opened <pr_url> (ready for review | a draft — the tests didn't pass). It never merges.`` |
 """
@@ -71,16 +71,29 @@ PLAN_SUMMARY_MAX = 300
 TESTS_WORDS = {"passed": "passed", "failed": "failed", "not_run": "not run", "none": "none found"}
 
 
+PLAN_FILES_SHOWN = 8
+PLAN_RISKS_SHOWN = 2
+
+
 def plan_ready(title: str | None, summary: str | None, *, version: int, files: int,
-               build_id: str) -> tuple[str, str]:
+               build_id: str, paths: Sequence[tuple[str, str]] = (), test_command: str | None = None,
+               risks: Sequence[str] = ()) -> tuple[str, str]:
     """A repo change's plan waits for an editor (R3; R4-B names the version and the Zer0 phrase): no
-    deadline — nothing approves it but a person."""
+    deadline — nothing approves it but a person. 2026-12-22: the plan itself (files, tests, top risks) is
+    in the message, and the person approves in the Slack thread (Zer0's Approve button, or a reply)."""
     count = f"{files} file" if files == 1 else f"{files} files"
-    line = (f'Approve it in code0 or tell Zer0 "approve code0 plan {plain(build_id)}" — '
-            "code0 never approves a plan by itself.")
-    return _finish(f"code0 needs your approval: {build_title(title)}",
-                   [f"{clip(plain(summary), PLAN_SUMMARY_MAX)} (plan version {int(version)}, {count}). "
-                    f"{line}".strip()])
+    parts = [f"{clip(plain(summary), PLAN_SUMMARY_MAX)} (plan version {int(version)}, {count})."]
+    if paths:
+        shown = [f"{clip(plain(p), 120)} ({plain(c)})" for p, c in list(paths)[:PLAN_FILES_SHOWN]]
+        more = len(paths) - len(shown)
+        parts.append("Files: " + ", ".join(shown) + (f", +{more} more" if more > 0 else ""))
+    if test_command:
+        parts.append(f"Tests: {clip(plain(test_command), 120)}")
+    for risk in list(risks)[:PLAN_RISKS_SHOWN]:
+        parts.append(f"Risk: {clip(plain(risk), 160)}")
+    parts.append(f'Approve it here (the Approve button, or reply "approve"), or in code0 '
+                 f"(plan {plain(build_id)}). code0 never approves a plan by itself.")
+    return _finish(f"code0 needs your approval: {build_title(title)}", parts)
 
 
 def publish_needed(title: str | None, tests_status: str | None, build_id: str) -> tuple[str, str]:

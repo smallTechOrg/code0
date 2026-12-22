@@ -471,7 +471,8 @@ Content-Type: application/json
   "url": "https://<code0>/b/<build_id>",                # the build page
   "demo_url": "https://<code0-demos>/apps/<build_id>/" | null,   # Phase 5: the demos origin
   "deadline_at": "2026-12-04T15:10:00Z" | null,          # needs_you only
-  "dedupe_key": "code0:<build_id>:<event_seq>"
+  "dedupe_key": "code0:<build_id>:<event_seq>",
+  "ref": "<build_id>"                   # 2026-12-22: Zer0 answers in the Slack thread it started this build from (DM otherwise)
 }
 ```
 

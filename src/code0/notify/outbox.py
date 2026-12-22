@@ -144,6 +144,7 @@ def compose(s: Session, row: NotificationRow, build: Build) -> Notification:
     url = messages.build_url(public, build.id)
     demo_url: str | None = None
     deadline = None
+    action: dict[str, Any] | None = None
     if row.kind == NotificationKind.needs_you:
         event = s.get(Event, (build.id, row.event_seq))
         detail = (event.detail if event else None) or {}
@@ -153,10 +154,19 @@ def compose(s: Session, row: NotificationRow, build: Build) -> Notification:
             # the event's own recorded facts (the plan may have been revised since); old events fall back to the plan
             summary = detail["summary"] if isinstance(detail.get("summary"), str) else str(plan.get("summary") or "")
             files = detail["files"] if isinstance(detail.get("files"), int) else len(plan.get("files") or [])
+            version = int(detail.get("plan_version") or (change.plan_version if change else 0) or 0)
+            current = change is not None and int(change.plan_version or 0) == version
+            paths = [(str(f.get("path") or ""), str(f.get("change") or "")) for f in (plan.get("files") or [])
+                     if isinstance(f, dict)] if current else []
+            risks = [str(r) for r in (plan.get("risks") or []) if isinstance(r, str)] if current else []
             title, text = messages.plan_ready(
-                build.title, summary,
-                version=int(detail.get("plan_version") or (change.plan_version if change else 0) or 0),
-                files=files, build_id=build.id)
+                build.title, summary, version=version, files=files, build_id=build.id, paths=paths,
+                test_command=(plan.get("test_command") if current and isinstance(plan.get("test_command"), str)
+                              else None), risks=risks)
+            # Zer0 shows this as an Approve button in the thread; the click runs code0's own tool as the clicker,
+            # so code0 still checks the editor role and that this plan version is the current one.
+            action = {"tool": "approve_repo_change", "label": "Approve plan",
+                      "args": {"change_id": build.id, "plan_version": version}} if version else None
         elif detail.get("publish") is True:   # R4-B: the approver's GitHub access ran out before publishing
             change = s.get(RepoChange, build.id)
             result = change.result if change is not None and isinstance(change.result, dict) else {}
@@ -190,7 +200,7 @@ def compose(s: Session, row: NotificationRow, build: Build) -> Notification:
         title, text = messages.failed(build.title, build.failure_reason, demo_url)
     return Notification(tenant=row.tenant, recipient_sub=row.recipient_sub, kind=row.kind,
                         build_id=build.id, event_seq=row.event_seq, title=title, text=text, url=url,
-                        demo_url=demo_url, deadline_at=deadline)
+                        demo_url=demo_url, deadline_at=deadline, action=action)
 
 
 def _claim(notifier: Notifier, build_id: str | None = None

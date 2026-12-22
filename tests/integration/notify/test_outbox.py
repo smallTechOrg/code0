@@ -132,7 +132,7 @@ def test_needs_you_sends_one_contract_post(zer0_notify, running):
                 "If nobody answers in time, code0 uses the suggested answers.",
         "url": f"{PUBLIC}/b/{b.id}", "demo_url": None,
         "deadline_at": card.deadline_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "dedupe_key": f"code0:{b.id}:{seq}",
+        "dedupe_key": f"code0:{b.id}:{seq}", "ref": b.id,
     }
     [row] = rows(b.id)
     assert (row.kind, row.status, row.attempts, row.event_seq, row.recipient_sub, row.sent_at is not None) \

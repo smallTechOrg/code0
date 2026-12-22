@@ -29,6 +29,7 @@ class Notification:
     url: str
     demo_url: str | None
     deadline_at: datetime | None
+    action: dict[str, Any] | None = None   # needs_you only: one of code0's own MCP tools Zer0 may offer as a button
 
     @property
     def dedupe_key(self) -> str:
