@@ -63,7 +63,9 @@ issued asynchronously).
 - **(b) Zer0 client registration:** the OIDC client `code0` lists `https://code0.smalltech.in/auth/zer0/callback`
   (already registered). Keep the run.app callback registered while the run.app host still serves sign-ins.
 - **(c) GitHub export token** → secret `code0-github-token` (mounted as `CODE0_GITHUB_TOKEN` once it has a
-  version); tenant Claude logins come from `/settings`.
+  version). **Retired by Round 2 R3:** GitHub access is borrowed from Zer0 per person (see "Round 2 R3" below);
+  the secret is only read with `CODE0_GITHUB_SOURCE=pat` (local) and is removed by the infra follow-up.
+  Tenant Claude logins come from `/settings`.
 
 ## Prerequisites
 
@@ -75,6 +77,30 @@ issued asynchronously).
 
 **Order on the live deployment (PENDING-DEPLOY):** merge the infra PR (CI applies) → `deploy/deploy.sh --apply`
 (all six steps) → the deployed e2e.
+
+## Round 2 R3 — GitHub via Zer0 and repo changes (PENDING-DEPLOY / PENDING-HUMAN)
+
+No `deploy.sh`, env, secret or IAM change: `CODE0_GITHUB_SOURCE` defaults to `zer0`, and the issuer and client
+secret are already deployed. In this order:
+
+1. **Zer0 first** (the zer0 PR with the `github:code.write` / `github:repo.create` scopes and the connection
+   link sources is merged and deployed by zer0's own *Deploy* workflow).
+2. **GitHub App permissions** (per org, a person): the org owner accepts the updated permissions of
+   `zer0-by-smalltech` (`contents: write`, `administration: write`, `deployments: read`) when GitHub asks.
+3. **Per team in Zer0** (a team owner/admin): connect GitHub, then **Agent links** → add `code0 → github` with the
+   three scopes and enable it. People who change repos need `editor` on code0.
+4. **code0:** `deploy/deploy.sh --apply` from the R3 commit — `image` (now with Chromium) → `migrate`
+   (`0007_repo_changes`, expand-only: the previous revision keeps serving on it) → `job` → `demos` → `service` →
+   `verify`. Everyone signs out and in once so code0 holds their Zer0 delegation.
+5. **Deployed smoke:** an editor exports a finished build (a new private repo in the team's org) and runs one repo
+   change on a sandbox repo → a PR opens, never merged; a person deletes both afterwards.
+6. **Infra follow-up (separate smallTechOrg/infra PR, after 5):** retire the secret `code0-github-token` and its
+   accessor binding in `product_code0.tf`, and drop the conditional `CODE0_GITHUB_TOKEN` mount from `deploy.sh`.
+
+**Rollback** of R3: cancel unfinished repo changes first (the previous image doesn't know the statuses
+`awaiting_approval` and `publishing`): `UPDATE builds SET status = 'cancelled', finished_at = now(), updated_at =
+now() WHERE kind = 'repo_change' AND status NOT IN ('succeeded','failed','cancelled');` then redeploy the previous
+image as below. The schema stays (expand-only).
 
 ## Rollback
 
@@ -109,4 +135,7 @@ Artifact Registry ≈ $1/month; Cloud SQL is the shared `ai-agent-db` ($0 increm
   (`JOB_MEMORY=8Gi` if builds die out of memory).
 - The build session runs in the worker container with no secret, no VPC and an SA with no role: it reaches
   only its own build through the service's internal API.
-- No headless browser in the image (Playwright smoke inside the job would need Chromium).
+- **Chromium (Round 2 R3):** the image now carries a headless Chromium (`playwright install-deps chromium` as
+  root, `playwright install chromium` as the `code0` user): the worker draws a repo change's plan mock and its
+  before/after screenshots with it. The image grows by roughly 400 MB; no service or job setting changes (the
+  job's 4 GiB memory already covers a page render; raise `JOB_MEMORY` if a screenshot step dies out of memory).

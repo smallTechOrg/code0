@@ -229,6 +229,51 @@ as `admin` → **Settings** → **Claude login** → paste a `claude setup-token
   (a generated token, see above) as a version, and `deploy.sh` mounts it (`:latest`) as `CODE0_MCP_TOKEN`
   on the service only. `deploy.sh` does not create or generate secrets.
 
+## GitHub via Zer0 — change an existing repo (Round 2 R3)
+
+code0 has **no GitHub key of its own** in production. Every GitHub call uses a short-lived installation token
+that **Zer0** lends for the signed-in person and their team's org (Zer0's GitHub App): at sign-in code0 stores
+the person's Zer0 delegation (encrypted, ≤ 12 h) and exchanges it for a token whenever it needs one. So a person
+must sign in again after the R3 deploy, and the team needs GitHub connected in Zer0.
+
+What it gives you (editors):
+
+- **Export to GitHub** pushes a finished build into a new private repo in **your team's** org (`acme-org/…`,
+  no longer smallTechOrg only).
+- **Change a repo** (home page, under New build): pick one of your team's repos, say what should change.
+  code0 clones it (service side; the worker never holds a GitHub token), a planning session reads it and writes
+  a **plan card** — files, the tests it will run, risks, a design mock and the pages it will screenshot — and
+  waits. An editor presses **Approve plan** (or **Ask for changes**, up to 3 times). Then a change session works
+  on branch `code0/<id>`, runs the repo's own tests (up to 2 fix rounds), takes before/after screenshots, and
+  the service pushes **only** `code0/<id>` and opens a pull request: ready for review when the tests passed,
+  a draft otherwise. The PR body carries the summary, tests, screenshots and a link back; code0 then watches CI
+  and the preview deploy for 30 minutes. **code0 never merges and never pushes to your default branch.**
+  Plans and PRs are in the build page (plan card, stage rail, pull request panel); the home list marks them
+  "repo change" and puts "Needs your approval" in the needs-you strip.
+
+Setup — local (two fakes, no real GitHub):
+
+```sh
+uv run python tests/fixtures/fake_github.py --port 8070 --token unused --root /tmp/fgh \
+    --seed acme-org/greeter=tests/fixtures/repo_pyapp        # prints FAKE_GITHUB_URL=…
+uv run python tests/fixtures/fake_zer0_exchange.py --port 8071 --client-secret dev-secret \
+    --github-url http://127.0.0.1:8070 --connect acme=acme-org --connect smalltech=smallTechOrg
+CODE0_DEV_LOGIN=1 CODE0_GITHUB_SOURCE=zer0 CODE0_GITHUB_API_URL=http://127.0.0.1:8070 \
+    CODE0_ZER0_ISSUER=http://127.0.0.1:8071 CODE0_ZER0_CLIENT_SECRET=dev-secret uv run python -m code0
+```
+
+Dev sign-in with Team `acme` (role editor) → **Change a repo** lists `acme-org/greeter`. A dev-login person has a
+stand-in subject the fake exchange accepts (the real Zer0 refuses it). `CODE0_GITHUB_SOURCE` is `zer0` (the
+default, borrowed per person) or `pat` (**local only**: the old `CODE0_GITHUB_TOKEN`; any other `CODE0_ENV`
+refuses to start). Screenshots and the plan mock need Chromium: `uv run playwright install chromium` once
+(the Docker image bakes it in). `CODE0_REPO_MAX_MB` (default 500) refuses bigger repos.
+
+Setup — in production, per team (a Zer0 admin; PENDING-HUMAN): in Zer0 connect GitHub for the team
+(`/admin/t/<team>/connections`), then on **Agent links** add **code0 → github** with `github:read`,
+`github:code.write` and `github:repo.create`, and enable it. People who change repos need the **editor** role on
+code0. code0's Settings page shows the status (**GitHub** section, read-only). If something is missing, the
+Change a repo card says what ("Connect GitHub for your team in Zer0 first.") and, for admins, where to fix it.
+
 ## Hardening (Phase 5)
 
 **Human step — apply `0005_hardening` to `code0`.** An existing local dev database needs the Phase-5
@@ -294,7 +339,7 @@ session, every response carries a request id, and a retry always targets a linea
 uv run pytest -q                              # unit + integration: fake CLI, real Postgres (code0_test)
 CODE0_REAL_CLAUDE=1 uv run pytest -q          # + small real-CLI tests (uses Pro quota)
 uv run python scripts/spike_cli.py            # scaffold CLI spike: four "SPIKE … PASS" lines (~90 s)
-uv run pytest tests/e2e/test_ui_fake.py -q    # headless-browser walks (Playwright, fake CLI + fake GitHub; ports 8011, 8014, 8015)
+uv run pytest tests/e2e/test_ui_fake.py -q    # headless-browser walks (Playwright, fake CLI + fake GitHub / Zer0; ports 8011, 8014, 8015, 8019)
 uv run pytest tests/e2e/test_landing.py -q    # landing page + dark home at 375/1280 (Playwright; port 8017, own DB code0_r1l_e2e_test; screenshots to $CODE0_SHOTS_DIR when set)
 ```
 
@@ -306,6 +351,7 @@ CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build.py 
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_hint_retry.py -q -s  # hint & retry (port 8013)
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_iterate.py -q -s     # iterate (port 8014)
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build_iterate.py -q -s  # real build, then iterate (port 8016)
+CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_repo_change.py -q -s    # real repo change on a fixture repo (port 8018)
 ```
 
 `test_hint_retry.py` skips intake: it seeds a build whose brief demands an "unlock word" nobody has told
@@ -328,6 +374,12 @@ word>"} and show the word on the home page") runs as revision 2. It checks the l
 `/api/word` and home page, that the parent's demo has no `/api/word`, that the parent's HEAD is in the
 revision's history, a `claude_call kind=iterate` log line, and B3 for both workers. Its database
 `code0_real_build_iter_test` is recreated by the test.
+
+`test_real_repo_change.py` spends two sessions (plan, change): a repo change on `tests/fixtures/repo_pyapp`
+served as `acme-org/greeter` by the fake GitHub, through the fake Zer0 exchange. It approves the plan and
+expects a **non-draft** pull request with passing tests, the heading changed on branch `code0/<id>`, `main`
+untouched, exactly one pushed ref, no GitHub or Zer0 secret in the worker's env or anywhere on disk, and
+the other team's viewer getting 404. Its database `code0_r3_real_test` is recreated by the test.
 
 Tests never read `.env`; they need the `code0_test` database (its name must end in `_test` — the
 suite drops and recreates its `public` schema).

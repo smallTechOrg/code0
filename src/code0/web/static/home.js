@@ -46,13 +46,15 @@
 
   function signature(b) {
     return JSON.stringify([b.status, b.title, b.idea_excerpt, b.needs_you, b.revision, b.retry_count, b.demo_url,
-      b.partial_demo_url, b.stage, b.queue_position, b.paused_until, b.origin,
+      b.partial_demo_url, b.stage, b.queue_position, b.paused_until, b.origin, b.kind, b.repo,
       b.created_by && (b.created_by.name || b.created_by.email)]);
   }
 
   function rowView(b) {
     var st = c.statusInfo(b);
     var demo = c.safeHref(b.demo_url), partial = c.safeHref(b.partial_demo_url);  // absolute demos-origin URLs (Phase 5)
+    var isRepo = b.kind === "repo_change" && b.repo;
+    var prUrl = isRepo && b.repo.pr ? c.safeHttpUrl(b.repo.pr.url) : null;
     return el("li", { class: "build-row", testid: "build-row", dataset: { id: b.id, status: b.status } }, [
       el("div", { class: "build-row-main" }, [
         el("a", { href: "/b/" + encodeURIComponent(b.id), class: "build-link", testid: "build-link" }, [
@@ -61,6 +63,8 @@
           el("span", { class: "build-name", text: nameOf(b) }),
         ]),
         el("div", { class: "muted small" }, [
+          isRepo ? el("span", { class: "badge badge-purple repo-chip", testid: "repo-chip", text: "repo change" }) : null,
+          isRepo ? " " + b.repo.full_name + " · " : null,
           (b.created_by && (b.created_by.name || b.created_by.email)) || "someone",
           b.stage && !c.isTerminal(b.status) ? " · " + c.stageLabel(b.stage) : "",
           el("span", { class: "elapsed", testid: "row-elapsed", dataset: { id: b.id }, text: elapsedText(b) }),
@@ -74,6 +78,8 @@
         b.retry_count ? el("span", { class: "badge badge-amber", testid: "row-retry",
                                      text: "Retry " + b.retry_count }) : null,
         el("span", { class: "badge badge-" + st.tone, testid: "build-row-status", text: st.text }),
+        prUrl ? el("a", { href: prUrl, target: "_blank", rel: "noopener", class: "btn btn-small", testid: "row-pr-link",
+                          text: "View PR" }) : null,
         b.status !== "succeeded" && partial
           ? el("a", { href: partial, target: "_blank", rel: "noopener", class: "btn btn-small",
                       testid: "row-partial-demo", text: "Partial demo" }) : null,
@@ -137,15 +143,18 @@
     var list = document.getElementById("needs-strip-list");
     var waiting = builds.filter(function (b) { return b.needs_you; });
     strip.hidden = waiting.length === 0;
-    var sig = JSON.stringify(waiting.map(function (b) { return [b.id, nameOf(b)]; }));
+    var sig = JSON.stringify(waiting.map(function (b) { return [b.id, nameOf(b), b.kind, b.repo && b.repo.full_name]; }));
     if (strip.dataset.sig === sig) return;
     strip.dataset.sig = sig;
     c.clear(list);
     waiting.forEach(function (b) {
+      var plan = b.kind === "repo_change" && b.repo;
       list.appendChild(el("li", { testid: "needs-you-strip-row", dataset: { id: b.id } }, [
-        el("span", {}, [el("strong", { text: nameOf(b) }), " is waiting for your answer"]),
+        plan ? el("span", {}, [el("strong", { text: b.repo.full_name + ":" }), " the plan is waiting for your approval"])
+             : el("span", {}, [el("strong", { text: nameOf(b) }), " is waiting for your answer"]),
         el("a", { href: "/b/" + encodeURIComponent(b.id), class: "btn btn-small btn-primary", testid: "needs-you-answer",
-                  "aria-label": "Answer — " + nameOf(b), text: "Answer" }),
+                  "aria-label": (plan ? "Review plan — " + b.repo.full_name : "Answer — " + nameOf(b)),
+                  text: plan ? "Review plan" : "Answer" }),
       ]));
     });
   }
@@ -316,6 +325,12 @@
     });
   }
 
+  // "/?repo=owner/name" (Start a new change on a failed repo change's page): the repo form picks it up again.
+  function preselectedRepo() {
+    var v = new URLSearchParams(window.location.search).get("repo");
+    return v && /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/.test(v) ? v : null;
+  }
+
   async function main() {
     var me;
     try {
@@ -339,9 +354,12 @@
       setupAwayOptions(me);
       setupForm();
       setupToggle();
+      window.code0repo.setupHome(me, { preselect: preselectedRepo() });
     } else {
       document.getElementById("idea-form").remove();
       document.getElementById("new-build-toggle").remove();
+      document.getElementById("repo-form-toggle").remove();
+      document.getElementById("repo-form").remove();
       document.getElementById("viewer-note").hidden = false;
     }
     setupFilter();

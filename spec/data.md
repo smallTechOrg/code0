@@ -107,7 +107,7 @@ surface gets a row from the verified identity claims (`linked: true` only — sp
 | title, brief, phase1_path | text, nullable | from the brief |
 | assumptions | jsonb list[str] | brief assumptions + every timed-out/let-code0-decide answer |
 | status | text | see lifecycle |
-| stage | text, nullable | latest stage highlight value (spec/agent.md §6) |
+| stage | text, nullable | latest stage highlight value (spec/agent.md §6). Round 2 R3 adds the `Stage` values `repo_plan`, `awaiting_approval`, `repo_work`, `repo_test`, `repo_shots`, `publishing` (a repo change's rail) |
 | claude_session_id | text, nullable | the build session, for `--resume` |
 | runner_ref | text, nullable | `local:<pid>` (Phase 2: Cloud Run execution name) |
 | bridge_token_hash | text, nullable | SHA-256 of the per-build ask-bridge token; at the terminal transition it becomes `retired:<sha256>` (dead for the ask bridge, still accepted by `POST /internal/builds/{id}/finished` for 1 h and by `GET …/state`). Phase 4: null from dispatch until the worker's claim mints it; cleared again when an interrupted build is re-queued and by a hint & retry |

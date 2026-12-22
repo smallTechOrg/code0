@@ -166,8 +166,13 @@ def test_worker_env_probe_records_names_only_and_read_back_by_build(tmp_path, mo
            "CODE0_BUILD_CLAIM": "claim-value-xyz", "CLAUDE_CODE_OAUTH_TOKEN": ""}
     snap = probe.snapshot(env, ["run", "b_abc"])
     assert snap == {"argv": ["run", "b_abc"], "storage": "service",
-                    "present": ["CODE0_BUILD_CLAIM", "CODE0_DATABASE_URL"]}
+                    "present": ["CODE0_BUILD_CLAIM", "CODE0_DATABASE_URL"], "github_like": []}
     assert "secret-db" not in json.dumps(snap) and "claim-value-xyz" not in json.dumps(snap)
+    # R3-H: GitHub-looking variables are recorded by NAME only
+    gh = probe.snapshot({"CODE0_GITHUB_TOKEN": "ghp_secretvalue", "GH_TOKEN": "x", "CODE0_GITHUB_SOURCE": "zer0",
+                         "PATH": "/bin"}, ["run", "b_abc"])
+    assert gh["github_like"] == ["CODE0_GITHUB_SOURCE", "CODE0_GITHUB_TOKEN", "GH_TOKEN"]
+    assert "ghp_secretvalue" not in json.dumps(gh)
 
     out = tmp_path / "probe.jsonl"
     calls = []

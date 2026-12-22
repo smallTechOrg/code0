@@ -29,7 +29,10 @@ from code0.db.models import BuildStatus, EventKind, Stage, utcnow
 from code0.timefmt import iso
 
 STATUS_STAGES = {BuildStatus.intake.value: Stage.intake.value,
-                 BuildStatus.queued.value: Stage.queued.value}
+                 BuildStatus.queued.value: Stage.queued.value,
+                 # Round 2 R3: a repo change's two waits, so the rail can show how long each took
+                 BuildStatus.awaiting_approval.value: Stage.awaiting_approval.value,
+                 BuildStatus.publishing.value: Stage.publishing.value}
 
 
 @dataclass(frozen=True)

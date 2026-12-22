@@ -268,3 +268,35 @@ def test_mcp_read_tools_see_mvp_builds_only(make_change, make_build):
         assert [b["id"] for b in tools._list(settings, who, status, False, 20)] == [mvp.id]
     assert tools._get(settings, who, change.id) is None           # → "No such build."
     assert tools._get(settings, who, mvp.id)["id"] == mvp.id
+
+
+# ---- R3-H: what the new UI reads (the builds list links to the PR; the panel knows if the watcher is still looking) --
+
+
+async def test_summary_repo_carries_the_pull_request_only_once_one_exists(client, sign_in, make_change):
+    viewer = sign_in("viewer")
+    waiting = make_change(status="queued", next_session="plan")
+    opened = make_change(status="succeeded", next_session="change", pr_number=7, pr_draft=True,
+                         pr_url="https://github.com/acme/web/pull/7")
+    listing = {x["id"]: x for x in (await client.get("/api/builds", cookies=viewer.cookies)).json()["builds"]}
+    assert listing[waiting.id]["repo"] == {"full_name": "acme/web", "state": "planning"}      # no pr key yet
+    assert listing[opened.id]["repo"] == {"full_name": "acme/web", "state": "pr_open",
+                                          "pr": {"number": 7, "url": "https://github.com/acme/web/pull/7",
+                                                 "draft": True}}
+    detail = (await client.get(f"/api/builds/{opened.id}", cookies=viewer.cookies)).json()
+    assert detail["repo"]["pr"]["number"] == 7 and detail["repo_change"]["pr"]["draft"] is True
+
+
+async def test_repo_change_watching_flag_follows_the_watcher_window(client, sign_in, make_change):
+    from datetime import timedelta
+
+    viewer = sign_in("viewer")
+    now = utcnow()
+    kw = dict(status="succeeded", next_session="change", pr_number=1, pr_url="https://github.com/acme/web/pull/1")
+    live = make_change(**kw, watch_until=now + timedelta(minutes=20), next_watch_at=now + timedelta(minutes=1))
+    settled = make_change(**kw, watch_until=now - timedelta(minutes=1), next_watch_at=None)
+    nopr = make_change(status="running", next_session="change")
+    flags = {}
+    for name, b in (("live", live), ("settled", settled), ("nopr", nopr)):
+        flags[name] = (await client.get(f"/api/builds/{b.id}", cookies=viewer.cookies)).json()["repo_change"]["watching"]
+    assert flags == {"live": True, "settled": False, "nopr": False}

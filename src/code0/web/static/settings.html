@@ -45,6 +45,14 @@
       <p class="form-error" id="claude-login-error" data-testid="claude-login-error" role="alert" hidden></p>
     </div>
   </section>
+  <section class="card" id="github-settings" data-testid="github-settings" aria-labelledby="github-title">
+    <h2 id="github-title">GitHub</h2>
+    <p class="muted" id="github-loading" data-testid="github-loading" role="status">Loading…</p>
+    <p id="github-account" data-testid="github-account" hidden>GitHub through Zer0: connected to <strong id="github-account-name"></strong>.</p>
+    <p id="github-message" data-testid="github-message" hidden></p>
+    <p class="muted small" id="github-zer0-message" data-testid="github-zer0-message" hidden></p>
+    <p class="small" id="github-howto" data-testid="github-howto">In Zer0, a team owner or admin connects GitHub (Connections) and, on Agent links, adds code0 → github with <code>github:read</code>, <code>github:code.write</code> and <code>github:repo.create</code>, then enables it. People who change repos need the editor role on code0.</p>
+  </section>
 </main>
 <script src="/static/app.js"></script>
 <script src="/static/settings.js"></script>

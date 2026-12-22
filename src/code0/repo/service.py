@@ -423,6 +423,8 @@ def describe(session: Session, build: Build, user: Any = None) -> dict[str, Any]
         "pr": pr, "preview_url": rc.preview_url, "ci": rc.ci, "watch_note": rc.watch_note,
         "publish_error": rc.publish_error,
         "can_publish": bool(is_editor and state == "publishing"),
+        # the CI / preview watcher still has a look to take ("No preview deploy reported yet" vs "didn't report")
+        "watching": bool(rc.pr_number is not None and rc.watch_until is not None and rc.next_watch_at is not None),
     }
 
 

@@ -138,6 +138,15 @@ def repo_state(build: Build, rc: RepoChange) -> str:
     return "testing" if build.stage == "repo_test" else "working"
 
 
+def _repo_summary(build: Build, rc: RepoChange) -> dict[str, Any]:
+    """``BuildSummary.repo``: ``{full_name, state}`` plus ``pr: {number, url, draft}`` once a pull request exists
+    (the builds list links to it without loading every detail)."""
+    out: dict[str, Any] = {"full_name": rc.repo_full_name, "state": repo_state(build, rc)}
+    if rc.pr_number is not None:
+        out["pr"] = {"number": rc.pr_number, "url": rc.pr_url, "draft": bool(rc.pr_draft)}
+    return out
+
+
 def summary_dict(build: Build, creator: User | None, position: int | None,
                  needs_you: bool, partial_demo: dict[str, Any] | None = None,
                  repo: RepoChange | None = None) -> dict[str, Any]:
@@ -161,8 +170,7 @@ def summary_dict(build: Build, creator: User | None, position: int | None,
         "parent_build_id": build.parent_build_id, "origin": build.origin,
         # Round 2 R3
         "kind": build.kind or BuildKind.mvp.value,
-        "repo": ({"full_name": repo.repo_full_name, "state": repo_state(build, repo)}
-                 if is_change and repo is not None else None),
+        "repo": _repo_summary(build, repo) if is_change and repo is not None else None,
     }
 
 

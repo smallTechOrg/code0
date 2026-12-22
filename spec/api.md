@@ -145,8 +145,9 @@ have no download — the code is on GitHub.").
 | `refused` | 409 | "code0 couldn't get GitHub access for you." |
 
 Build objects (Round 2 R3):
-- BuildSummary + `{kind: "mvp" | "repo_change", repo: null | {full_name, state}}` (`needs_you` is also true for
-  a build in `awaiting_approval`; `demo_url` is always null for repo changes).
+- BuildSummary + `{kind: "mvp" | "repo_change", repo: null | {full_name, state, pr?: {number, url, draft}}}` (`pr`
+  only once a pull request exists — the builds list links to it; `needs_you` is also true for a build in
+  `awaiting_approval`; `demo_url` is always null for repo changes).
 - BuildDetail + `{repo_change: null | RepoChange}` where
   ```
   RepoChange = {repo_full_name, repo_url, base_branch, base_sha, branch, request,
@@ -159,7 +160,8 @@ Build objects (Round 2 R3):
     tests: TestRun | null, summary: str | null, risks: [str],
     shots: [{label, path, before_url, after_url}], shots_note: str | null,
     pr: {number, url, draft, state} | null, preview_url, ci: {...} | null, watch_note,
-    publish_error: str | null, can_publish: bool}     # editor ∧ state publishing ∧ no publish running
+    publish_error: str | null, can_publish: bool,     # editor ∧ state publishing ∧ no publish running
+    watching: bool}                                   # a PR exists and the CI / preview watcher still has a look to take
   ```
   `RepoPlan` and `TestRun` exactly as spec/agent.md §4.11 (the plan's `mock_html` is **never** returned — only
   `plan_mock_url`). Every `*_url` of a picture is absolute on `CODE0_PUBLIC_URL`: `/shots/<id>/<shots_key>/<name>`.
@@ -184,8 +186,8 @@ plain page, identical for every reason.
 |---|---|---|
 | POST | `/internal/builds/{id}/repo-plan` | (R3-E) body `{plan: RepoPlan, detected_test: {command, rule}, mock_key: "builds/<id>/shots/mock-<v>.png" \| null, mock_note: str \| null}` (≤ 1 MiB). Only for a `repo_change` build whose `next_session = plan` (else 409). The service re-validates `plan` (422 `validation` with the error list — the worker treats it as its repair round), checks `mock_key` is `mock-<plan_version+1>.png` under the build's own prefix and exists (else stores `plan_mock_key = null` with note "The mock picture was missing."), stores the plan (`plan_version + 1`), writes the `needs_you` event `{plan: true, plan_version}`, transitions `running → awaiting_approval` (retires the token, frees the slot) → 200 `{plan_version}`. The worker then calls `/finished` (retired token) |
 | POST | `/internal/builds/{id}/repo-result` | (R3-F) body `{result: RepoResult}`. Only for a `repo_change` build whose `next_session = change`. `result.head_sha` must equal the build's last checkpoint head (`POST …/checkpoint`) — else 409 "The work wasn't saved yet." (the worker re-uploads and retries); shot keys must be `builds/<id>/shots/{before,after}-<n>.png` and exist (missing ones dropped, `shots_note` says so). Stores `result`, cancels pending build cards, transitions `running`/`waiting → publishing` (retires the token, frees the slot), sets `next_publish_at = now` → 200 `{}`. The worker then calls `/finished` with a 300 s timeout, during which the service runs the first publish. **Header `X-Code0-Result-Key`** (the per-claim key from the claim response's `result_key`; HMAC of the session secret over the build id and the claim's bridge-token hash; held in the worker's memory only) is required besides the bearer token — wrong or missing → 401, nothing changes. A build with `cancel_requested` is **cancelled, never published**: 409 `conflict`, `detail.reason "cancelled"` (the worker treats it as the build having ended) |
-| POST | `/internal/builds/{id}/finished` | unchanged contract; Round 2 R3: for a `publishing` build it first runs `repo.publish.run_once(id, budget_s=240)` (errors are recorded on the change, never in the response), then the dispatcher and the notify sweep as before |
-| POST | `/internal/builds/{id}/claim` | Round 2 R3: `WorkerBuild` + `{kind, repo_change: null \| {session: "plan"\|"change", repo_full_name, base_branch, base_sha, branch, request, feedback: [str], plan: RepoPlan \| null (the approved version, change sessions only), plan_version, test_command: str \| null}}`; `config` + `{repo_plan_max_min: 30}`. Claude env, token and every other field unchanged |
+| POST | `/internal/builds/{id}/finished` | unchanged contract; Round 2 R3: for a `publishing` build it first runs `repo.publish.run_once(id, budget_s=240)` (errors are recorded on the change, never in the response), then the dispatcher and the notify sweep as before; the retired token is accepted for 1 h after `finished_at`, and for a build parked in `awaiting_approval` / `publishing` (no `finished_at`) for 1 h after its status change |
+| POST | `/internal/builds/{id}/claim` | Round 2 R3: `WorkerBuild` + `{kind, repo_change: null \| {session: "plan"\|"change", repo_full_name, base_branch, base_sha, branch, request, feedback: [str], plan: RepoPlan \| null (the approved version, change sessions only), plan_version, test_command: str \| null, previous_plan_summary?: str}}` (`previous_plan_summary` only for a plan session that revises an earlier plan); `config` + `{repo_plan_max_min: 30}`. Claude env, token and every other field unchanged |
 | POST | `/internal/builds/{id}/transition` | Round 2 R3: `{to: "succeeded"}` from a `repo_change` build → `{applied: false, status}` (a repo change succeeds only by publishing); every other `to` unchanged |
 
 ## Zer0 MCP surface (slice 4F)

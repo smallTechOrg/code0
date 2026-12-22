@@ -2,6 +2,9 @@
 # and the Cloud Run Job `code0-worker` (each execution gets args `worker run <build_id>`).
 # Build context = the repo root:  docker build -f deploy/Dockerfile .   (deploy.sh uses Cloud Build)
 #
+# Chromium (Round 2 R3): the build worker draws plan mocks and before/after screenshots with Playwright
+# (src/code0/worker/screens.py) — system libraries as root, the browser itself as the code0 user.
+#
 # No secrets are baked in: CLAUDE_CODE_OAUTH_TOKEN, the DB URL, the session and Zer0 secrets arrive at
 # runtime from Secret Manager (deploy/deploy.sh --set-secrets). Installing the harness plugin needs
 # no Claude login (verified: `claude plugin marketplace add` + `install` work with an empty HOME).
@@ -60,6 +63,8 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/app/.venv
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
+RUN /app/.venv/bin/playwright install-deps chromium \
+ && rm -rf /var/lib/apt/lists/*
 COPY alembic.ini ./
 COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable \
@@ -71,6 +76,10 @@ ENV HOME=/home/code0 \
     UV_CACHE_DIR=/home/code0/.cache/uv \
     UV_PYTHON_DOWNLOADS=automatic \
     DISABLE_AUTOUPDATER=1
+
+# Chromium for Playwright, into the code0 user's ~/.cache/ms-playwright (HOME is set above).
+RUN playwright install chromium \
+ && python -c "from playwright.sync_api import sync_playwright"
 
 # Git identity for the harness's commits inside build workspaces (code0's own git calls ignore it).
 RUN git config --global user.name "code0" \

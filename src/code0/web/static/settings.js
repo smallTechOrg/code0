@@ -158,6 +158,27 @@
     });
   }
 
+  // Round 2 R3: read-only — whether GitHub works for this admin through Zer0 (code0 stores no GitHub key).
+  async function loadGitHub() {
+    var loading = $("github-loading");
+    try {
+      var st = await c.api("GET", "/api/github/status");
+      loading.hidden = true;
+      if (st.available) {
+        $("github-account-name").textContent = st.account || "your team's GitHub";
+        $("github-account").hidden = false;
+      } else {
+        $("github-message").textContent = st.message || "GitHub isn't available for your team yet.";
+        $("github-message").hidden = false;
+        $("github-zer0-message").textContent = st.zer0_message || "";
+        $("github-zer0-message").hidden = !st.zer0_message;
+      }
+    } catch (e) {
+      if (e.status === 401) return;
+      loading.textContent = "Couldn't check GitHub: " + e.message;
+    }
+  }
+
   async function main() {
     var me;
     try {
@@ -170,6 +191,7 @@
     document.title = "Settings — " + (me.tenant || "code0");
     setup();
     load();
+    loadGitHub();
   }
 
   main();

@@ -1368,11 +1368,13 @@ storage (`bundle_kind = 'repo'`), called by the uploader after each successful b
   revision whose code is its `base.bundle` and that fails before its first commit can still be retried
   (the worker's iterate path already starts from `base.bundle` when the build has no checkpoint).
 - **L2:** `POST /api/builds/{id}/retry` on a failed build that is not its lineage's latest revision → 409
-  "Retry the latest revision: <id>" (checked after "only a failed build", before the retry budget).
+  "Retry the latest revision: <id>" (checked after the lineage-busy rule and — failed builds only — before "only a failed build can be retried"
+  and the retry budget: the order of spec/api.md → retry).
 - **M7:** `demos/partial.py` `gated_commits(session, build_ids) -> dict[str, GatedCommit | None]` reads
   the `gate_pass`/`gate_fail`/`commit` events of all given builds in **one** query (`build_id IN (…)`,
   ordered by `build_id, seq`) and runs the pure walk per build; `list_builds` calls it once for the page's
-  failed / retrying builds; `describe` is a one-build call of it. `detail_dict` makes no storage call
+  failed / retrying builds; `describe` is a one-id call of it, and the one-id path delegates to `gated_commit`
+  (the single indexed query) instead of the batched one. `detail_dict` makes no storage call
   (`bundle_kind`).
 
 ### Intake without held connections (M1)
@@ -2377,7 +2379,8 @@ of that team, at the moment of the call. Two features use it: export of a new MV
   scopes, account)`; `available_hint(session, user) -> bool` (no network: issuer configured and the user has an
   unexpired delegation — or the PAT is set); `status(session, user)` (one `github:read` borrow, cached 60 s per
   user, for `GET /api/github/status`); `list_repos(session, user, q)`.
-- **Tenant binding:** `borrow` refuses (`refused`) when the user's tenant ≠ the delegation row's tenant, and
+- **Tenant binding:** a delegation row whose tenant ≠ the user's tenant is not usable — `borrow` answers
+  `no_delegation` (never `refused`) — and
   every caller passes the user it acts for: the session user for interactive calls, the build's
   `acting_user_id` (whose `users.tenant` must equal `builds.tenant`, else `refused`) for background ones.
   Zer0 binds the delegation to (client, person, tenant), so the token can only reach that tenant's
@@ -2566,6 +2569,9 @@ route inventory (`tests/integration/tenancy/conftest.py` `CROSS_TENANT_MATRIX`) 
   > reviews it. Mitigations: the approved plan, no workflow-file edits, the tenant's own branch rules.
 - Screenshots of a private repo's app are public to anyone holding the link (like demos): the key is 32 random
   bytes and appears only in the PR body and the team's code0 page.
+- **Residual risk (accepted):** the per-claim `repo-result` key lives in the worker process's memory (never in
+  env, files or the session's config), so a process of the same OS user that can `ptrace` / read the worker's
+  memory could read it and post a result for that build; the bridge token alone is not enough.
 
 ### R3 deploy plan (applying it is PENDING-DEPLOY / PENDING-HUMAN)
 

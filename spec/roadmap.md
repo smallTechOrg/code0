@@ -836,7 +836,7 @@ suite are unchanged).
 requires — `CODE0_SESSION_SECRET` ≥ 32 chars, `CODE0_DEMOS_URL` on another origin,
 `CODE0_SCHEDULER_SA_EMAIL`, `CODE0_GOOGLE_CERTS_URL` → `tests/fixtures/fake_google_oidc.py`,
 `CODE0_NOTIFIER=log` (a due row turns `sent`) — the
-runner monkeypatched to the `stub_worker.py` runner, `CODE0_CLAUDE_BIN` = the fake CLI with
+runner monkeypatched to an in-test `StubRunner` (it records `start` and reports the seeded refs dead), `CODE0_CLAUDE_BIN` = the fake CLI with
 `FAKE_CLAUDE_RECORD`; the lifespan **entered**):
 1. Seeded: one `intake` build with no card (needs round 1), one `queued` build with a brief (dispatchable),
    one due outbox row, and — in a **second tenant**, so it doesn't hold the first tenant's slot — one
@@ -1891,8 +1891,8 @@ must be green. **Never merged by the build** (PENDING-HUMAN).
   repo_plan_max_min`);
 - `src/code0/builds/routes.py` (only: `BuildSummary.kind` / `repo`, `needs_you` for `awaiting_approval`,
   `BuildDetail.repo_change` from `repo.service.describe` — the stub returns None — and `demo_url` null for repo
-  changes); `src/code0/builds/retry.py`, `src/code0/builds/iterate.py`, `src/code0/export/routes.py` (only:
-  the `repo_change` 409s of spec/api.md); `src/code0/demos/partial.py` (only: `demo_ref` → None for a repo
+  changes); `src/code0/worker/failures.py` (only: the three new `FailureKind` names in the taxonomy); `src/code0/builds/retry.py`, `src/code0/builds/iterate.py`, `src/code0/export/routes.py` (only:
+  the `repo_change` 409s of spec/api.md); `src/code0/demos/partial.py` (only: `demo_ref` → `False` — no demo — for a repo
   change); `src/code0/zer0/tools.py` (only: `list_builds` and `get_build` see `kind = 'mvp'` builds only — a
   repo change's id is "No such build." until R4);
 - `src/code0/config.py` (only: `github_source` `Literal["zer0","pat"]` with the local-only rule,
@@ -1909,7 +1909,9 @@ must be green. **Never merged by the build** (PENDING-HUMAN).
   `tests/unit/builds/test_lifecycle_repo.py`, `tests/unit/core/test_config_github.py`,
   `tests/integration/builds/test_repo_kind_guards.py`; `tests/unit/core/test_migration_conventions.py` (only:
   `test_0007_is_checked`); `tests/unit/core/test_migration_0004.py`, `…_0005.py`, `…_0006.py` (only: the head is
-  now `0007_repo_changes`).
+  now `0007_repo_changes`); `tests/integration/builds/test_builds_api.py`, `tests/unit/builds/
+  test_lifecycle_edges.py`, `tests/unit/builds/test_retry_rules.py` (only: adjusted to the R3-B contracts — the
+  `kind` / `repo` keys, the two new statuses, the kind guards).
 
 **Required tests R3-B:**
 1. Migration (scratch DB at `0006_multi_tenant` with one build): `upgrade` → `builds.kind = 'mvp'` on the old
@@ -1983,7 +1985,8 @@ must be green. **Never merged by the build** (PENDING-HUMAN).
   (+ statuses) from knobs `add_check(repo, sha, name, status, conclusion)`, `add_status(repo, sha, context,
   state, target_url)`, `add_deployment(repo, sha, environment, url, state, production=False)`; a test-only
   admin endpoint `POST /_fake/tokens {token, org, permissions}` (127.0.0.1 only) so a separate fake-exchange
-  process can register tokens; CLI gains `--seed owner/name=DIR` (repeatable);
+  process can register tokens; `fail_next` / `redirect_next` act on REST calls only — a git (clone / push)
+  failure is simulated by patching the fake's `_handle_git` in the test; CLI gains `--seed owner/name=DIR` (repeatable);
 - new `tests/fixtures/repo_pyapp/` — the fixture tenant repo: `pyproject.toml` (`name "greeter"`,
   `requires-python ">=3.12"`, no runtime dependencies, `[dependency-groups] dev = ["pytest>=8"]`,
   `[tool.pytest.ini_options] testpaths = ["tests"]`), `uv.lock` (generated with `uv lock` in that directory and
@@ -2061,8 +2064,10 @@ must be green. **Never merged by the build** (PENDING-HUMAN).
   `tests/integration/tenancy/test_cross_tenant_export_download.py` (only: the `export_owner_only` case →
   202 into `acme-org`, B's token never on A's repos), `tests/e2e/test_ui_fake.py` (only: the Phase 4 server
   `PORT_P4` switches to `CODE0_GITHUB_SOURCE=zer0` with a fake exchange connecting `smalltech` and `acme`; R2-F
-  test 8 → an `acme` editor sees **Export to GitHub**; a `beta` editor sees `export-unavailable` "Connect GitHub
-  for your team in Zer0 to export."), `tests/e2e/e2e_support.py` (only: new helpers `start_fake_github(seed=…)`
+  test 8 → an `acme` editor sees **Export to GitHub**; a `beta` editor sees **Export to GitHub** (a dev-login user always has a
+  stand-in subject, so `github_available` is true) and pressing it shows the plain 409 sentence "Connect GitHub
+  for your team in Zer0 first." (`export-error`) — the `export-unavailable` line is reachable only where no GitHub
+  access is configured at all), `tests/e2e/e2e_support.py` (only: new helpers `start_fake_github(seed=…)`
   and `start_fake_exchange(connect=…, github_url=…)` — subprocesses through the fakes' CLIs, URLs parsed from
   their first line, stopped by the server teardown); new `tests/integration/export/test_export_zer0.py`.
 
@@ -2349,6 +2354,14 @@ the fake's `main` sha = the seed sha; the push log = exactly `[refs/heads/code0/
 contain no `*GITHUB*` / `GH_TOKEN` name, and no stored stream chunk or log under the data dir contains `ghs_fake_`
 or `z0d_`; a `smalltech` viewer gets 404 on the build; the server log has `event=claude_call` lines with kinds
 `repo_plan` and `repo_change` and an `event=publish outcome=opened` line.
+
+**As built (R3-H):** beyond the list above, the slice adds `watching` to `RepoChange` and `repo.pr` to the
+`BuildSummary` (spec/api.md), two timer segments (`awaiting_approval`, `publishing` in `builds/timers.py`
+`STATUS_STAGES`), `tests/e2e/worker_env_probe.py` records the NAMES of GitHub-like env variables (`github_like`),
+and the Playwright tests (4 on `PORT_R3`: one journey for tests 1, 2, 3, 5, 6 and 8, the beta case (4), a viewer
+without the card, the acme export (7)) use the rail ids of spec/ui.md → "As built (R3-H)". The real e2e logs `event=publish_opened` (not a
+`publish` event with an `outcome`) and allows the two plain settings `CODE0_GITHUB_API_URL` / `CODE0_GITHUB_SOURCE`
+in a worker's env (names only; no credential name).
 
 **Gate R3-H:** the R3 slice gate with `code0_r2p3_r3h_1_test`, the Playwright command run with
 `CODE0_SHOTS_DIR=/Users/sai/workspace/code/.code0-reviews/round2-p3-shots` → green and the four screenshots

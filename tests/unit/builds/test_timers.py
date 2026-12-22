@@ -87,3 +87,17 @@ def test_moving_to_running_ends_the_queued_segment():
     live = timers.compute(build(started=s0 + timedelta(seconds=17)), evs[:3], now=s0 + timedelta(seconds=60))
     assert live["stages"] == [{"stage": "queued", "started_at": s0.isoformat(),
                                "ended_at": (s0 + timedelta(seconds=17)).isoformat(), "seconds": 17}]
+
+
+def test_repo_change_waits_for_approval_and_publishing_are_stages():
+    """R3-H: ``awaiting_approval`` and ``publishing`` statuses open their own rail segments, closed by the next
+    status; the worker's own ``repo_*`` stage events sit between them."""
+    evs = [ev("status", 0, status="queued"), ev("status", 1, status="running"),
+           ev("stage", 1, stage="repo_plan"), ev("status", 6, status="awaiting_approval"),
+           ev("status", 36, status="queued"), ev("status", 37, status="running"),
+           ev("stage", 37, stage="repo_work"), ev("stage", 50, stage="repo_test"),
+           ev("status", 55, status="publishing"), ev("status", 56, status="succeeded")]
+    t = timers.compute(build(started=at(1), finished=at(56)), evs, now=at(90))
+    assert [(s["stage"], s["seconds"]) for s in t["stages"]] == [
+        ("queued", 60), ("repo_plan", 300), ("awaiting_approval", 1800), ("queued", 60), ("repo_work", 780),
+        ("repo_test", 300), ("publishing", 60)]

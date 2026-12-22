@@ -65,7 +65,7 @@ no web-font download: Montserrat is used only where installed, so the page makes
 request), headings 700 with tight tracking (display `h1` 40px on phones → 56px from 960 px, line-height
 1.1, letter-spacing −0.02em; section `h2` 28px → 36px), eyebrow labels 13px uppercase 600 with
 letter-spacing .18em in `--muted`, body 16–17px with line-height 1.6; layout rhythm — one centred column
-max 1200 px with side padding `max(16px, 4%)`, sections 64 px apart (40 px on phones), 16 px-radius panels
+max 1200 px with side padding `max(16px, 4%)`, sections 64 px apart (80 px on phones: 40 px of padding above and below each), 16 px-radius panels
 with 1 px `--line` borders, 6 px-radius buttons in weight 600; the product-line wordmark pattern — the
 product's own name with its `0` in the accent colour (`code<span class="zero">0</span>`). **Not shared:**
 the Zer0 wordmark, any logo file (`logo*.svg`), copy, the chat widget (`embed.js`), analytics scripts,
@@ -456,6 +456,16 @@ Headings (UI polish round 1): the code area is **"Get the code"** and the chat *
   `?repo=<full_name>`).
 - Timeline rows: `approved` (green check), `plan_revision` (amber), `pr_opened` (big green row with the PR
   link; grey when draft); the plan's `needs_you` row is amber like other needs-you rows.
+- **As built (R3-H):** the rail's seven steps are `stage-queued` Waiting, `stage-repo_plan` Reading, `stage-plan`
+  Plan (done as soon as a plan exists; no time of its own), `stage-awaiting_approval` Approval, `stage-repo_work`
+  Working, `stage-repo_test` Testing (also `repo_shots`) and `stage-done` Pull request (also `publishing`); the
+  Approval and Pull request durations come from the timers' `awaiting_approval` / `publishing` status segments.
+  While a revised plan is being written the plan card is replaced by "code0 is revising the plan" with "Changes
+  asked for". `revisions_left` starts at 3 ("3 revisions left"). The test line is `Tests passed — <command>
+  (2 passed, 1 s)` with the command in `<code>` (no literal backticks). A finished change's page polls every
+  30 s for 40 minutes so CI and the preview show up; the PR panel's "Preview" says "No preview deploy reported
+  yet" only while `watching`. The builds list's `repo.pr` gives the row's "View PR" link and the Draft badge.
+  The home page's `/?repo=<owner/name>` opens the Change a repo card with that repo chosen.
 
 ## Screen 4 — Settings (`/settings`, Phase 4, admins only; Round 2 R2: any team's admins — below)
 - Heading "Settings — <tenant>"; section **Claude login** (`claude-login`, not a live region): which

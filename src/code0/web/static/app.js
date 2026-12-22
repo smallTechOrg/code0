@@ -133,7 +133,26 @@
   }
 
   // Status badge text + tone for a BuildSummary.
+  // Round 2 R3: a repo change's badge follows its own state (the list rows and the build header).
+  function repoStatusInfo(b) {
+    var state = b.repo && b.repo.state;
+    var pr = (b.repo && b.repo.pr) || (b.repo_change && b.repo_change.pr) || null;
+    if (b.status === "awaiting_approval" || state === "awaiting_approval") return { text: "Needs your approval", tone: "amber" };
+    if (b.status === "publishing" || state === "publishing") return { text: "Opening pull request", tone: "blue" };
+    if (b.status === "succeeded") return pr && pr.draft ? { text: "Draft PR", tone: "grey" } : { text: "PR opened", tone: "green" };
+    if (b.status === "queued" || b.status === "running") {
+      if (state === "planning") return { text: "Planning", tone: b.status === "queued" ? "grey" : "blue" };
+      if (state === "working") return { text: b.status === "queued" ? "Queued" : "Working", tone: b.status === "queued" ? "grey" : "blue" };
+      if (state === "testing") return { text: "Testing", tone: "blue" };
+    }
+    return null;
+  }
+
   function statusInfo(b) {
+    if (b.kind === "repo_change") {
+      var repoInfo = repoStatusInfo(b);
+      if (repoInfo) return repoInfo;
+    }
     switch (b.status) {
       case "intake": return { text: "Asking you questions", tone: "amber" };
       case "queued": return { text: b.queue_position ? "Queued #" + b.queue_position : "Queued", tone: "grey" };
@@ -151,6 +170,8 @@
     intake: "Questions", queued: "Waiting for a slot", build_started: "Starting", spec: "Writing the plan",
     scaffold: "Setting up the project", phase: "Building the app", gate: "Testing",
     verify: "Checking the demo", done: "Done",
+    repo_plan: "Reading the repository", awaiting_approval: "Waiting for your approval", repo_work: "Making the change",
+    repo_test: "Testing", repo_shots: "Taking screenshots", publishing: "Opening the pull request",
   };
   function stageLabel(stage) { return stage ? (STAGE_LABELS[stage] || stage) : ""; }
   // "It stopped while: building the app"
@@ -172,6 +193,15 @@
 
   // spec/api.md → POST /api/builds answer_timeout_min (null = the server default)
   var ANSWER_TIMEOUT_CHOICES = [5, 15, 30, 60, 120, 240, 480];
+
+  // An API error as DOM nodes: its sentence, plus Zer0's own sentence in small text when it gave one
+  // (spec/ui.md → Round 2 R3: the github_* errors carry detail.zer0).
+  function errorNodes(e) {
+    var nodes = [e && e.message ? e.message : "Something went wrong."];
+    var zer0 = e && e.detail && typeof e.detail.zer0 === "string" ? e.detail.zer0 : "";
+    if (zer0) nodes.push(el("span", { class: "muted small error-zer0", testid: "error-zer0", text: " " + zer0 }));
+    return nodes;
+  }
 
   function isAdmin() { return !!state.me && state.me.role === "admin"; }
 
@@ -380,7 +410,7 @@
     parseTime: parseTime, fmtClock: fmtClock, fmtFull: fmtFull, fmtDuration: fmtDuration, fmtAgo: fmtAgo,
     statusInfo: statusInfo, stageLabel: stageLabel, stagePhrase: stagePhrase, isTerminal: isTerminal,
     isEditor: isEditor, isAdmin: isAdmin, fmtMinutes: fmtMinutes, ANSWER_TIMEOUT_CHOICES: ANSWER_TIMEOUT_CHOICES,
-    showError: showError, boot: boot, ApiError: ApiError, TROUBLE: TROUBLE,
+    errorNodes: errorNodes, showError: showError, boot: boot, ApiError: ApiError, TROUBLE: TROUBLE,
     safeAppUrl: safeAppUrl, safeHttpUrl: safeHttpUrl, safeHref: safeHref, announce: announce, setTabState: setTabState,
     setOpen: setOpen, setupDisclosures: setupDisclosures, textForm: textForm,
   };

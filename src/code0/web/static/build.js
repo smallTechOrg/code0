@@ -21,16 +21,29 @@
     { key: "gate", label: "Testing", stages: ["gate", "verify"] },
     { key: "done", label: "Demo", stages: ["done"] },
   ];
+  // A repo change's rail (spec/ui.md → Round 2 R3): Waiting → Reading → Plan → Approval → Working → Testing →
+  // Pull request. "Plan" has no stage of its own: it is done as soon as a plan exists.
+  var REPO_RAIL = [
+    { key: "queued", label: "Waiting", stages: ["queued"] },
+    { key: "repo_plan", label: "Reading", stages: ["repo_plan"] },
+    { key: "plan", label: "Plan", stages: [] },
+    { key: "awaiting_approval", label: "Approval", stages: ["awaiting_approval"] },
+    { key: "repo_work", label: "Working", stages: ["repo_work"] },
+    { key: "repo_test", label: "Testing", stages: ["repo_test", "repo_shots"] },
+    { key: "done", label: "Pull request", stages: ["publishing", "done"] },
+  ];
+  var REPO_STAGE_STEP = { queued: 0, repo_plan: 1, awaiting_approval: 3, repo_work: 4, repo_test: 5, repo_shots: 5,
+                          publishing: 6, done: 6 };
   var ICONS = {
     stage: "●", status: "○", progress: "▸", subagent: "◆", gate_pass: "✓", gate_fail: "✗",
     commit: "⤓", note: "i", intake_round: "?", brief_ready: "≡", needs_you: "!", answered: "✓",
     assumed: "~", paused: "◷", resumed: "↻", demo_ready: "★", failed: "✗", done: "✓", cancelled: "■",
-    retry: "↺",
+    retry: "↺", approved: "✓", plan_revision: "✎", pr_opened: "⎇",
   };
   var HINT_MIN = 3, HINT_MAX = 2000;
   var QUIET_KINDS = { progress: true, subagent: true, commit: true, gate_pass: true, gate_fail: true, note: true };
   var ANNOUNCE_KINDS = { needs_you: true, paused: true, resumed: true, failed: true, demo_ready: true, done: true,
-                         cancelled: true, retry: true };
+                         cancelled: true, retry: true, approved: true, plan_revision: true, pr_opened: true };
   var STALE_S = 180;
   var MOBILE_TIMELINE = 8;
 
@@ -48,6 +61,8 @@
   var notifyBusy = false;    // a notify switch request is in flight
   var layoutMode = null;     // "live" | "terminal" — the section order last applied
   var focusNext = null;      // "answer" | "retry" | "cancel" — focus the new state's heading after render
+
+  function isRepo() { return !!(build && build.kind === "repo_change" && build.repo_change); }
 
   // ---- data ----------------------------------------------------------------------------------
   async function load() {
@@ -80,6 +95,11 @@
   function schedulePoll() {
     clearTimeout(pollTimer);
     if (build && c.isTerminal(build.status)) {
+      // an opened pull request: CI and the preview deploy show up for a while (the watcher runs 30 min)
+      if (isRepo() && build.repo_change.pr && Date.now() - PAGE_LOADED < 40 * 60 * 1000) {
+        pollTimer = setTimeout(load, 30000);
+        return;
+      }
       // a failed build can still be retried by another editor: look again now and then
       if (build.status === "failed" && build.can_retry) pollTimer = setTimeout(load, 30000);
       // another revision of this lineage is still running: keep its status in the chat history fresh
@@ -98,8 +118,9 @@
   function render() {
     document.getElementById("loading").hidden = true;
     document.getElementById("build-root").hidden = false;
-    var title = build.title || "New idea";
+    var title = isRepo() ? "Change to " + build.repo_change.repo_full_name : (build.title || "New idea");
     document.getElementById("build-title").textContent = title;
+    renderRepoRequest();
     renderMeta();
     var st = c.statusInfo(build);
     var badge = document.getElementById("build-status");
@@ -114,6 +135,7 @@
     renderCards();
     renderBrief();
     renderHistory();
+    renderPlan();
     renderResult();
     renderRevision();
     renderLiving();
@@ -132,15 +154,50 @@
     var meta = document.getElementById("build-meta");
     c.clear(meta);
     var who = (build.created_by && (build.created_by.name || build.created_by.email)) || "someone";
+    if (isRepo()) {
+      var rc = build.repo_change;
+      meta.appendChild(document.createTextNode("Started by " + who + " · from " + rc.base_branch + " @ " +
+                                               String(rc.base_sha || "").slice(0, 7) + " · created "));
+      meta.appendChild(el("time", { datetime: build.created_at, title: c.fmtFull(build.created_at),
+                                    class: "ago", text: c.fmtAgo(build.created_at) }));
+      var repoUrl = c.safeHttpUrl(rc.repo_url);
+      if (repoUrl) {
+        meta.appendChild(document.createTextNode(" · "));
+        meta.appendChild(el("a", { href: repoUrl, target: "_blank", rel: "noopener", testid: "repo-link",
+                                   text: rc.repo_full_name }));
+      }
+      return;
+    }
     meta.appendChild(document.createTextNode(
       "Started by " + who + " · " + scopeLabel() + " · created "));
     meta.appendChild(el("time", { datetime: build.created_at, title: c.fmtFull(build.created_at),
                                   class: "ago", text: c.fmtAgo(build.created_at) }));
   }
 
+  // The request under the title: plain text, the first 300 characters and "Show all".
+  var REQUEST_PREVIEW = 300;
+  var requestOpen = false;
+  function renderRepoRequest() {
+    var line = document.getElementById("repo-request-line");
+    var text = document.getElementById("repo-request-text");
+    var more = document.getElementById("repo-request-more");
+    if (!isRepo()) { line.hidden = true; return; }
+    var full = String(build.repo_change.request || "");
+    var long = full.length > REQUEST_PREVIEW;
+    line.hidden = false;
+    text.textContent = "“" + (long && !requestOpen ? full.slice(0, REQUEST_PREVIEW).trimEnd() + "…" : full) + "”";
+    more.hidden = !long;
+    more.textContent = requestOpen ? "Show less" : "Show all";
+    more.setAttribute("aria-expanded", requestOpen ? "true" : "false");
+    if (!more.dataset.wired) {
+      more.dataset.wired = "1";
+      more.addEventListener("click", function () { requestOpen = !requestOpen; renderRepoRequest(); });
+    }
+  }
+
   // H2: the DOM order follows what matters now (live: what's happening; terminal: the outcome).
-  var LIVE_ORDER = ["build-head", "needs-you", "result", "highlights", "brief", "living", "qa-history"];
-  var DONE_ORDER = ["build-head", "result", "living", "highlights", "brief", "qa-history", "needs-you"];
+  var LIVE_ORDER = ["build-head", "needs-you", "repo-plan", "result", "highlights", "brief", "living", "qa-history"];
+  var DONE_ORDER = ["build-head", "result", "repo-plan", "living", "highlights", "brief", "qa-history", "needs-you"];
   function applyLayout() {
     var mode = c.isTerminal(build.status) ? "terminal" : "live";
     if (mode === layoutMode) return;
@@ -156,9 +213,11 @@
 
   // H4: "(!) Needs you — Title — code0" etc., and a status-coloured favicon.
   function renderTabTitle() {
-    var title = (build.title || "New idea") + " — code0";
+    var title = (isRepo() ? "Change to " + build.repo_change.repo_full_name : (build.title || "New idea")) + " — code0";
     var pending = (build.cards || []).some(function (cd) { return cd.status === "pending"; });
-    if (pending && !c.isTerminal(build.status)) c.setTabState("(!) Needs you — ", title, "amber");
+    if (isRepo() && build.status === "awaiting_approval") c.setTabState("(!) Approve the plan — ", title, "amber");
+    else if (isRepo() && build.status === "succeeded") c.setTabState("✓ Pull request opened — ", title, "green");
+    else if (pending && !c.isTerminal(build.status)) c.setTabState("(!) Needs you — ", title, "amber");
     else if (build.status === "succeeded") c.setTabState(build.demo_url ? "✓ Demo ready — " : "✓ Finished — ", title, "green");
     else if (build.status === "failed") c.setTabState("✗ Failed — ", title, "red");
     else if (build.status === "paused") c.setTabState("⏸ Paused — ", title, "amber");
@@ -172,6 +231,10 @@
     if (what === "answer") {
       target = document.querySelector("#needs-you .needs-title");
     } else if (what === "retry" || what === "cancel") {
+      target = document.querySelector("#result h2");
+    } else if (what === "plan") {
+      target = document.querySelector("#repo-plan h2, #result h2");
+    } else if (what === "result") {
       target = document.querySelector("#result h2");
     }
     if (what === "answer" && !target && openCards().length) return;  // the next card is still rendering
@@ -307,13 +370,12 @@
     return "";
   }
 
-  function renderRail() {
-    var rail = document.getElementById("stage-rail");
-    c.clear(rail);
+  // The steps of an ordinary build: [{key, label, cls, note, time}] and the index of the current one.
+  function buildRailItems() {
     var rs = railState();
     var paused = build.status === "paused";
     var sliced = events.some(isPart);
-    var current = null, doneCount = 0;
+    var items = [];
     rs.info.forEach(function (x, i) {
       var cls = "pending", note = "";
       // building parts run inside "Building" even when the agent never names a phase
@@ -328,18 +390,69 @@
       else if (x.step.key === "phase" && (cls === "current" || cls === "done")) note = latestProgress();
       var secs = x.secs + (cls === "current" ? sinceFetch() : 0);
       var time = x.has ? c.fmtDuration(secs) : (cls === "skipped" ? "—" : "");
-      if (i === rs.cur) current = { i: i, cls: cls, label: x.step.label, time: time };
-      if (cls === "done") doneCount += 1;
-      rail.appendChild(el("li", { class: "rail-step rail-" + cls, testid: "stage-" + x.step.key,
-                                  dataset: { state: cls }, "aria-current": cls === "current" ? "step" : null }, [
-        el("span", { class: "rail-label", text: x.step.label }),
-        el("span", { class: "rail-time", testid: "stage-time-" + x.step.key, text: time }),
-        note ? el("span", { class: "rail-note", text: note }) : null,
+      items.push({ key: x.step.key, label: x.step.label, cls: cls, note: note, time: time });
+    });
+    return { items: items, cur: rs.cur };
+  }
+
+  // The steps of a repo change, from its state (never from the events alone: "Plan" has no stage of its own).
+  function repoRailItems() {
+    var rc = build.repo_change, st = rc.state, status = build.status;
+    var stages = (build.timers && build.timers.stages) || [];
+    var paused = status === "paused";
+    var cur;
+    if (status === "succeeded") cur = 6;
+    else if (status === "failed" || status === "cancelled") {
+      var at = REPO_STAGE_STEP[failedStage()];
+      cur = at === undefined ? (rc.plan_version ? 3 : 1) : at;
+    }
+    else if (st === "planning") cur = status === "queued" ? 0 : 1;
+    else if (st === "awaiting_approval") cur = 3;
+    else if (st === "working") cur = 4;
+    else if (st === "testing") cur = 5;
+    else cur = 6;
+    var items = [];
+    REPO_RAIL.forEach(function (step, i) {
+      var segs = stages.filter(function (sg) { return step.stages.indexOf(sg.stage) >= 0; });
+      var secs = segs.reduce(function (n, sg) { return n + (sg.seconds || 0); }, 0);
+      var cls = "pending", note = "";
+      if (i < cur) cls = "done";
+      else if (i === cur) {
+        if (status === "succeeded") cls = "done";
+        else if (status === "failed") cls = "failed";
+        else if (status === "cancelled") cls = "skipped";
+        else cls = paused ? "paused" : "current";
+      }
+      if (cls === "paused") note = "Paused (usage limit)";
+      else if (cls === "current" && status === "queued" && i > 0) note = "Waiting for a slot";
+      else if (cls === "current" && i === 3) note = "Needs an editor";
+      var open = segs.some(function (sg) { return !sg.ended_at; });
+      if (cls === "current" || cls === "paused") secs += open ? sinceFetch() : 0;
+      items.push({ key: step.key, label: step.label, cls: cls, note: note,
+                   time: segs.length ? c.fmtDuration(secs) : "" });
+    });
+    return { items: items, cur: cur };
+  }
+
+  function renderRail() {
+    var rail = document.getElementById("stage-rail");
+    c.clear(rail);
+    var model = isRepo() ? repoRailItems() : buildRailItems();
+    var items = model.items;
+    var current = null, doneCount = 0;
+    items.forEach(function (x, i) {
+      if (i === model.cur && model.cur >= 0) current = { i: i, cls: x.cls, label: x.label, time: x.time };
+      if (x.cls === "done") doneCount += 1;
+      rail.appendChild(el("li", { class: "rail-step rail-" + x.cls, testid: "stage-" + x.key,
+                                  dataset: { state: x.cls }, "aria-current": x.cls === "current" ? "step" : null }, [
+        el("span", { class: "rail-label", text: x.label }),
+        el("span", { class: "rail-time", testid: "stage-time-" + x.key, text: x.time }),
+        x.note ? el("span", { class: "rail-note", text: x.note }) : null,
       ]));
     });
     // M1: the phone's compact line ("Step 5 of 7 · Building · 8m 20s")
     var summary = document.getElementById("rail-summary");
-    var n = RAIL.length;
+    var n = items.length;
     if (!current) summary.textContent = "Getting ready";
     else if (build.status === "succeeded") {
       summary.textContent = doneCount >= n ? "Done · all " + n + " steps"
@@ -351,8 +464,28 @@
   }
 
   // H3: what is happening, and whether anything is needed from the person.
+  // Round 2 R3: the sentences of a repo change that differ from a build's (null = use the build's).
+  function repoNowText() {
+    var rc = build.repo_change, editor = c.isEditor();
+    if (build.status === "awaiting_approval") {
+      return { tone: "amber", text: editor ? "The plan is ready — an editor needs to approve it below."
+                                           : "The plan is ready — waiting for an editor to approve it." };
+    }
+    if (build.status === "publishing") {
+      return rc.publish_error
+        ? { tone: "amber", text: "code0 couldn't open the pull request yet — see below." }
+        : { tone: "", text: "code0 is pushing branch " + rc.branch + " and opening the pull request." };
+    }
+    if (build.status === "running" && rc.state === "planning") {
+      return { tone: "", text: "code0 is reading the repository and writing a plan." };
+    }
+    return null;
+  }
+
   function nowText() {
     var editor = c.isEditor();
+    var repoNow = isRepo() ? repoNowText() : null;
+    if (repoNow) return repoNow;
     var pending = (build.cards || []).some(function (cd) { return cd.status === "pending"; });
     if (build.status === "waiting" || (build.status === "intake" && pending)) {
       return { tone: "amber", text: editor ? "code0 is waiting for your answer below."
@@ -695,6 +828,32 @@
     });
   }
 
+  // The plan card (repo changes): re-rendered only when what it shows changed, so typed feedback survives.
+  var planKey = null;
+  var planCtx = {
+    update: function (b, focus) {
+      build = b;
+      fetchedAt = Date.now();
+      if (focus) focusNext = focus;
+      render();
+      schedulePoll();
+      scheduleRefresh();
+    },
+    reload: function () { load(); },
+  };
+
+  function renderPlan() {
+    var box = document.getElementById("repo-plan");
+    if (!isRepo()) { box.hidden = true; return; }
+    var key = window.code0repo.planSignature(build);
+    if (key === planKey) return;
+    planKey = key;
+    c.clear(box);
+    var card = window.code0repo.planCard(build, planCtx);
+    if (card) box.appendChild(card);
+    box.hidden = !card;
+  }
+
   function cancelledBy() {
     for (var i = events.length - 1; i >= 0; i--) if (events[i].kind === "cancelled") return events[i].title;
     return "Cancelled";
@@ -708,6 +867,13 @@
   }
 
   function resultSignature() {
+    if (isRepo()) {
+      var rc = build.repo_change;
+      return JSON.stringify(["repo", build.status, build.failure_reason, build.failure_kind, build.output_tail, build.stage,
+        c.isEditor(), build.status === "cancelled" ? cancelledBy() : "",
+        [rc.state, rc.pr, rc.tests, rc.summary, rc.risks, rc.shots, rc.shots_note, rc.preview_url, rc.ci, rc.watch_note,
+         rc.watching, rc.publish_error, rc.can_publish, rc.repo_full_name]]);
+    }
     var pd = build.partial_demo;
     return JSON.stringify([build.status, build.demo_url, build.result_summary, build.failure_reason,
       build.output_tail, build.stage, build.can_retry, build.retry_count, build.max_retries,
@@ -744,6 +910,7 @@
     resultKey = key;
     var box = document.getElementById("result");
     c.clear(box);
+    if (isRepo()) { renderRepoResult(box); return; }
     if (build.status === "succeeded") {
       var panel = el("section", { class: "card result-ok", testid: "result-ok" });
       panel.appendChild(el("h2", { tabindex: "-1", text: build.demo_url ? "Your demo is ready" : "Build finished" }));
@@ -786,6 +953,27 @@
     }
   }
 
+  function renderRepoResult(box) {
+    var rc = build.repo_change;
+    if (build.status === "publishing") {
+      box.appendChild(window.code0repo.publishPanel(build, planCtx));
+    } else if (build.status === "succeeded") {
+      box.appendChild(window.code0repo.prPanel(build));
+    } else if (build.status === "failed") {
+      box.appendChild(failurePanel());
+    } else if (build.status === "cancelled") {
+      var cancelled = el("section", { class: "card result-cancelled", testid: "cancelled" }, [
+        el("h2", { tabindex: "-1", text: cancelledBy() })]);
+      if (rc.pr) {
+        var url = c.safeHttpUrl(rc.pr.url);
+        cancelled.appendChild(el("p", { class: "small", testid: "cancelled-pr" }, [
+          "Pull request #" + rc.pr.number + " was already opened. ",
+          url ? el("a", { href: url, target: "_blank", rel: "noopener", text: "Open it on GitHub" }) : null]));
+      }
+      box.appendChild(cancelled);
+    }
+  }
+
   // H11: reason → what you can do → (collapsed) technical details.
   function failurePanel() {
     var tail = (build.output_tail || "").split("\n").slice(-40).join("\n");
@@ -797,13 +985,19 @@
             : null,
     ]);
     var actions = el("div", { class: "failure-actions", testid: "failure-actions" }, [el("h3", { text: "What you can do" })]);
-    var pd = partialDemo();
-    if (pd) actions.appendChild(pd);
-    actions.appendChild(hintRetry());
-    actions.appendChild(el("p", { class: "small", testid: "failure-new-build" }, [
-      "Or ", el("a", { href: "/", text: "start a new build" }), " with a fresh idea."]));
+    if (isRepo()) {
+      actions.appendChild(el("p", { class: "small", testid: "failure-new-change" }, [
+        el("a", { href: "/?repo=" + encodeURIComponent(build.repo_change.repo_full_name), class: "btn btn-primary",
+                  testid: "start-new-change", text: "Start a new change" })]));
+    } else {
+      var pd = partialDemo();
+      if (pd) actions.appendChild(pd);
+      actions.appendChild(hintRetry());
+      actions.appendChild(el("p", { class: "small", testid: "failure-new-build" }, [
+        "Or ", el("a", { href: "/", text: "start a new build" }), " with a fresh idea."]));
+    }
     f.appendChild(actions);
-    var hist = hintHistory();
+    var hist = isRepo() ? null : hintHistory();
     if (hist) f.appendChild(hist);
     if (tail.trim()) {
       f.appendChild(el("details", { class: "failure-tech", testid: "failure-tech" }, [
@@ -909,6 +1103,7 @@
   var exportWatching = null;  // export id being polled every 2 s
   var exportPoll = null;
   var exportErr = "";         // the last start-export refusal (plain sentence)
+  var exportErrZer0 = "";     // Zer0's own sentence for it, when it gave one (detail.zer0)
   var historyOpen = false;    // the live page's collapsed revision history
 
   function enc(v) { return encodeURIComponent(v); }
@@ -941,6 +1136,7 @@
   }
 
   function renderLiving() {
+    if (isRepo()) { document.getElementById("living").hidden = true; return; }
     var terminal = c.isTerminal(build.status);
     var show = (build.lineage || []).length > 1 || (terminal && !!build.download_url);
     document.getElementById("living").hidden = !show;
@@ -969,7 +1165,7 @@
   function renderCodeActions(terminal, force) {
     var area = document.getElementById("living-code");
     var ex = latestExport();
-    var key = JSON.stringify([terminal, build.download_url, build.github_available, c.isEditor(), ex, exportErr]);
+    var key = JSON.stringify([terminal, build.download_url, build.github_available, c.isEditor(), ex, exportErr, exportErrZer0]);
     if (key === livingKeys.code && !force) return;
     livingKeys.code = key;
     c.clear(area);
@@ -987,7 +1183,11 @@
     }
     var line = exportStatusLine(ex);
     if (line) area.appendChild(line);
-    if (exportErr) area.appendChild(el("p", { class: "form-error", testid: "export-error", role: "alert", text: exportErr }));
+    if (exportErr) {
+      area.appendChild(el("p", { class: "form-error", testid: "export-error", role: "alert" },
+        [exportErr, exportErrZer0 ? el("span", { class: "muted small error-zer0", testid: "export-error-zer0",
+                                                 text: " " + exportErrZer0 }) : null]));
+    }
   }
 
   function exportButton(ex) {
@@ -1026,12 +1226,14 @@
     btn.disabled = true;
     btn.textContent = "Exporting…";
     exportErr = "";
+    exportErrZer0 = "";
     try {
       var res = await c.api("POST", "/api/builds/" + enc(buildId) + "/export/github", {});
       exportLocal = res && res.export ? res.export : null;
       if (exportLocal) watchExport(exportLocal.id);
     } catch (e) {
       exportErr = e.message;
+      exportErrZer0 = e.detail && typeof e.detail.zer0 === "string" ? e.detail.zer0 : "";
       if (e.status === 409) scheduleRefresh();
     }
     renderCodeActions(c.isTerminal(build.status), true);
@@ -1199,6 +1401,15 @@
       el("time", { class: "t-time muted small", datetime: ev.created_at, title: c.fmtFull(ev.created_at),
                    text: c.fmtAgo(ev.created_at) }),
     ]);
+    if (ev.kind === "pr_opened") {
+      var prUrl = ev.detail && c.safeHttpUrl(ev.detail.url);
+      row.classList.toggle("k-pr_draft", !!(ev.detail && ev.detail.draft));
+      if (prUrl) {
+        row.querySelector(".t-body").appendChild(
+          el("a", { href: prUrl, target: "_blank", rel: "noopener", class: "btn btn-small", testid: "timeline-pr-link",
+                    text: "Open pull request" }));
+      }
+    }
     if (ev.kind === "demo_ready") {
       var url = build && build.demo_url ? build.demo_url : "/apps/" + encodeURIComponent(buildId) + "/";
       row.querySelector(".t-body").appendChild(

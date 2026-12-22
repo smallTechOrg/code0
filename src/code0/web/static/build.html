@@ -26,6 +26,8 @@
       <div class="build-head-grid">
         <div class="head-title">
           <h1 id="build-title" data-testid="build-title" tabindex="-1">New idea</h1>
+          <p class="repo-request" id="repo-request-line" hidden><span id="repo-request-text" data-testid="repo-request-text"></span>
+            <button type="button" class="btn btn-link btn-inline" id="repo-request-more" data-testid="repo-request-more" aria-expanded="false" hidden>Show all</button></p>
         </div>
         <div class="head-status" data-testid="head-status">
           <span class="badge" id="build-status" data-testid="build-status"></span>
@@ -57,6 +59,7 @@
       <p class="sr-only" id="now-announcer" data-testid="now-announcer" role="status"></p>
     </section>
     <section id="needs-you" data-testid="needs-you" aria-label="Questions for you" hidden></section>
+    <section id="repo-plan" data-testid="repo-plan" aria-label="The plan" hidden></section>
     <section id="result" data-testid="result"></section>
     <section class="card living" id="living" data-testid="living" hidden>
       <div id="living-code"></div>
@@ -85,6 +88,7 @@
   </div>
 </main>
 <script src="/static/app.js"></script>
+<script src="/static/repo.js"></script>
 <script src="/static/build.js"></script>
 </body>
 </html>

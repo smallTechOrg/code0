@@ -1902,3 +1902,286 @@ def test_r2_long_slug_chip_no_horizontal_scroll_at_375(server4, browser, tenant)
     page.goto(server4.url + "/settings")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     page.context.close()
+
+
+# ---- Round 2 R3-H: change a repo — pick, plan, revise, approve, pull request (own server, fake CLI + fakes) --
+
+PORT_R3 = 8019
+DB_NAME_R3 = "code0_r3h_e2e_test"
+R3_REPO = "acme-org/greeter"
+R3_REQUEST = "On the home page, change the heading from \"Hello, world\" to \"Hello there\" and update its test."
+R3_TESTS = "python3 -m unittest discover -s tests -q"
+
+
+@pytest.fixture(scope="module")
+def github_r3(tmp_path_factory):
+    fake = start_fake_github(GITHUB_TOKEN, tmp_path_factory.mktemp("github_r3"),
+                             seed={R3_REPO: FIXTURES / "repo_pyapp"})
+    yield fake
+    fake.stop()
+
+
+@pytest.fixture(scope="module")
+def exchange_r3(github_r3):
+    """``acme`` and ``smalltech`` have GitHub connected; ``beta`` does not."""
+    fake = start_fake_exchange({"acme": "acme-org", "smalltech": "smallTechOrg"}, github_r3.url)
+    yield fake
+    fake.stop()
+
+
+@pytest.fixture(scope="module")
+def server_r3(tmp_path_factory, github_r3, exchange_r3):
+    from cryptography.fernet import Fernet
+
+    base = tmp_path_factory.mktemp("ui_fake_r3")
+    url = db_url(DB_NAME_R3)
+    prepare_database(url)
+    scenario = base / "scenario"
+    shutil.copytree(FIXTURES / "intake" / "e2e", scenario)
+    shutil.copy(FIXTURES / "streams" / "build_happy.jsonl", scenario / "build.jsonl")
+    for f in (FIXTURES / "streams" / "repo_change_ok").glob("*.jsonl"):     # picked by the prompt (repo sessions)
+        shutil.copy(f, scenario / f.name)
+    srv = start_server(PORT_R3, {
+        "CODE0_ENV_FILE": "", "CODE0_DATABASE_URL": url, "CODE0_CLAUDE_BIN": FAKE_CLAUDE_BIN,
+        "FAKE_CLAUDE_SCENARIO": str(scenario), "FAKE_CLAUDE_RECORD": str(base / "claude-calls.jsonl"),
+        "CODE0_INTAKE_MIN_ROUNDS": "1", "CODE0_INTAKE_MAX_ROUNDS": "2",
+        "CODE0_SESSION_SECRET": "e2e-secret-" + "v" * 40, "CODE0_NOTIFIER": "none",
+        "CODE0_GITHUB_SOURCE": "zer0", "CODE0_GITHUB_API_URL": github_r3.url,
+        "CODE0_ZER0_ISSUER": exchange_r3.url, "CODE0_ZER0_CLIENT_SECRET": exchange_r3.client_secret,
+        "CODE0_CREDENTIALS_STORE": "db", "CODE0_CREDENTIALS_KEY": Fernet.generate_key().decode(),
+        **worker_probe_env(base / "worker-probe.jsonl"),
+    }, data_dir=base / "data", log_path=base / "server.log")
+    yield srv
+    stop_server(srv)
+
+
+def _fits(page: Page, what: str) -> None:
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), what
+
+
+def _loaded(page: Page, testid: str, nth: int = 0) -> None:
+    """The ``<img data-testid=…>`` is visible and decoded (``naturalWidth > 0``)."""
+    expect(page.get_by_test_id(testid).nth(nth)).to_be_visible()
+    page.wait_for_function(
+        "([id, n]) => { const i = document.querySelectorAll(`[data-testid=\"${id}\"]`)[n];"
+        " return !!i && i.complete && i.naturalWidth > 0; }", arg=[testid, nth], timeout=20_000)
+
+
+def _delay_change_posts(page: Page, ms: int = 1500) -> None:
+    """Hold ``POST /api/changes`` for ``ms`` in the page itself, so "Copying the repository…" can be seen."""
+    page.add_init_script(
+        "(() => { const f = window.fetch.bind(window); window.fetch = async (u, o) => {"
+        f" if (String(u).endsWith('/api/changes')) await new Promise(r => setTimeout(r, {ms}));"
+        " return f(u, o); }; })();")
+
+
+def test_r3_acme_plans_revises_approves_and_gets_a_pull_request(server_r3, github_r3, browser):
+    main_before = github_r3.bare_ref(R3_REPO)
+    assert main_before
+    page = _team_page(browser, server_r3, "acme", "editor")
+    _delay_change_posts(page)
+    page.goto(server_r3.url + "/")
+    api = Api(server_r3.url, "editor-acme@example.com", "editor", tenant="acme")
+    build_id = None
+    try:
+        # 1. the card loads the status, the search lists the repo, arrow keys + Enter pick it
+        card = page.get_by_test_id("repo-form")
+        expect(card).to_be_visible()
+        expect(card.get_by_role("heading", name="Change one of your repos")).to_be_visible()
+        expect(page.get_by_test_id("repo-unavailable")).to_have_count(0)
+        expect(page.get_by_test_id("repo-start")).to_be_disabled()
+        page.get_by_test_id("repo-search").fill("greet")
+        option = page.get_by_test_id("repo-option").filter(has_text=R3_REPO)
+        expect(option).to_have_count(1)
+        expect(option).to_contain_text("updated")
+        page.get_by_test_id("repo-search").press("ArrowDown")
+        expect(option).to_be_focused()
+        option.press("Enter")
+        expect(page.get_by_test_id("repo-selected")).to_have_text(f"{R3_REPO} · main")
+        expect(page.get_by_test_id("repo-start")).to_be_disabled()      # no request yet
+        page.get_by_test_id("repo-request").fill("short")
+        expect(page.get_by_test_id("repo-hint")).to_be_visible()
+        expect(page.get_by_test_id("repo-start")).to_be_disabled()
+        page.get_by_test_id("repo-request").fill(R3_REQUEST)
+        expect(page.get_by_test_id("repo-start")).to_be_enabled()
+        r2_shot(page, "r3-repo-form-1280")
+        page.get_by_test_id("repo-start").click()
+        expect(page.get_by_test_id("repo-start")).to_have_text("Copying the repository…")
+        expect(page.get_by_test_id("repo-start")).to_have_attribute("aria-busy", "true")
+        expect(page.get_by_test_id("repo-busy-note")).to_be_visible()
+        expect(page).to_have_url(re.compile(r"/b/b_[a-z0-9]+$"), timeout=60_000)
+        build_id = page.url.rsplit("/", 1)[1]
+
+        # the build page: header, rail, then the plan card
+        expect(page.get_by_test_id("build-title")).to_have_text(f"Change to {R3_REPO}")
+        expect(page.get_by_test_id("repo-request-text")).to_contain_text("Hello there")
+        expect(page.get_by_test_id("repo-link")).to_have_attribute("href", re.compile(re.escape(R3_REPO)))
+        expect(page.get_by_test_id("build-meta")).to_contain_text("from main @")
+        expect(page.get_by_test_id("stage-repo_plan")).to_contain_text("Reading")
+        expect(page.get_by_test_id("download-repo")).to_have_count(0)
+        expect(page.get_by_test_id("iterate-submit")).to_have_count(0)
+        plan = page.get_by_test_id("plan-card")
+        expect(plan).to_be_visible(timeout=240_000)
+        expect(plan.get_by_role("heading", name="code0's plan")).to_be_visible()
+        expect(plan.get_by_test_id("plan-version")).to_have_count(0)
+        expect(plan.get_by_test_id("plan-files").locator("tbody tr")).to_have_count(2)
+        expect(plan.get_by_test_id("plan-files")).to_contain_text("greet/app.py")
+        expect(plan.get_by_test_id("plan-tests")).to_contain_text(R3_TESTS)
+        _loaded(page, "plan-mock")
+        expect(plan.get_by_test_id("plan-pages")).to_contain_text("Home")
+        expect(page.get_by_test_id("stage-awaiting_approval")).to_have_attribute("data-state", "current")
+        expect(page.get_by_test_id("stage-plan")).to_have_attribute("data-state", "done")
+        expect(page.get_by_test_id("now-text")).to_contain_text("an editor needs to approve it below")
+        expect(page.get_by_test_id("build-status")).to_have_text("Needs your approval")
+        expect(plan.get_by_test_id("plan-approve")).to_be_visible()
+        r2_shot(page, "r3-plan-card-1280")
+
+        # 5. the home list while it waits
+        page.goto(server_r3.url + "/")
+        row = page.locator(f'[data-testid="build-row"][data-id="{build_id}"]')
+        expect(row.get_by_test_id("repo-chip")).to_have_text("repo change")
+        expect(row.get_by_test_id("build-row-status")).to_have_text("Needs your approval")
+        expect(row.get_by_test_id("row-demo-link")).to_have_count(0)
+        strip = page.get_by_test_id("needs-you-strip-row").filter(has_text=R3_REPO)
+        expect(strip).to_have_text(re.compile(rf"{re.escape(R3_REPO)}:\s*the plan is waiting for your approval\s*Review plan"))
+        strip.get_by_test_id("needs-you-answer").click()
+        expect(page.get_by_test_id("plan-card")).to_be_visible()
+
+        # 3. a viewer sees the same plan read-only
+        viewer = _team_page(browser, server_r3, "acme", "viewer")
+        viewer.goto(f"{server_r3.url}/b/{build_id}")
+        expect(viewer.get_by_test_id("plan-card")).to_be_visible()
+        expect(viewer.get_by_test_id("plan-viewer")).to_have_text("An editor can approve this plan.")
+        expect(viewer.get_by_test_id("plan-approve")).to_have_count(0)
+        expect(viewer.get_by_test_id("plan-revise")).to_have_count(0)
+        expect(viewer.get_by_test_id("now-text")).to_contain_text("waiting for an editor to approve it")
+        viewer.context.close()
+
+        # 2. ask for changes → planning → version 2
+        page.get_by_test_id("plan-revise").locator("summary").click()
+        expect(page.get_by_test_id("plan-revisions-left")).to_have_text("3 revisions left")
+        page.get_by_test_id("plan-feedback").fill("no")
+        page.get_by_test_id("plan-feedback-submit").click()
+        expect(page.get_by_test_id("plan-error")).to_contain_text("3–2000 characters")
+        page.get_by_test_id("plan-feedback").fill("Keep the old endpoint working too")
+        page.get_by_test_id("plan-feedback-submit").click()
+        expect(page.get_by_test_id("build-status")).to_have_text(re.compile("Planning|Queued"))
+        expect(page.get_by_test_id("plan-feedback-history")).to_contain_text("Keep the old endpoint working too")
+        expect(page.get_by_test_id("plan-card").get_by_test_id("plan-version")).to_contain_text(
+            "version 2", timeout=240_000)
+        expect(page.get_by_test_id("plan-feedback-history")).to_contain_text("Keep the old endpoint working too")
+        expect(page.get_by_test_id("plan-card")).to_contain_text("and keep the API")
+        _loaded(page, "plan-mock")
+        page.get_by_test_id("plan-revise").locator("summary").click()
+        expect(page.get_by_test_id("plan-revisions-left")).to_have_text("2 revisions left")
+        expect(page.locator('[data-testid="timeline-item"][data-kind="plan_revision"]')).to_have_count(1)
+
+        # 6. a phone: the plan card fits and its files table stacks
+        page.set_viewport_size({"width": 375, "height": 800})
+        expect(page.get_by_test_id("rail-summary")).to_contain_text("Step 4 of 7 · Approval")
+        _fits(page, "plan card at 375")
+        assert page.evaluate("getComputedStyle(document.querySelector('[data-testid=plan-files] tbody tr')).display") == "block"
+        r2_shot(page, "r3-plan-card-375")
+        page.set_viewport_size({"width": 1280, "height": 900})
+
+        # approve → the card collapses → the pull request
+        page.get_by_test_id("plan-approve").click()
+        expect(page.get_by_test_id("plan-approved")).to_contain_text("Plan approved by Editor", timeout=30_000)
+        expect(page.get_by_test_id("plan-feedback-history")).to_be_visible()
+        panel = page.get_by_test_id("pr-panel")
+        expect(panel).to_be_visible(timeout=300_000)
+        expect(panel.get_by_role("heading", name="Pull request #1")).to_be_visible()
+        expect(panel.get_by_test_id("pr-state")).to_have_text("Ready for review")
+        expect(panel.get_by_test_id("pr-tests")).to_contain_text(f"Tests passed — {R3_TESTS}")
+        _loaded(page, "pr-shot-before")
+        _loaded(page, "pr-shot-after")
+        pr = api.get(f"/api/builds/{build_id}").json()["repo_change"]["pr"]
+        assert pr["draft"] is False and pr["url"].startswith(github_r3.url)
+        expect(panel.get_by_test_id("pr-link")).to_have_attribute("href", pr["url"])
+        expect(panel.get_by_test_id("pr-link")).to_have_attribute("target", "_blank")
+        expect(panel.get_by_test_id("pr-no-merge")).to_have_text("code0 never merges — review and merge it on GitHub.")
+        expect(panel.get_by_test_id("pr-ci")).to_be_visible()
+        expect(panel.get_by_test_id("pr-preview")).to_be_visible()
+        expect(page.get_by_test_id("stage-done")).to_have_attribute("data-state", "done")
+        expect(page.get_by_test_id("build-status")).to_have_text("PR opened")
+        expect(page.locator('[data-testid="timeline-item"][data-kind="approved"]')).to_have_count(1)
+        expect(page.locator('[data-testid="timeline-item"][data-kind="pr_opened"]')).to_contain_text("Pull request #1 opened")
+        expect(page.get_by_test_id("timeline-pr-link")).to_have_attribute("href", pr["url"])
+        expect(page.get_by_test_id("cancel-build")).to_be_hidden()
+        assert github_r3.bare_ref(R3_REPO) == main_before            # the base branch was never touched
+        assert github_r3.bare_ref(R3_REPO, f"refs/heads/code0/{build_id}")
+        r2_shot(page, "r3-pr-panel-1280")
+        page.set_viewport_size({"width": 375, "height": 800})
+        _fits(page, "pull request panel at 375")
+        assert page.evaluate("getComputedStyle(document.querySelector('.pr-shot-pair')).gridTemplateColumns.split(' ').length") == 1
+        page.set_viewport_size({"width": 1280, "height": 900})
+
+        # 5. the home row after: "PR opened" + View PR; and the phone's collapsed card behind its toggle
+        page.goto(server_r3.url + "/")
+        row = page.locator(f'[data-testid="build-row"][data-id="{build_id}"]')
+        expect(row.get_by_test_id("build-row-status")).to_have_text("PR opened")
+        expect(row.get_by_test_id("row-pr-link")).to_have_attribute("href", pr["url"])
+        expect(page.get_by_test_id("needs-you-strip-row").filter(has_text=R3_REPO)).to_have_count(0)
+        page.set_viewport_size({"width": 375, "height": 800})
+        expect(page.get_by_test_id("repo-form")).to_be_hidden()
+        toggle = page.get_by_test_id("repo-form-toggle")
+        expect(toggle).to_be_visible()
+        toggle.click()
+        expect(page.get_by_test_id("repo-form")).to_be_visible()
+        expect(page.get_by_test_id("repo-search")).to_be_focused()
+        _fits(page, "change a repo card at 375")
+        # a started change on this repo shows its row and "Start a new change" links back with ?repo=
+        page.goto(f"{server_r3.url}/?repo={R3_REPO}")
+        expect(page.get_by_test_id("repo-selected")).to_have_text(f"{R3_REPO} · main")
+    finally:
+        if build_id and api.get(f"/api/builds/{build_id}").json()["status"] not in TERMINAL_STATUSES:
+            _cancel_and_wait(api, build_id)
+        api.close()
+        page.context.close()
+
+
+def test_r3_beta_editor_without_a_connection_sees_why_there_is_no_form(server_r3, browser):
+    editor = _team_page(browser, server_r3, "beta", "editor")
+    expect(editor.get_by_test_id("repo-unavailable")).to_have_text("Connect GitHub for your team in Zer0 first.")
+    expect(editor.get_by_test_id("repo-unavailable-detail")).to_contain_text("GitHub is not connected for beta")
+    expect(editor.get_by_test_id("repo-unavailable-admin")).to_have_count(0)
+    for gone in ("repo-start", "repo-search", "repo-request"):
+        expect(editor.get_by_test_id(gone)).to_have_count(0)
+    editor.context.close()
+
+    admin = _team_page(browser, server_r3, "beta", "admin")
+    expect(admin.get_by_test_id("repo-unavailable")).to_have_text("Connect GitHub for your team in Zer0 first.")
+    expect(admin.get_by_test_id("repo-unavailable-admin")).to_contain_text("Agent links")
+    admin.goto(server_r3.url + "/settings")
+    section = admin.get_by_test_id("github-settings")
+    expect(section.get_by_test_id("github-message")).to_have_text("Connect GitHub for your team in Zer0 first.")
+    expect(section.get_by_test_id("github-zer0-message")).to_contain_text("GitHub is not connected for beta")
+    expect(section.get_by_test_id("github-account")).to_be_hidden()
+    expect(section.get_by_test_id("github-howto")).to_contain_text("github:code.write")
+    admin.context.close()
+
+    acme = _team_page(browser, server_r3, "acme", "admin")
+    acme.goto(server_r3.url + "/settings")
+    expect(acme.get_by_test_id("github-account")).to_have_text("GitHub through Zer0: connected to acme-org.")
+    acme.context.close()
+
+
+def test_r3_viewers_get_no_change_a_repo_card(server_r3, browser):
+    viewer = _team_page(browser, server_r3, "acme", "viewer")
+    expect(viewer.get_by_test_id("viewer-note")).to_be_visible()
+    for gone in ("repo-form", "repo-form-toggle", "repo-start"):
+        expect(viewer.get_by_test_id(gone)).to_have_count(0)
+    viewer.context.close()
+
+
+def test_r3_acme_build_export_goes_to_acme_org_on_the_r3_server(server_r3, github_r3, browser):
+    page, api, build_id = _finished_build_as(server_r3, browser, "acme", "a tiny acme page to export, r3h")
+    try:
+        page.get_by_test_id("export-github").click()
+        expect(page.get_by_test_id("export-status")).to_contain_text("Exported to acme-org/", timeout=60_000)
+        assert page.get_by_test_id("export-link").inner_text().startswith("acme-org/")
+    finally:
+        if api.get(f"/api/builds/{build_id}").json()["status"] not in TERMINAL_STATUSES:
+            _cancel_and_wait(api, build_id)
+        api.close()
+        page.context.close()
