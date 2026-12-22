@@ -618,6 +618,37 @@ def start_fake_exchange(connect: dict[str, str], github_url: str,
     return FakeExchangeProc(url, client_secret, proc)
 
 
+def _load_fixture_module(filename: str, name: str):
+    import importlib.util
+
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, FIXTURES / filename)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+def start_fake_signer(*, exchange: dict | None = None):
+    """Round 2 R4-E: a ``FakeZer0Signer`` running IN this process (so a test mints ``X-Zer0-Identity`` tokens
+    with ``signer.mint_identity(...)`` / ``mint_unlinked(...)``), serving discovery + the JWKS; one URL is the
+    server's ``CODE0_ZER0_ISSUER`` and token endpoint. ``exchange`` (optional) attaches a ``FakeZer0Exchange``:
+    ``{"github_url": <fake GitHub URL>, "connect": {"acme": "acme-org", ...}, "client_secret": S}`` — reachable as
+    ``signer.exchange`` (``fail_next(...)``, ``requests``) and ``signer.client_secret``. The caller calls
+    ``signer.stop()``."""
+    signer = _load_fixture_module("fake_zer0_signer.py", "code0_tests_fake_zer0_signer").FakeZer0Signer().start()
+    signer.client_secret = ""
+    if exchange is not None:
+        mod = _load_fixture_module("fake_zer0_exchange.py", "code0_tests_fake_zer0_exchange")
+        secret = exchange.get("client_secret") or "e2e-fake-zer0-secret-" + "x" * 16
+        ex = mod.FakeZer0Exchange(client_id="code0", client_secret=secret,
+                                  github=exchange.get("github_url"), signer=signer)
+        ex.connected.update(exchange.get("connect") or {})
+        signer.exchange = ex
+        signer.client_secret = secret
+    return signer
+
+
 # ---- close-out: a real build, then a real iterate (tests/e2e/test_real_build_iterate.py) -----------------
 
 

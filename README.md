@@ -176,20 +176,69 @@ then talks only to the service's internal API and reads/writes only `builds/<id>
 signed URLs. Locally this is the same (the local runner applies it): `CODE0_INTERNAL_URL` defaults to
 the service's own address; nothing to configure.
 
-**Builds from Slack — the Zer0 MCP surface (`CODE0_MCP_TOKEN`).** With `CODE0_MCP_TOKEN` set, code0
-serves MCP (Streamable HTTP, stateless, JSON responses) at `/mcp` for Zer0: tools `list_builds`,
-`get_build` (viewers) and `start_build` (editors; always skips the questions, Slack notifications on, shown
-as "Started from Slack" on the build page and with a Slack mark in the list). Each call needs
-`Authorization: Bearer <CODE0_MCP_TOKEN>` (else HTTP 401) **and** Zer0's signed `X-Zer0-Identity`
-(RS256 from `CODE0_ZER0_ISSUER`'s JWKS, `aud` = `code0`, `tenant` = any valid Zer0 tenant id — Round 2 R2);
-every tool runs in that tenant, and the person's Zer0 role for code0 decides what they may do. Unset `CODE0_MCP_TOKEN` → `/mcp` answers 404.
-Generate a token: `uv run python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+**Zer0 MCP (Round 2 R4) — code0 from Slack and from Claude (`CODE0_MCP_TOKEN`).** With `CODE0_MCP_TOKEN` set,
+code0 serves MCP (Streamable HTTP, stateless, JSON responses) at `/mcp` for Zer0. Each call needs
+`Authorization: Bearer <CODE0_MCP_TOKEN>` (else HTTP 401) **and** Zer0's signed `X-Zer0-Identity` (RS256 from
+`CODE0_ZER0_ISSUER`'s JWKS, `aud` = `code0`, `tenant` = a Zer0 tenant id); every tool runs as that person in
+that tenant, and their Zer0 role for code0 decides what they may do. A write tool also refuses an unlinked Slack
+person and a replayed identity (`jti`). Unset `CODE0_MCP_TOKEN` → `/mcp` answers 404. Generate a token:
+`uv run python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
-**Zer0 registration (PENDING-HUMAN).** A Zer0 operator adds code0 to Zer0's configured MCP servers
-(`AgentRegistry`): name `code0`, URL `<PUBLIC_URL>/mcp` (Streamable HTTP, JSON responses), bearer = the
-value of `CODE0_MCP_TOKEN` (in production the secret `code0-mcp-token`), and gives people `editor` on
-code0 in `/admin/t/smalltech` (Round 2 R2: in `/admin/t/<tenant>` of every team that should use code0). Then in Slack: "start a code0 build: a page that tracks our team's lunch
-orders" → confirm → Zer0 replies with the build link; "list my code0 builds" shows it.
+| Tool | Role | What it does |
+|---|---|---|
+| `list_builds` | viewer | builds and repo changes of the team (`status`, `kind`, `mine`, `limit`) with links and `pr_url` |
+| `get_status` | viewer | one build, repo change (plan, tests, pull request, `next_step`) or code question (`a_…`, its asker only); `get_build` is its alias for one round |
+| `start_build` | editor | build an app from an idea (skips the questions) |
+| `start_repo_change` | editor | plan a change to a GitHub repo of the team; a bare name means `<the team's org>/<name>` |
+| `approve_repo_change` | editor | approve exactly the plan version the person saw (Zer0 shows a Confirm); code0 then changes, tests and opens a pull request — never a push to the default branch, never a merge |
+| `publish_repo_change` | editor | open the pull request when the approver's GitHub access lapsed before it opened |
+| `ask_code` | viewer | a read-only answer about a repo's code from a short `ask` worker execution (no secrets; `Read`/`Grep`/`Glob` only); answers inside the call or returns the question id |
+
+A tool that needs GitHub borrows the person's `github:read` / write token from Zer0 (the token exchange:
+`CODE0_GITHUB_SOURCE=zer0`, `CODE0_ZER0_CLIENT_SECRET`); an MCP identity is first exchanged for a 30-minute
+delegation. Details: spec/api.md → "Round 2 R4 — Zer0 MCP tools".
+
+**Try the tools locally with the fakes** (no real GitHub, no real Zer0; the same setup as
+`tests/e2e/test_mcp_zer0.py`):
+
+```sh
+# 1. a fake GitHub seeded with a repo, and a fake Zer0 (identity signer + token exchange) connecting acme → acme-org
+uv run python tests/fixtures/fake_github.py --port 8081 --token ghp_local_fake --root /tmp/code0-fake-gh \
+    --seed acme-org/greeter=tests/fixtures/repo_pyapp &
+uv run python tests/fixtures/fake_zer0_signer.py --port 8082 --client-secret local-fake-secret \
+    --exchange-github-url http://127.0.0.1:8081 --connect acme=acme-org &
+# 2. code0 pointed at them (a real or fake Claude CLI, as for any build)
+CODE0_MCP_TOKEN=local-mcp-bearer CODE0_ZER0_ISSUER=http://127.0.0.1:8082 CODE0_ZER0_CLIENT_SECRET=local-fake-secret \
+    CODE0_GITHUB_SOURCE=zer0 CODE0_GITHUB_API_URL=http://127.0.0.1:8081 CODE0_RUNNER=local CODE0_PORT=8010 uv run python -m code0
+# 3. an identity (the fake signer mints one: ?tenant=&role=&sub=&linked=) and a call with the real MCP client
+IDENTITY=$(curl -s 'http://127.0.0.1:8082/_fake/identity?tenant=acme&role=viewer' | uv run python -c "import json,sys; print(json.load(sys.stdin)['identity'])")
+uv run python - <<EOF
+import asyncio, httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+async def main():
+    headers = {"Authorization": "Bearer local-mcp-bearer", "X-Zer0-Identity": "$IDENTITY"}
+    async with httpx2.AsyncClient(headers=headers, timeout=300) as http:
+        async with Client(streamable_http_client("http://127.0.0.1:8010/mcp", http_client=http), mode="legacy", cache=None) as c:
+            r = await c.call_tool("ask_code", {"repo": "acme-org/greeter", "question": "Which file implements /api/greet?"})
+            print(r.structured_content)
+asyncio.run(main())
+EOF
+```
+
+(Each identity is single-use for a write tool: mint a fresh one per call. Use a database and data dir meant for
+experiments, not your dev one.)
+
+**Zer0 registration (PENDING-HUMAN — spec/architecture.md → "R4 deploy plan").** code0 is in Zer0's **agent
+registry** (`src/main/resources/agents.json` in the zer0 repo: code0's URL, MCP URL and sign-in redirect URI; the
+zer0 PR of R4), not in `MCP_AGENTS`. Steps, in order: (1) `deploy/deploy.sh --apply` from the R4 commit (migration
+`0008_code_asks`; no env/secret/IAM change); (2) merge the infra PR (secrets `zer0-mcp-token-code0` and
+`zer0-oidc-secret-code0`), then **copy** the values of `code0-mcp-token` and `code0-zer0-client-secret` into them
+— the same values, never new ones; (3) merge the zer0 PR and run zer0's **Deploy** workflow; (4) in
+`/admin/t/<tenant>` give people `editor` (or `viewer`, enough for `ask_code` and status) on code0, and enable the
+`code0 → github` link with `github:read` (plus `github:code.write` for changes). Then in Slack: "ask code0 what
+the greeter repo's /api/greet returns", "change the heading in the greeter repo" → approve → a pull request.
+See deploy/README.md → "Round 2 R4".
 
 **Try it locally:** apply the migration; `CODE0_DEV_LOGIN=1 CODE0_CREDENTIALS_STORE=db uv run python -m
 code0`; on a succeeded build type a change in **Ask for a change** → a new revision page opens and
@@ -224,7 +273,7 @@ as `admin` → **Settings** → **Claude login** → paste a `claude setup-token
   and stores it: `printf %s "$TOKEN" | gcloud secrets versions add code0-github-token --data-file=-`.
   **PENDING-DEPLOY:** `deploy.sh` mounts `code0-github-token` → `CODE0_GITHUB_TOKEN` on the service only
   (the secret container is Terraform's; without a version the mount is skipped).
-- **PENDING-HUMAN (Zer0 MCP registration):** register code0 in Zer0's `AgentRegistry` as above.
+- **PENDING-HUMAN (Zer0 MCP registration):** code0 is registered through Zer0's agent registry (Round 2 R4, above).
   **PENDING-DEPLOY:** Terraform creates the `code0-mcp-token` secret container; a human adds its value
   (a generated token, see above) as a version, and `deploy.sh` mounts it (`:latest`) as `CODE0_MCP_TOKEN`
   on the service only. `deploy.sh` does not create or generate secrets.
@@ -340,6 +389,7 @@ uv run pytest -q                              # unit + integration: fake CLI, re
 CODE0_REAL_CLAUDE=1 uv run pytest -q          # + small real-CLI tests (uses Pro quota)
 uv run python scripts/spike_cli.py            # scaffold CLI spike: four "SPIKE … PASS" lines (~90 s)
 uv run pytest tests/e2e/test_ui_fake.py -q    # headless-browser walks (Playwright, fake CLI + fake GitHub / Zer0; ports 8011, 8014, 8015, 8019)
+uv run pytest tests/e2e/test_mcp_zer0.py -q  # the Zer0 MCP tools against a live server with the real MCP client (fakes; port 8020, own DB code0_r4_mcp_test)
 uv run pytest tests/e2e/test_landing.py -q    # landing page + dark home at 375/1280 (Playwright; port 8017, own DB code0_r1l_e2e_test; screenshots to $CODE0_SHOTS_DIR when set)
 ```
 
@@ -352,6 +402,7 @@ CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_hint_retry.py 
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_iterate.py -q -s     # iterate (port 8014)
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_build_iterate.py -q -s  # real build, then iterate (port 8016)
 CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_repo_change.py -q -s    # real repo change on a fixture repo (port 8018)
+CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_ask_code.py -q -s       # real ask_code on a fixture repo (port 8021)
 ```
 
 `test_hint_retry.py` skips intake: it seeds a build whose brief demands an "unlock word" nobody has told
@@ -380,6 +431,11 @@ served as `acme-org/greeter` by the fake GitHub, through the fake Zer0 exchange.
 expects a **non-draft** pull request with passing tests, the heading changed on branch `code0/<id>`, `main`
 untouched, exactly one pushed ref, no GitHub or Zer0 secret in the worker's env or anywhere on disk, and
 the other team's viewer getting 404. Its database `code0_r3_real_test` is recreated by the test.
+
+`test_real_ask_code.py` spends one short session: a linked `acme` viewer asks `ask_code` about the fixture repo
+(`acme-org/greeter` on the fake GitHub, through the fake Zer0 exchange) and expects an answer naming `greet/app.py`
+and `Hello, Ada`, a `/blob/<sha>/` link, no GitHub or code0 secret in the worker's environment, one `claude_call`
+of kind `ask`, and nothing in storage outside `asks/<id>/`. Its database `code0_r4_real_test` is recreated by the test.
 
 Tests never read `.env`; they need the `code0_test` database (its name must end in `_test` — the
 suite drops and recreates its `public` schema).

@@ -102,6 +102,36 @@ secret are already deployed. In this order:
 now() WHERE kind = 'repo_change' AND status NOT IN ('succeeded','failed','cancelled');` then redeploy the previous
 image as below. The schema stays (expand-only).
 
+## Round 2 R4 — Zer0 MCP: repo changes, status and `ask_code` (PENDING-DEPLOY / PENDING-HUMAN)
+
+No `deploy.sh`, `cloudbuild.yaml`, `Dockerfile`, env, secret or IAM change for code0: a code question runs on the
+existing `code0-worker` job (`worker ask <id>`, a 900 s timeout set per execution), and `/health` shows
+`version: dev` until a later deploy sets `CODE0_VERSION`. In this order (spec/architecture.md → "R4 deploy plan"):
+
+1. **code0 first:** `deploy/deploy.sh --apply` from the R4 commit — `image` → `migrate` (`0008_code_asks`,
+   expand-only: the R3 revision keeps serving on it) → `job` → `demos` → `service` → `verify`. Until Zer0 is
+   updated nothing calls the new tools.
+2. **infra:** merge the infra PR after reading its plan (4 to add: `zer0-mcp-token-code0`, `zer0-oidc-secret-code0`
+   and two `zer0-run` accessor bindings). Then **copy** the values by hand — never generate new ones (a different
+   OIDC secret would break code0's sign-in):
+
+   ```sh
+   gcloud secrets versions access latest --secret code0-mcp-token --project ai-agent-boilerplate0 \
+     | gcloud secrets versions add zer0-mcp-token-code0 --data-file=- --project ai-agent-boilerplate0
+   gcloud secrets versions access latest --secret code0-zer0-client-secret --project ai-agent-boilerplate0 \
+     | gcloud secrets versions add zer0-oidc-secret-code0 --data-file=- --project ai-agent-boilerplate0
+   ```
+3. **zer0:** merge the zer0 PR (code0 in `agents.json`, the routing and fallback prompt), then run zer0's
+   **Deploy** workflow on `main` (it mounts the two secrets once they have versions). Check
+   `https://zer0.smalltech.in/admin`: the registry lists code0, and a code0 sign-in still works.
+4. **Per team** (Zer0 owners/admins): code0 roles for the people who use it from Slack; the `code0 → github` link
+   enabled with `github:read` (and `github:code.write` for changes).
+5. **Slack checks** (PENDING-HUMAN): ask code0 about a sandbox repo; start a repo change on it, approve, open the
+   pull request — never merged; delete the branch afterwards.
+
+**Rollback:** redeploy the R3 code0 image (the schema stays; `code_asks` is ignored). Removing code0's entry from
+zer0's `agents.json` (a zer0 PR) or unsetting the `zer0-mcp-token-code0` version stops Zer0 calling code0.
+
 ## Rollback
 
 ```sh

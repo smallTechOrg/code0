@@ -20,9 +20,11 @@ WATCHED = ("CODE0_DATABASE_URL", "CODE0_TEST_DATABASE_URL", "CLAUDE_CODE_OAUTH_T
 
 def snapshot(env: dict[str, str], argv: list[str]) -> dict:
     """``github_like``: the NAMES (never values) of every variable that looks like GitHub access — a repo
-    change's worker holds no GitHub token (tests/e2e/test_real_repo_change.py asserts it is empty)."""
+    change's worker holds no GitHub token (tests/e2e/test_real_repo_change.py asserts it is empty).
+    ``code0_names``: the NAMES of every ``CODE0_*`` variable (R4-E: tests/e2e/test_real_ask_code.py checks them)."""
     return {"argv": argv, "storage": env.get("CODE0_STORAGE"),
             "present": sorted(k for k in WATCHED if env.get(k)),
+            "code0_names": sorted(k for k in env if k.upper().startswith("CODE0_")),
             "github_like": sorted(k for k in env if "GITHUB" in k.upper() or k.upper() in ("GH_TOKEN", "GH_HOST"))}
 
 
