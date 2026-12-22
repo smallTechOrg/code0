@@ -703,3 +703,14 @@ def test_a_resumed_session_keeps_the_fix_rounds_already_used():
     repo._carry_fix_rounds(w2, lambda: box[0])
     box[0] = 2
     assert w2._state() == {"a": 1, "fix_rounds": 2} and w2._captured_state() == {"b": 2, "fix_rounds": 2}
+
+
+def test_the_change_session_never_loads_the_repos_own_settings(fake_claude, changing, run_worker, rt):
+    fake_claude.use(rt.STREAMS / "repo_change_ok")
+    b, claim = changing()
+    assert run_worker(b.id, claim) == "publishing", run_worker.last.output[-3000:]
+    calls = fake_claude.calls()
+    assert calls
+    for call in calls:
+        argv = call["argv"]
+        assert argv[argv.index("--setting-sources") + 1] == "user"

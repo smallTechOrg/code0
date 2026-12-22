@@ -727,7 +727,10 @@ else from `base.bundle`; `git checkout -B code0/<id>` at the bundle's `code0/<id
 2. CLI: the build argv (§4.3) **without** `--plugin-dir`, with `--disallowedTools AskUserQuestion Write Edit
    MultiEdit NotebookEdit` (reading tools and Bash stay: listing, `git log`, reading manifests; no ask bridge —
    `--mcp-config` is omitted while `--strict-mcp-config` stays, so no MCP server loads at all, and questions go
-   into the plan's `questions`); prompt `prompts/repo_plan.md`.
+   into the plan's `questions`); prompt `prompts/repo_plan.md`. **R4-D hardening:** both repo sessions (plan and
+   change) add `--setting-sources user`, so the tenant repo's own `.claude/settings.json` (hooks, `env` such as
+   `ANTHROPIC_BASE_URL`, permissions, extra directories) never loads; it does not affect `--mcp-config` or
+   `--plugin-dir`. The MVP build argv (§4.3) is unchanged: that repo is code0's own.
    Active-time cap: `config.repo_plan_max_min` (30) → failure `timeout` "Planning took longer than 30 minutes."
 3. Usage limit → §4.10 pause/park; after the reset the plan session starts **fresh** (no `--resume`: planning
    is cheap and the repo is unchanged). Transient errors → the §4.5 retry. `CODE0_BLOCKED <reason>` →
@@ -949,6 +952,7 @@ no checkpoint, no resume, no retry: a failed question is asked again by the pers
      --tools Read,Grep,Glob
      --disallowedTools Bash Write Edit MultiEdit NotebookEdit WebFetch WebSearch Task AskUserQuestion
      --max-turns 40
+     --setting-sources user
      --strict-mcp-config --mcp-config {"mcpServers":{}}
    ```
    No `--permission-mode` (the default mode: Read/Grep/Glob need no approval, anything else is refused in

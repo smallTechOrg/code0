@@ -16,11 +16,16 @@ EXPECTED = ["claude", "-p", "--output-format", "json", "--model", "claude-sonnet
             "--tools", "Read,Grep,Glob",
             "--disallowedTools", "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch",
             "Task", "AskUserQuestion",
-            "--max-turns", "40", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+            "--max-turns", "40", "--setting-sources", "user", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
 
 
 def test_the_default_argv_is_exactly_the_spec():
     assert cli.ask_argv(_settings()) == EXPECTED
+
+
+def test_repo_settings_never_load():
+    argv = cli.ask_argv(_settings())
+    assert argv[argv.index("--setting-sources") + 1] == "user"
 
 
 def test_no_permission_mode_plugin_or_resume():

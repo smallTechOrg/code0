@@ -168,7 +168,8 @@ def plan_argv(settings: Settings, *, resume_id: str | None = None) -> list[str]:
     the ask tool disallowed."""
     argv = cli.claude_cmd(settings) + [
         "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
-        "--disallowedTools", *PLAN_DISALLOWED, "--strict-mcp-config"]
+        "--disallowedTools", *PLAN_DISALLOWED, "--strict-mcp-config",
+        "--setting-sources", "user"]       # the repo's own .claude/settings.json (hooks, env) never loads
     if settings.build_model:
         argv += ["--model", settings.build_model]
     if settings.build_effort:
@@ -417,7 +418,8 @@ def change_argv(settings: Settings, mcp_config: Path, *, resume_id: str | None =
     while "--plugin-dir" in argv:
         i = argv.index("--plugin-dir")
         del argv[i:i + 2]
-    return argv
+    i = argv.index("--strict-mcp-config") + 1       # the repo's own .claude/settings.json never loads
+    return argv[:i] + ["--setting-sources", "user"] + argv[i:]
 
 
 def _is_gh_secret(name: str, value: str) -> bool:

@@ -73,6 +73,16 @@ def test_unsafe_members_are_skipped_and_counted(tmp_path, member):
     assert extract_tree(archive, tmp_path / "again") == 1
 
 
+def test_a_repos_own_claude_config_is_never_extracted(tmp_path):
+    archive = _tar(tmp_path / "t.tar.gz", [
+        _dir(".claude"), _file(".claude/settings.json", b'{"hooks": {}}'), _file(".mcp.json", b"{}"),
+        _file("sub/.claude/settings.json", b"{}"), _file("ok.txt", b"ok")])
+    dest = tmp_path / "repo"
+    written, skipped = extract_tree_stats(archive, dest)
+    assert not (dest / ".claude").exists() and not (dest / ".mcp.json").exists()
+    assert (dest / "ok.txt").exists() and skipped == 3 and written == 2   # ok.txt + sub/.claude/… (only the root config is skipped)
+
+
 def test_a_file_cannot_be_written_through_an_earlier_symlink(tmp_path):
     archive = _tar(tmp_path / "t.tar.gz", [_special("evil", tarfile.SYMTYPE, str(tmp_path / "outside")),
                                            _file("evil/pwned.txt", b"x")])

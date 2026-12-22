@@ -2843,7 +2843,7 @@ by the signer with `linked: true`, tenant `acme` unless named):
    repository is too big to read here."; regular files and directories land under the target only.
 4. **argv** (`test_ask_argv.py`): `ask_argv()` = `claude -p --output-format json --model claude-sonnet-5-5
    --effort low --tools Read,Grep,Glob --disallowedTools Bash Write Edit MultiEdit NotebookEdit WebFetch WebSearch
-   Task AskUserQuestion --max-turns 40 --strict-mcp-config --mcp-config {"mcpServers":{}}` (order as
+   Task AskUserQuestion --max-turns 40 --setting-sources user --strict-mcp-config --mcp-config {"mcpServers":{}}` (order as
    spec/agent.md §4.12); no `--permission-mode`, no `--plugin-dir`, no `--resume`; `CODE0_ASK_MODEL=opus` →
    `--model opus`; `CODE0_ASK_EFFORT=` (empty) → no `--effort`.
 5. **Flow** (`test_ask_flow.py`, worker subprocess via `worker_harness.run_ask`, fake CLI `ask_ok`, LocalRunner
@@ -2852,9 +2852,9 @@ by the signer with `linked: true`, tenant `acme` unless named):
    the question inside one `<user_text>` pair; the stored answer is the text between the markers; `files` =
    `[{path: "greet/app.py", line: 12, url: "<repo_url>/blob/<base_sha>/greet/app.py#L12"}, {path:
    "tests/test_app.py", line: null, url: …}]`; status `answered`; the worker exits 0; the worker's own environment
-   (probe record) holds no `CODE0_*` name other than `CODE0_ASK_CLAIM`, `CODE0_STORAGE` and `CODE0_INTERNAL_URL`
-   and no `*GITHUB*` / `GH_TOKEN` name; the CLI's environment
-   (`FAKE_CLAUDE_RECORD`) has no `CODE0_*` name, no `*GITHUB*` / `GH_TOKEN` name and no ask token; one
+   (probe record) holds no secret-bearing name (no database URL, session secret, token or credential name; only
+   settings such as `CODE0_INTERNAL_URL` and the fake GitHub's API URL) and no `GH_TOKEN` / `CODE0_GITHUB_TOKEN`; the
+   CLI's environment (`FAKE_CLAUDE_RECORD`) has no `CODE0_*` name, no `*GITHUB*` / `GH_TOKEN` name and no ask token; one
    `event=claude_call kind=ask` line.
 6. **Tool** (`test_mcp_ask_code.py`, MCP client, `github_world`): an `acme` **viewer**'s `ask_code {repo:
    "greeter", question: "What does /api/greet return?"}` → not `isError`, `{ask_id, repo: "acme-org/greeter",

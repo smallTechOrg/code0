@@ -83,6 +83,8 @@ def test_the_change_argv_has_the_bridge_config_and_no_plugin(settings, tmp_path,
     assert "--plugin-dir" in cli.build_argv(tmp_path / "mcp.json", s)         # the build argv would carry it
     argv = change_argv(s, tmp_path / "mcp.json", resume_id="sess-1")
     assert "--plugin-dir" not in argv
+    assert argv[argv.index("--setting-sources") + 1] == "user"
+    assert "--setting-sources" not in cli.build_argv(tmp_path / "mcp.json", s)       # MVP builds are ours: unchanged
     assert argv[argv.index("--mcp-config") + 1] == str(tmp_path / "mcp.json") and "--strict-mcp-config" in argv
     assert argv[-2:] == ["--resume", "sess-1"] and argv[argv.index("--disallowedTools") + 1] == "AskUserQuestion"
 

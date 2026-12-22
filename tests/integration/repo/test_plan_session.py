@@ -280,3 +280,14 @@ def test_a_plan_session_over_its_time_cap_fails_with_timeout(fake_claude, planni
     row_b, rc = rt.load(b.id)
     assert (row_b.status, row_b.failure_kind) == ("failed", "timeout")
     assert row_b.failure_reason.startswith("Planning took longer than ") and rc.plan is None
+
+
+def test_the_plan_session_never_loads_the_repos_own_settings(fake_claude, planning, run_worker, rt):
+    fake_claude.use(rt.STREAMS / "repo_change_ok")
+    b, claim = planning()
+    assert run_worker(b.id, claim) == "awaiting_approval"
+    calls = fake_claude.calls()
+    assert calls
+    for call in calls:
+        argv = call["argv"]
+        assert argv[argv.index("--setting-sources") + 1] == "user"

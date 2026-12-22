@@ -36,9 +36,11 @@ async def _body(request: Request) -> Any:
     declared = request.headers.get("content-length")
     if declared is not None and declared.isdigit() and int(declared) > BODY_MAX:
         raise AppError("payload_too_large", "That request is too large.")
-    raw = await request.body()
-    if len(raw) > BODY_MAX:
-        raise AppError("payload_too_large", "That request is too large.")
+    raw = b""
+    async for chunk in request.stream():      # stop reading once past the cap
+        raw += chunk
+        if len(raw) > BODY_MAX:
+            raise AppError("payload_too_large", "That request is too large.")
     try:
         return json.loads(raw or b"null")
     except ValueError:

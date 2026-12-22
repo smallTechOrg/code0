@@ -115,6 +115,7 @@ _PATTERNS = tuple(re.compile(p) for p in (
     r"sk-ant-[A-Za-z0-9_-]{10,}",
     r"ghs_[A-Za-z0-9]{20,}",
     r"gh[pousr]_[A-Za-z0-9]{20,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
     r"z0d_[A-Za-z0-9_-]{20,}",
     r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
@@ -246,6 +247,7 @@ def get_asks_runner() -> Any:
 _process_lock = threading.Lock()
 _mine: set[str] = set()          # questions started by this process (counted while open)
 _snapshotting = 0                # snapshots in progress in this process (no row yet)
+_snapshotting_by_tenant: dict[str, int] = {}
 
 
 def _lock_tenant(session: Session, tenant: str) -> None:
@@ -276,8 +278,14 @@ def _process_open(session: Session, now: datetime) -> int:
 
 def _check_limits(session: Session, tenant: str, now: datetime) -> None:
     _lock_tenant(session, tenant)
-    if _open_rows(session, tenant, now) >= TENANT_OPEN_MAX or _process_open(session, now) >= PROCESS_OPEN_MAX:
+    with _process_lock:
+        in_progress = _snapshotting_by_tenant.get(tenant, 0)
+    if _open_rows(session, tenant, now) + in_progress >= TENANT_OPEN_MAX or _process_open(session, now) >= PROCESS_OPEN_MAX:
         raise AppError("conflict", BUSY, detail={"reason": "asks_busy"})
+    _check_hourly(session, tenant, now)
+
+
+def _check_hourly(session: Session, tenant: str, now: datetime) -> None:
     hour = session.execute(select(func.count()).select_from(CodeAsk).where(
         CodeAsk.tenant == tenant, CodeAsk.created_at > now - timedelta(hours=1))).scalar_one()
     if hour >= TENANT_HOURLY_MAX:
@@ -339,17 +347,19 @@ def start_ask(session: Session, user: User, repo: str, question: str) -> CodeAsk
     now = utcnow()
     decision = precheck(session, user.tenant)
     _check_limits(session, user.tenant, now)
-    token = access.get_access(settings).borrow(session, user, [SCOPE_READ])
-    repo = _resolve_repo(repo, token.account) if not REPO_RE.match(repo or "") else repo.strip()
-    client = access.client_for(token, settings)
     tenant, user_id, pool = user.tenant, user.id, decision.pool
-    session.commit()
+    with _process_lock:          # counted from the moment the limits passed (still under the tenant lock)
+        _snapshotting += 1
+        _snapshotting_by_tenant[tenant] = _snapshotting_by_tenant.get(tenant, 0) + 1
+    client = None
+    stored = False
     ask_id = new_ask_id()
     storage = get_storage()
-    stored = False
-    with _process_lock:
-        _snapshotting += 1
     try:
+        token = access.get_access(settings).borrow(session, user, [SCOPE_READ])
+        repo = _resolve_repo(repo, token.account) if not REPO_RE.match(repo or "") else repo.strip()
+        client = access.client_for(token, settings)
+        session.commit()
         try:
             info = client.get_repo(repo)
         except GitHubError as e:
@@ -369,8 +379,10 @@ def start_ask(session: Session, user: User, repo: str, question: str) -> CodeAsk
         stored = True
         with session_scope() as s2:
             _lock_tenant(s2, tenant)
-            if _open_rows(s2, tenant, utcnow()) >= TENANT_OPEN_MAX:     # raced during the snapshot
+            now2 = utcnow()
+            if _open_rows(s2, tenant, now2) >= TENANT_OPEN_MAX:     # raced during the snapshot
                 raise AppError("conflict", BUSY, detail={"reason": "asks_busy"})
+            _check_hourly(s2, tenant, now2)
             code = new_token()
             s2.add(CodeAsk(
                 id=ask_id, tenant=tenant, user_id=user_id, repo_full_name=info.full_name, repo_id=info.id,
@@ -382,6 +394,11 @@ def start_ask(session: Session, user: User, repo: str, question: str) -> CodeAsk
     finally:
         with _process_lock:
             _snapshotting -= 1
+            left = _snapshotting_by_tenant.get(tenant, 1) - 1
+            if left > 0:
+                _snapshotting_by_tenant[tenant] = left
+            else:
+                _snapshotting_by_tenant.pop(tenant, None)
         close = getattr(client, "close", None)
         if close is not None:
             close()

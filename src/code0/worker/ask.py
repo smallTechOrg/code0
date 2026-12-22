@@ -69,6 +69,8 @@ def _target(root: Path, name: str) -> Path | None:
     parts = [p for p in name.split("/") if p not in ("", ".")]
     if not parts or any(p == ".." for p in parts):
         return None
+    if parts[0] in (".claude", ".mcp.json"):     # defence in depth: the CLI must never see a repo's own config
+        return None
     return root.joinpath(*parts)
 
 

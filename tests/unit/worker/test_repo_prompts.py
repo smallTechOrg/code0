@@ -65,5 +65,6 @@ def test_the_plan_argv_is_read_only_and_loads_no_plugin_or_mcp_server(settings):
     assert "--plugin-dir" not in argv and "--mcp-config" not in argv and "--strict-mcp-config" in argv
     i = argv.index("--disallowedTools")
     assert argv[i + 1:i + 6] == ["AskUserQuestion", "Write", "Edit", "MultiEdit", "NotebookEdit"]
+    assert argv[argv.index("--setting-sources") + 1] == "user"
     assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
     assert "--resume" not in argv and plan_argv(settings, resume_id="s1")[-2:] == ["--resume", "s1"]

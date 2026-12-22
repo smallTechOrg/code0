@@ -290,6 +290,7 @@ def test_a_runner_that_cannot_start_fails_the_question_with_the_start_sentence(m
 
 def test_redact_replaces_values_shapes_and_controls():
     token = "sk-ant-oat01-" + "a" * 30
+    assert service.redact("x github_pat_11ABCDEFG0abcdefghij_klmnopqrstuvwxyz y", []) == "x [redacted] y"
     jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij1234567890"
     text = (f"a {token} b ghp_{'x' * 22} c z0d_{'y' * 24} d {jwt} e -----BEGIN RSA PRIVATE KEY----- f "
             "secretvalue-1234567 short\x00\x01\r\nline")
@@ -298,3 +299,35 @@ def test_redact_replaces_values_shapes_and_controls():
     assert token not in out and jwt not in out and "secretvalue" not in out and "\x00" not in out
     assert out.endswith("short\nline")
     assert service.redact("keep short values", ["short"]) == "keep short values"      # < 16 chars: not a secret
+
+
+def test_snapshots_in_progress_count_against_the_team_limit_and_the_hourly_limit_is_rechecked(make_ask, make_user):
+    from code0.db.engine import session_scope
+    from code0.errors import AppError
+
+    with service._process_lock:
+        service._snapshotting_by_tenant["acme"] = 2
+    try:
+        with session_scope() as s, pytest.raises(AppError) as exc:
+            service._check_limits(s, "acme", utcnow())
+        assert exc.value.message == service.BUSY
+    finally:
+        with service._process_lock:
+            service._snapshotting_by_tenant.clear()
+    user = make_user(email="hour@acme.example", tenant="acme")
+    for _ in range(service.TENANT_HOURLY_MAX):
+        make_ask("answered", user=user, age_s=30, answer="a")
+    with session_scope() as s, pytest.raises(AppError) as exc:
+        service._check_hourly(s, "acme", utcnow())
+    assert exc.value.message == service.HOURLY
+
+
+async def test_a_body_is_cut_off_while_streaming_not_read_whole(client, make_ask):
+    a = make_ask("running")
+
+    async def chunks():
+        for _ in range(40):
+            yield b"x" * 16384
+
+    r = await client.post(answer_url(a.id), content=chunks(), headers=bearer(a.token))
+    assert r.status_code == 413

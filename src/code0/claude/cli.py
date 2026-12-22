@@ -218,6 +218,7 @@ ASK_MAX_TURNS = 40
 def ask_argv(settings: Settings | None = None) -> list[str]:
     """Code-question session (spec/agent.md §4.12): JSON output, ONLY ``Read``, ``Grep`` and ``Glob`` (``--tools``
     takes a comma-separated list on the pinned CLI; ``--disallowedTools`` is the belt to its braces), no MCP server,
+    ``--setting-sources user`` (a repo's own ``.claude/settings.json`` — hooks, ``env``, permissions — never loads),
     no ``--permission-mode`` (the default mode refuses anything else in ``-p``), no plugin, no resume. The prompt
     goes on stdin."""
     settings = settings or get_settings()
@@ -225,7 +226,7 @@ def ask_argv(settings: Settings | None = None) -> list[str]:
     if settings.ask_effort:
         argv += ["--effort", settings.ask_effort]
     argv += ["--tools", ASK_TOOLS, "--disallowedTools", *ASK_DISALLOWED,
-             "--max-turns", str(ASK_MAX_TURNS), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+             "--max-turns", str(ASK_MAX_TURNS), "--setting-sources", "user", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
     return argv
 
 
