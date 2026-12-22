@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#1c1b18">
+<title>code0 — describe an idea, get a working app</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="landing" data-testid="landing" data-zer0="0" data-dev="0">
+<a class="skip-link" href="#main" data-testid="skip-link">Skip to content</a>
+<header class="landing-header wrap">
+  <a class="wordmark" href="/" data-testid="wordmark" aria-label="code0">code<span class="zero">0</span></a>
+  <a class="header-signin" href="/auth/zer0/start" data-testid="header-signin" id="header-signin" hidden>Sign in</a>
+</header>
+<main id="main" tabindex="-1">
+  <section class="landing-hero wrap" data-testid="landing-hero">
+    <div class="hero-text">
+      <p class="eyebrow">smallTech's build agent</p>
+      <h1>Describe an idea. Get a working app.</h1>
+      <p class="landing-lead" data-testid="landing-lead">code0 asks a few quick questions, builds the app by itself and gives you a live demo link — usually in about 20 minutes. No terminal, no setup.</p>
+      <div class="signin" data-testid="signin">
+        <p class="error-banner" data-testid="login-error" role="alert" hidden></p>
+        <a class="btn btn-primary" data-testid="signin-zer0" id="signin-zer0" href="/auth/zer0/start" hidden>Sign in with Zer0</a>
+        <p class="muted small" id="signin-hint" hidden>You'll sign in with your Zer0 account.</p>
+        <p class="muted" data-testid="signin-not-configured" id="signin-not-configured" hidden>Sign-in isn't set up on this code0 yet. Ask the code0 owner.</p>
+        <form class="dev-box" method="post" action="/auth/dev" data-testid="dev-login-form" id="dev-login-form" hidden>
+          <h2>DEV SIGN-IN — local only</h2>
+          <p class="muted small">For running code0 on this laptop. Not available in production.</p>
+          <label>Email <input name="email" type="email" required autocomplete="email" data-testid="dev-email" placeholder="you@smalltech.in"></label>
+          <label>Name <input name="name" type="text" autocomplete="name" data-testid="dev-name" placeholder="Your name"></label>
+          <label>Role
+            <select name="role" data-testid="dev-role">
+              <option value="viewer">viewer — can watch</option>
+              <option value="editor" selected>editor — can start and answer</option>
+              <option value="admin">admin</option>
+            </select>
+          </label>
+          <label>Team <input name="tenant" type="text" data-testid="dev-tenant" id="dev-tenant" placeholder="default team" autocomplete="off"></label>
+          <p class="muted small">Zer0 tenant id, e.g. acme — leave empty for the default team</p>
+          <input type="hidden" name="next" id="dev-next" value="/">
+          <button type="submit" class="btn" data-testid="dev-submit">Dev sign-in</button>
+        </form>
+      </div>
+    </div>
+    <div class="landing-example" data-testid="landing-example">
+      <p class="eyebrow">Example</p>
+      <ol class="example-rows" aria-label="An example build">
+        <li><span class="dot" aria-hidden="true"></span><span>3 rounds of questions answered</span></li>
+        <li><span class="dot" aria-hidden="true"></span><span>Plan written</span></li>
+        <li><span class="dot" aria-hidden="true"></span><span>Building part 1 of 3</span></li>
+        <li><span class="dot" aria-hidden="true"></span><span>Tests passed (12)</span></li>
+        <li><span class="dot" aria-hidden="true"></span><span>Demo ready — open the link</span></li>
+      </ol>
+    </div>
+  </section>
+  <section class="landing-section wrap" data-testid="how-it-works" aria-labelledby="how-title">
+    <h2 id="how-title">How it works</h2>
+    <ol class="how-steps">
+      <li class="how-step" data-testid="how-step"><h3>Describe your idea</h3><p>A sentence or two is enough: who it's for and what it should do.</p></li>
+      <li class="how-step" data-testid="how-step"><h3>Answer a few questions</h3><p>code0 asks short multiple-choice questions so it builds what you mean. Short on time? Let code0 decide.</p></li>
+      <li class="how-step" data-testid="how-step"><h3>code0 builds it</h3><p>It plans, writes and tests the app on its own. You see the milestones, not the noise — and it asks you if it gets stuck.</p></li>
+      <li class="how-step" data-testid="how-step"><h3>Open your demo</h3><p>Share the live link with your team. Ask for a change and get a new version of the same app.</p></li>
+    </ol>
+  </section>
+  <section class="landing-section wrap">
+    <div class="coming-next" data-testid="coming-next">
+      <p class="eyebrow">Coming next</p>
+      <h3>Change an app you already have</h3>
+      <p>Pick one of your team's GitHub repositories, describe the change and approve code0's plan — you get a pull request to review. code0 never merges on its own.</p>
+    </div>
+  </section>
+</main>
+<footer class="landing-footer wrap" data-testid="landing-footer">
+  <p>One of the agents of the Zer0 line, made by <a href="https://smalltech.in" rel="noopener">smallTech</a>.</p>
+</footer>
+<script src="/static/login.js"></script>
+</body>
+</html>

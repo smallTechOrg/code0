@@ -1,0 +1,23 @@
+# Build context for deploy/Dockerfile (context = repo root). Never ship secrets or local state.
+.env
+.env.*
+!.env.example
+data/
+.venv/
+venv/
+.git/
+.claude/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+node_modules/
+dist/
+tests/
+scripts/
+spec/
+NOTES.md
+*.db
+*.db-wal
+*.db-shm

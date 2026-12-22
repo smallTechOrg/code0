@@ -1,0 +1,41 @@
+{
+ "kind": "questions",
+ "round": 3,
+ "ack": "Got it. Last few details about mistakes and changes.",
+ "questions": [
+  {
+   "id": "q1",
+   "text": "Can people change a booking after making it?",
+   "multi": false,
+   "options": [
+    {
+     "label": "Cancel only",
+     "description": "Cancel and book again to change it.",
+     "default": true
+    },
+    {
+     "label": "Edit time",
+     "description": "Move a booking to another free slot.",
+     "default": false
+    }
+   ]
+  },
+  {
+   "id": "q2",
+   "text": "What should the page say when a slot is taken?",
+   "multi": false,
+   "options": [
+    {
+     "label": "Show who booked it",
+     "description": "Name of the person holding the slot.",
+     "default": true
+    },
+    {
+     "label": "Just 'Taken'",
+     "description": "No names shown.",
+     "default": false
+    }
+   ]
+  }
+ ]
+}

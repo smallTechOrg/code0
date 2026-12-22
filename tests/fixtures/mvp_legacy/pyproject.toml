@@ -1,0 +1,6 @@
+[project]
+name = "mvp-legacy"
+version = "0.1.0"
+description = "code0 test fixture (5C, M6): a pre-Phase-5 MVP whose uv.lock has no uvicorn (served with the pinned legacy server)"
+requires-python = ">=3.12"
+dependencies = ["fastapi>=0.115"]

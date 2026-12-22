@@ -1,0 +1,22 @@
+# What `gcloud builds submit` uploads to Cloud Build (deploy/deploy.sh). Mirrors .dockerignore:
+# no .env, no local data, no venvs, no Claude state.
+.gcloudignore
+.env
+.env.*
+!.env.example
+data/
+.venv/
+venv/
+.git/
+.claude/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+dist/
+tests/
+scripts/
+NOTES.md
+*.db
+*.db-wal
+*.db-shm

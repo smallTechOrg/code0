@@ -1,0 +1,51 @@
+{
+ "kind": "questions",
+ "round": 1,
+ "ack": "A booking page for meeting rooms — let's pin down what gets booked and by whom.",
+ "questions": [
+  {
+   "id": "q1",
+   "text": "What can people book?",
+   "multi": true,
+   "options": [
+    {
+     "label": "Meeting rooms",
+     "description": "Each room has a name and a seat count.",
+     "default": true
+    },
+    {
+     "label": "Desks",
+     "description": "Hot desks bookable by the day.",
+     "default": false
+    },
+    {
+     "label": "Equipment",
+     "description": "Projectors, cameras and similar kit.",
+     "default": false
+    }
+   ]
+  },
+  {
+   "id": "q2",
+   "text": "How long is a booking?",
+   "multi": false,
+   "options": [
+    {
+     "label": "30-minute slots",
+     "description": "Book in half-hour blocks during the working day.",
+     "default": true
+    },
+    {
+     "label": "Free start and end",
+     "description": "Pick any start and end time.",
+     "default": false
+    },
+    {
+     "label": "Whole day",
+     "description": "One booking per room per day.",
+     "default": false
+    }
+   ]
+  }
+ ]
+}

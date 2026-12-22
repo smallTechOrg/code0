@@ -1,0 +1,12 @@
+{
+ "_envelope": {
+  "type": "result",
+  "subtype": "success",
+  "is_error": true,
+  "duration_ms": 5,
+  "num_turns": 1,
+  "result": "You've hit your usage limit.",
+  "session_id": "fake-session-0001",
+  "total_cost_usd": 0.0
+ }
+}
