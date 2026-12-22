@@ -10,9 +10,10 @@
 | Give a hint & retry | hint-retry.md | 3 |
 | Iterate on a build (revisions) | iterate.md | 4 |
 | Export (GitHub + download) | export.md | 4, Round 2 R2 (GitHub export owner tenant only), R3 (every team, into its own org, token borrowed from Zer0) |
-| code0 as a Zer0 agent (MCP) | zer0-agent.md | 4, Round 2 R2 (identity tenant scopes every tool) |
+| code0 as a Zer0 agent (MCP) | zer0-agent.md | 4, Round 2 R2 (identity tenant scopes every tool), R4 (repo changes, status, code questions; Zer0's agent registry) |
 | Tenant settings (per-tenant Claude login) | tenant-settings.md | 4, Round 2 R2 (any tenant; owner-login fallback; Claude login policy; secret creation) |
-| Change an existing repo → pull request | repo-change.md | Round 2 R3 (R4: via Zer0 MCP) |
+| Change an existing repo → pull request | repo-change.md | Round 2 R3, R4 (start / approve / publish via Zer0 MCP) |
+| Questions about a repo's code (`ask_code`) | ask-code.md | Round 2 R4 |
 
 Removed with the old product (On The Road): agent-adapter, chat-streaming, git-flow, notifications
 (the old push-notification capability; the Phase 3 `notifications.md` is new), preview, render-modes,

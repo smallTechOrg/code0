@@ -13,8 +13,9 @@ whole Phase-1 schema is created by migration `0001_initial` in the scaffold.
 Migrations (Alembic revision ids = file names, linear): `0001_initial` (S0), `0002_resume_attempts`
 (2C), **`0003_away_mode`** (Phase 3, slice 3A), **`0004_living_projects`** (Phase 4, slice 4A),
 **`0005_hardening`** (Phase 5, slice 5A), **`0006_multi_tenant`** (Round 2 R2, slice R2-A),
-**`0007_repo_changes`** (Round 2 R3, slice R3-B). Every field below marked "(0003)", "(0004)", "(0005)",
-"(0006)" or "(0007)" is added by that migration; each migration has a working `downgrade()`. No build applies a migration to the dev
+**`0007_repo_changes`** (Round 2 R3, slice R3-B), **`0008_code_asks`** (Round 2 R4, slice R4-D). Every field
+below marked "(0003)", "(0004)", "(0005)", "(0006)", "(0007)" or "(0008)" is added by that migration; each
+migration has a working `downgrade()`. No build applies a migration to the dev
 database (spec/roadmap.md → Phases preamble). From `0005` on every migration is **expand-only** in its
 release (spec/architecture.md → Conventions → "Migrations (expand/contract)").
 
@@ -66,6 +67,16 @@ No data backfill: a NULL `bundle_kind` is resolved lazily (below).
   delete order in the migration), so the R2 image never meets an unknown status. > **Assumed:** acceptable —
   a downgrade is a local/scratch operation; production rollback keeps the schema (spec/architecture.md → "R3
   deploy plan").
+
+**`0008_code_asks`** (Round 2 R4, slice R4-D; all expand — the R3 image keeps working on it while `migrate` runs
+before the service deploy; design: spec/architecture.md → "Zer0 MCP (Round 2 R4)"):
+- new table `code_asks` (below) with check constraint `ck_code_asks_status` (`status IN
+  ('queued','running','answered','failed')`), FK `user_id → users.id ON DELETE CASCADE`, index
+  `ix_code_asks_tenant_created` on `(tenant, created_at)`, index `ix_code_asks_status_created` on `(status,
+  created_at)`, index `ix_code_asks_reuse` on `(tenant, repo_id, base_sha)`.
+- No change to any existing table or value (a question is not a build: no `builds.kind` value is added).
+- `downgrade()`: drops `code_asks` with its indexes (the snapshots under `asks/` stay in storage until the
+  hourly prune of an R4 image or a person removes them — Assumed acceptable for a scratch downgrade).
 
 ## Entities
 
@@ -296,6 +307,38 @@ running with `next_session = plan`), `awaiting_approval`, `working` (queued / ru
 A new sign-in replaces the row (upsert). Never sent to a client, never logged. Logging out of code0 keeps it
 (an approved change may still need it to open its pull request; "sign out everywhere" in Zer0 revokes it at
 Zer0). Rows expired more than 24 h ago are deleted by the tick's hourly pruning.
+**Round 2 R4:** a row can also come from an MCP call: when a GitHub-using tool finds no row with more than 10
+minutes left, code0 exchanges that call's `X-Zer0-Identity` for a **30-minute** delegation (Zer0 identity.md
+C.1) and writes it only when its `expires_at` is later than the stored row's (an identity delegation never
+shortens a sign-in one). No new column: the source is logged (`event=zer0_exchange … source=identity`), not
+stored.
+
+### code_asks — one code question asked through Zer0 (0008, Round 2 R4)
+| Field | Type | Notes |
+|---|---|---|
+| id | text | pk, `a_` + 10 lowercase base32 chars (`[a-z2-7]`) |
+| tenant | text, not null | the identity's tenant |
+| user_id | uuid, not null | → users (on delete cascade); the asker — the only person who can read it |
+| repo_full_name | text, not null | `owner/name` as GitHub returned it |
+| repo_id | bigint, not null | GitHub's repo id (snapshot reuse key) |
+| repo_url | text, not null | GitHub `html_url` (file links are built from it) |
+| base_branch | text, not null | the default branch read |
+| base_sha | text, not null | 40 hex: its head when the snapshot was made |
+| question | text, not null | 5–2000 chars after trimming and `usertext.strip_user_tags` |
+| status | text, not null | `queued` (snapshot stored, worker started) \| `running` (claimed) \| `answered` \| `failed` (check) |
+| claude_pool | text, not null | the login pool `policy.decide(tenant, "ask")` chose; the claim's Claude env comes from it |
+| claim_hash | text, nullable | SHA-256 of the one-time claim code; cleared when claimed |
+| claim_expires_at | timestamptz, nullable | creation + 15 min |
+| token_hash | text, nullable | SHA-256 of the ask token minted at the claim; `retired:<sha256>` once answered or failed |
+| runner_ref | text, nullable | `local:<pid>` / `cloudrun:…/executions/<name>` |
+| answer | text, nullable | ≤ 3000 chars, redacted by the service |
+| files | jsonb, not null, default `[]` | `[{path, line}]` ≤ 20 — the files the answer cites (links are derived) |
+| failure_kind | text, nullable | `usage_limit` \| `auth` \| `timeout` \| `too_big` \| `crashed` \| `internal` (from the worker) \| `deadline` \| `start_failed` (service) — sentences in spec/agent.md §4.12 |
+| error | text, nullable | the plain sentence shown when `failed` |
+| created_at | timestamptz, not null | |
+| started_at, finished_at | timestamptz, nullable | |
+Rows (and their `asks/<id>/` objects) older than 24 h are deleted by the tick's hourly prune. A question never
+appears in the builds list, the UI or notifications.
 
 ## Build lifecycle
 
@@ -404,6 +447,7 @@ serves (main or a sha); a partial demo extracts to `demos/<id>@<sha>/`.
 | `builds/<id>/base.bundle` | (Phase 4) a copy of the parent revision's code (its `repo.bundle`, or — Phase 5 — its own `base.bundle` when it has none), the starting point of an iterate revision and (Phase 5, H2) the revision's code until its first `repo.bundle`. (Round 2 R3) For a repo change: `git bundle create` of `refs/heads/<base_branch>` from the service's clone of the tenant's repo (history of the default branch only, no tags) | service, when the revision / repo change is created (the worker may only touch its own prefix) |
 | `builds/<id>/shots/mock-<v>.png` | (Round 2 R3) the rendered design mock of plan version `v` (1–4), PNG ≤ 5 MB | worker (plan session), through a grant |
 | `builds/<id>/shots/before-<n>.png`, `after-<n>.png` | (Round 2 R3) screenshots of page `n` (1–5) of the app at `base_sha` and at the branch head, PNG ≤ 5 MB | worker (change session), through a grant |
+| `asks/<ask id>/tree.tar.gz` | (Round 2 R4) a code question's snapshot: `git archive --format=tar.gz` of the default branch's head from a depth-1 clone (files only, no `.git`); ≤ `CODE0_REPO_MAX_MB` | service (or a server-side copy of a recent snapshot of the same repo and head); the worker only reads it, through the one GET grant in its claim; deleted after 24 h |
 
 From Phase 4 (B3) the worker reaches these keys only through short-lived signed URLs the service
 issues for keys under its own `builds/<id>/` prefix; `LocalBucket` stores the log as numbered chunks
@@ -432,6 +476,7 @@ every version of its secret / nulls the ciphertext. Phase 5 (L6) — per store:
 | `web_sessions` | until 24 h after `expires_at` | hourly pruning in the tick (`DELETE … WHERE expires_at < now() - 24 h`) |
 | `zer0_delegations` (Round 2 R3) | until 24 h after `expires_at` | the same hourly pruning |
 | `repo_changes` (Round 2 R3) | indefinitely | history, like `builds` |
+| `code_asks` + storage `asks/<id>/` (Round 2 R4) | 24 h after `created_at` | the hourly pruning in the tick (`asks.prune`): objects deleted first, then rows |
 | `notifications` | 90 days after `created_at` for `sent` / `skipped` / `failed` rows; `pending` rows always | hourly pruning in the tick |
 | storage `builds/<id>/stream/*` (raw logs), bundles, session snapshots | indefinitely by code0 | > **Assumed:** a GCS lifecycle rule (e.g. delete `stream/` chunks after 180 days) is the owner's call — documented in deploy/README.md, not applied by `deploy.sh` (PENDING-HUMAN) |
 | Cloud Logging | the `_Default` bucket's 30 days | platform default |

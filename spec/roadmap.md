@@ -398,7 +398,8 @@ login panel. No labelled stubs remain.
   and only once the secret has a version (re-run `--only service` after storing the token).
 - **PENDING-HUMAN (Zer0 MCP registration):** the five steps in spec/capabilities/zer0-agent.md →
   "Registration in Zer0": bearer (`openssl rand -hex 32`) stored as `code0-mcp-token` and
-  `zer0-mcp-token-code0`; `MCP_AGENTS` entry `code0|https://<url>/mcp` (or `ZER0_MCP_SERVERS`); Zer0
+  `zer0-mcp-token-code0`; `MCP_AGENTS` entry `code0|https://<url>/mcp` (or `ZER0_MCP_SERVERS`) — until R4,
+  which registers code0 in Zer0's agent registry instead (R4-A); Zer0
   OIDC client named `code0`; code0 roles given in Zer0 admin; `CODE0_ZER0_ISSUER` / `CODE0_ZER0_TENANT`
   set on code0. **PENDING-DEPLOY:** `deploy.sh` creates `code0-mcp-token` (generated, only when it has
   no version) and mounts it as `CODE0_MCP_TOKEN` on the service only.
@@ -714,9 +715,8 @@ multi-tenant agent of the Zer0 line, served at `https://code0.smalltech.in`, wit
 Terraform. Four phases in the owner's order: **R1** hardening close-out + Terraform + domain + landing;
 **R2** multi-tenant; **R3** GitHub via Zer0; **R4** Zer0 MCP. R1 is fully specified below (built, verified
 and deployed). R2 is fully specified below (spec pass at c0e112e), built and verified. R3 is fully specified
-below (spec pass at e37f7b7) and buildable now. R4 carries goal, slices, gates and design seams
-(spec/architecture.md → "Round 2 design seams"); its detailed contracts are **to be detailed when the phase
-starts** (one spec pass before the phase's first slice, like this one).
+below (spec pass at e37f7b7), built and verified. R4 is fully specified below (spec pass at c198843) and
+buildable now.
 
 **Rules for every Round 2 phase** (on top of "Rules for Phases 3, 4 and 5" above):
 - **Strictly sequential**, one slice at a time, in the listed build order: sub-agents run one at a time on
@@ -2432,27 +2432,560 @@ team's org — never merged by code0.
 
 ### R4 — Zer0 MCP (SMA-251)
 
-**Goal:** Zer0 routes code tasks to code0 and falls back to its own GitHub tools (`tools0 github_*`) only
-when code0 errors or is unavailable; code0's MCP surface grows to `start_build` (exists),
-`start_repo_change` (plan approval in the code0 UI or through a Zer0 confirm), build/change status with
-links, and `ask_code` (read-only Q&A about a repo with a borrowed `github:read` token).
+**Goal:** a person asks Zer0 — in Slack, or from Claude through Zer0's own `/mcp` — to build an app, change
+a repo, check on a build or change, or explain a repo's code, and Zer0 sends it to code0, which acts as that
+person, in their team, with their code0 role: `start_build` (exists); `start_repo_change` → plan → approval in
+the code0 UI **or** through a Zer0 Confirm (`approve_repo_change`) → a pull request (never a push to the
+default branch, never a merge); `get_status` with links for builds, changes and code questions; and
+`ask_code`, a read-only answer about a repo's code from a short worker execution (kind `ask`) over a
+snapshot the service fetched with a borrowed `github:read` token. Zer0 falls back to its own GitHub tools
+(`tools0__github_*`) only when code0 failed or is unavailable.
 
-Capabilities: `zer0-agent` (new tools), `repo-change` (MCP entry). Design seams: spec/architecture.md →
-"Round 2 design seams" → R4. **Detailed contracts to be detailed when the phase starts.**
+Capabilities touched (≥ 3): **`ask-code`** (new: spec/capabilities/ask-code.md), **`zer0-agent`** (five new
+tools, the Zer0 agent standard's MCP conventions, registration through Zer0's agent registry),
+**`repo-change`** (started, approved and published from Zer0), `notifications` (plan-ready and "open the pull
+request" texts), `sign-in` (an MCP identity becomes a short Zer0 delegation for GitHub). Contracts:
+spec/architecture.md → **"Zer0 MCP (Round 2 R4)"** (tools and identity, GitHub for a person on MCP, repo
+changes from Zer0, the ask data flow and isolation, the zer0 PR, the infra PR, security, deploy plan,
+limitations) and the Interfaces block "Round 2 R4"; spec/api.md → "Round 2 R4 — Zer0 MCP tools", "Internal —
+code questions (Round 2 R4)", "Zer0 token exchange" (exchange 1 with an MCP identity); spec/data.md →
+`0008_code_asks`, `code_asks`; spec/agent.md §4.12 (the ask session and its prompt), §10, §11, §12;
+spec/ui.md → "Round 2 R4" (no new screen).
 
-Decisions recorded now:
-- > **Assumed:** `ask_code` runs as a short worker job execution (kind `ask`, no secrets, read-only
-  tools), never inside the service: Claude reading untrusted repo text in the service container could be
-  steered into reading the service's env.
-- Registration in Zer0: `MCP_AGENTS += code0|https://code0.smalltech.in/mcp`, bearer
-  `zer0-mcp-token-code0` = `code0-mcp-token` (infra: code0 joins `zer0_agents` / `zer0_mcp_agents` in
-  `platform_runtime_accounts.tf`); Zer0's routing change is a zer0 PR (PENDING-HUMAN to merge).
+**Decisions** (the two recorded before this pass are kept and made concrete):
+- > **Assumed:** the MCP surface after R4 is `list_builds`, `get_status`, `start_build`, `start_repo_change`,
+  `approve_repo_change`, `publish_repo_change`, `ask_code`, plus `get_build` kept as an alias of `get_status`
+  for one round (Zer0 caches tool lists for 10 minutes and older threads name it). "Ask for changes" on a plan
+  stays in the code0 UI; `get_status` links there.
+- > **Assumed:** `publish_repo_change` is added although the outline doesn't name it. Zer0 gives a delegation
+  from an MCP identity only **30 minutes** (zer0 identity.md C.1), so a change approved in Slack often outlives
+  its approver's GitHub access before it publishes. code0 then writes one needs-you event "code0 needs someone
+  to open the pull request" (Slack notification) and the person confirms `publish_repo_change` in Slack — or
+  presses Try again in code0, exactly as in R3.
+- > **Assumed:** GitHub on MCP — a tool that needs GitHub uses the person's stored delegation when it has more
+  than 10 minutes left (from a web sign-in, 12 h), else exchanges **this call's** `X-Zer0-Identity` for a
+  30-minute delegation (C.1 exchange 1, "at the start of an MCP call") and stores it only when it outlives the
+  stored one. Zer0 refuses that exchange for unlinked Slack people, so every GitHub-using tool refuses them
+  with the "link your Slack account" sentence.
+- > **Assumed:** a code question is **not** a `builds` row: a build row holds its Claude login pool's single
+  slot and would queue behind hours-long builds. Questions live in a new table `code_asks`, start at once
+  (no slot), and run on the **same** Cloud Run job `code0-worker` with args `worker ask <id>` and a 900 s
+  execution timeout set per execution (an override `code0-run` may already set) — no new infra, no new secret.
+  (Kept: the outline's "short worker job execution (kind `ask`, no secrets, read-only tools), never inside the
+  service: Claude reading untrusted repo text in the service container could be steered into reading the
+  service's env.")
+- > **Assumed:** read-only means the CLI gets **only** `Read`, `Grep` and `Glob` (`--tools`), no Bash, no write
+  tools, no MCP server, no harness, cwd = an extracted snapshot without `.git`. "No secrets" = no GitHub token,
+  no bridge token in the session, no code0 setting; the Claude login the CLI needs is the only credential (as in
+  every session), and the service removes it and token-shaped strings from the answer.
+- > **Assumed:** the snapshot is a depth-1 clone of the default branch packed by `git archive` into
+  `asks/<id>/tree.tar.gz` (no history: the read-only tools can't use it, and it is small and fast); a snapshot
+  of the same team, repo and head commit made in the last 24 h is copied server-side instead of cloned again.
+- > **Assumed:** `ask_code` answers inside the call when it can: it waits at most **170 s** from the call's start
+  (Zer0's MCP call timeout is 240 s), then returns the question's id (`a_…`) and Zer0 says to ask again;
+  `get_status(<a_ id>)` gives the answer. No Slack push when a slow answer lands.
+- > **Assumed:** limits — ≤ 2 unanswered questions per team and ≤ 4 per process at once, ≤ 30 questions per team
+  per hour, refused at once while the team's Claude login pool is at its usage limit; model `CODE0_ASK_MODEL`
+  (default `claude-sonnet-5-5`, the usage policy's model) and `CODE0_ASK_EFFORT` (default `low`), `--max-turns
+  40`, session ≤ 420 s, answer ≤ 3000 characters. Questions share the Pro
+  quota with builds (spec/architecture.md → Known limitations (R4)).
+- > **Assumed:** `ask_code` and `get_status` of a question are viewer tools; a question and its answer are
+  visible to **the asker only** (another person of the team gets "No such question.") — a question can reveal
+  what someone is working on; the repo itself is the team's anyway.
+- > **Assumed:** in `start_repo_change` and `ask_code`, a bare `name` means `<the team's GitHub org>/<name>` (the
+  borrowed token's `github_account`), so a person can say "the greeter repo".
+- > **Assumed:** "Zer0 falls back only if code0 errors or is unavailable" means: code0 could not be reached
+  (Zer0's `McpException` → "code0 could not be reached right now."), code0 offers no tools (its `tools/list`
+  failed), or a code0 result says it hit an internal error or that GitHub/Zer0 is unavailable. code0's
+  **refusals** (role, arguments, limits, a missing GitHub connection, "No such …") are relayed, never worked
+  around. The fallback answers read-only questions only: tools0 cannot build apps or change repos, and Zer0
+  says so.
+- > **Assumed:** registration is Zer0's **agent registry** `src/main/resources/agents.json` (zer0
+  spec/agent-standard.md §1) — the outline's `MCP_AGENTS` predates it: an entry with code0's URL, MCP URL and
+  sign-in redirect URI; infra adds `code0` to `zer0_agents` and `zer0_mcp_agents`, creating
+  `zer0-mcp-token-code0` and `zer0-oidc-secret-code0` (empty containers + `zer0-run` accessor bindings). Their
+  values are **copied by hand** from `code0-mcp-token` and `code0-zer0-client-secret` — the same values, never
+  new ones (a different OIDC secret would break code0's sign-in).
+- > **Assumed:** joining the registry means meeting zer0 agent-standard.md §3–§4 where code0 differs today:
+  `list_builds` takes `limit` default 20 / max 50 and returns `total` and `truncated`; every tool refuses an
+  argument it does not declare, by name; `/health` adds `status` and `version` (`CODE0_VERSION`, else `dev` —
+  no deploy change, so production shows `dev` until a later deploy sets it).
+- > **Assumed:** the R4 gate's one real-CLI e2e is `ask_code` on the fixture repo served by the fake GitHub
+  through the fake Zer0 exchange (R3's precedent); "ask code0 in Slack about a sandbox repo" is the PENDING
+  deployed check.
+- > **Assumed:** no `deploy/deploy.sh`, env, secret, IAM or code0 Terraform change; the image is unchanged
+  except code.
 
-Slices (sequential): **R4-A** infra + zer0 PRs (registration, routing with fallback); **R4-B**
-`start_repo_change` + approval via Zer0 confirm; **R4-C** status/links tool for builds and changes;
-**R4-D** `ask_code` (ask job); **R4-E** e2e with the fake signer + MCP client; **R4 gate**.
+**Build order (strictly sequential):** R4-A → R4-B → R4-C → R4-D → R4-E → R4 gate. R4-A is first so the two
+external PRs' CI runs while code0 is built; no code0 slice depends on them being merged (the fakes stand in).
 
-Gate: `code0_r2p4_<slice>_<n>_test`; MCP client suites per tool (viewer/editor, linked/unlinked, replayed
-`jti`, cross-tenant refusal); one real `ask_code` e2e on a sandbox repo; PENDING-HUMAN: in Slack, "ask
-code0 what <repo> does" answers, and with code0 stopped Zer0 falls back to its GitHub tools; drift audit
-CLEAN.
+**File ownership** is section-scoped as in R1–R3: "(only: …)" names the part of a shared file a slice changes.
+A slice that adds an MCP tool or an `/internal/` route also adds its entries to `CROSS_TENANT_MATRIX` in
+`tests/integration/tenancy/conftest.py` (only: those entries; MCP tools as `"mcp:<tool>"`) and their
+cross-tenant cases, so the inventory stays complete after every slice. The tool registry
+`src/code0/zer0/tools.py` is shared: each slice changes only its tools' handlers, `TOOL_SPECS` entries and
+`make_tools` lines.
+
+**Baseline.** R4-A measures, on `c198843`, **B** = the passed count of `uv run pytest -q` (expected 0 failed, 8
+skipped) and **P** = the passed count of the Playwright command below, and writes both into its report and one
+line of `NOTES.md`.
+
+**Every R4 code slice gate** (R3's rules with phase 4; written with `n = 1`; `<slice>` = `r4b` … `r4e`):
+
+```sh
+createdb code0_r2p4_<slice>_1_test
+CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_<slice>_1_test?host=/tmp' uv run pytest -q
+CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_<slice>_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py tests/e2e/test_landing.py -q
+```
+→ 0 failed, **8 skipped (9 from R4-E on — its real ask e2e file skips without the flags)**, passed ≥ **B** + every
+test added by earlier R4 slices + the slice's new tests; the Playwright run ≥ **P** (R4 adds no Playwright
+test). A deleted or rewritten test is named in the slice report with its replacement. A slice that adds a
+migration also proves it on `code0_r2p4_<slice>_1_mig`. No slice touches the dev DB `code0`, port 8001, real
+GitHub, a real tenant repo or the real Zer0.
+
+| Slice | Owns / changes | Depends on | Gate |
+|---|---|---|---|
+| **R4-A** | zer0 PR + infra PR (below), `NOTES.md` (only: the baseline line) — no code0 source file | R3 (verified) | baseline + zer0 gate + infra gate below |
+| **R4-B** | repo changes over MCP: `start_repo_change`, `approve_repo_change`, `publish_repo_change`, identity → delegation, notification texts, the publish needs-you event, fake exchange/signer for identity subjects | R4-A (the contracts it registers) | slice gate `code0_r2p4_r4b_1_test` + required tests R4-B |
+| **R4-C** | `get_status` (builds and changes), `get_build` alias, `list_builds` (kinds + agent-standard conventions), unknown-argument refusal for every tool, `/health` `status`/`version`, server instructions | R4-B | slice gate `code0_r2p4_r4c_1_test` + required tests R4-C |
+| **R4-D** | `ask_code`: migration `0008`, `asks/` package, snapshot clone, internal ask routes, runner `ask` command, worker `ask`, `prompts/ask_code.md`, tick steps, policy kind `ask`, `get_status` for `a_` ids | R4-C | slice gate `code0_r2p4_r4d_1_test` + migration round-trip `code0_r2p4_r4d_1_mig` + required tests R4-D |
+| **R4-E** | the live-server MCP e2e suite, the real `ask_code` e2e file, README, deploy README | R4-D | slice gate `code0_r2p4_r4e_1_test` + `tests/e2e/test_mcp_zer0.py` + required tests R4-E |
+| **R4 gate** | `README.md`, `NOTES.md` (fixes only through the owning slice's row) | all | "R4 gate" below |
+
+#### R4-A — the zer0 PR (registration, routing, fallback) and the infra PR (secrets)
+
+**Baseline first** (no code change): `createdb code0_r2p4_r4a_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_r4a_1_test?host=/tmp' uv run pytest -q`
+→ 0 failed, 8 skipped, passed = **B**; then `CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_r4a_1_test?host=/tmp' uv run pytest tests/e2e/test_ui_fake.py tests/e2e/test_landing.py -q`
+→ green, passed = **P**. One line in `NOTES.md`: "R4 baseline at c198843: B passed, 8 skipped; Playwright P passed."
+
+**zer0 PR.** Where: `/Users/sai/workspace/code/zer0-wt-code0` (a worktree of zer0 `main`), new branch
+`code0-mcp-agent-<YYYYMMDD-HHMM>` (UTC, when cut) from `origin/main`. Java 25 / Spring Boot / Maven wrapper;
+zer0's conventions. Exact change list (spec/architecture.md → "The zer0 PR (R4-A)" has the verbatim prompt
+text and the reasoning):
+- `src/main/resources/agents.json` — a `code0` entry after `scraper0`: `{"name": "code0", "title": "code0:
+  builds apps and changes repos", "url": "https://code0.smalltech.in", "mcp": "https://code0.smalltech.in/mcp",
+  "redirect_uris": ["https://code0.smalltech.in/auth/zer0/callback"]}` (no `code_only_tools`, no
+  `offers_scopes`; `health` defaults to `<url>/health`).
+- `src/main/java/com/zer0/agent/SystemPrompt.java` — new `static String code0(Set<String> tools)`: the "Code
+  tasks go to code0" lines and the fallback line (verbatim in the architecture section), each line included
+  only when its tool is offered, `""` when no `code0__` tool is offered; `build(LocalDate, List<String>,
+  Set<String>, Set<String>, boolean)` inserts it directly after the existing "GitHub:" bullet, which is
+  unchanged. With no `code0__` tool offered the prompt is byte-identical to today's. The proactive prompt is
+  untouched.
+- `src/main/java/com/zer0/agent/ProposalSummary.java` — `KNOWN` gains `start_build` "Start a code0 build",
+  `start_repo_change` "Change a repo with code0", `approve_repo_change` "Approve code0's plan",
+  `publish_repo_change` "Open code0's pull request"; in `of()` these four quote `idea` / `request` (clipped to
+  120) as the title, `repo` stays the "in …" target (already), and `approve_repo_change` / `publish_repo_change`
+  append ": change <change_id>" and, for approve, ", plan version <plan_version>" — every value escaped as
+  today.
+- `spec/agent.md` (only: a new bullet "**Code tasks go to code0 (SMA-251)**" after "Grounding": what is routed
+  to code0, the Confirm cards for its four writes, the fallback rule).
+- `spec/agent-standard.md` (only: a `code0` row in "Agents against this page": Registry yes; Zer0-only sign-in
+  yes (dev login only on a developer machine); MCP conventions yes (`list_builds` limit 20/50 with `total` /
+  `truncated`); `/health` yes (`status`, `version`); Settings yes).
+- `README.md` (only: code0 in the agent list, and one line: "Code tasks (build an app, change a repo, a build's
+  status, questions about a repo's code) go to code0; Zer0 uses the tools0 GitHub tools for them only when
+  code0 is unavailable.").
+- Tests: `src/test/java/com/zer0/agents/AgentsTest.java` (only: `shippedRegistryIsValid` also expects `code0`,
+  its MCP URL and its health URL `https://code0.smalltech.in/health`); new
+  `src/test/java/com/zer0/agent/Code0RoutingTest.java`; new `src/test/java/com/zer0/agent/ProposalSummaryTest.java`;
+  new `src/test/java/com/zer0/live/LiveCode0RoutingCheck.java` (real model; skipped unless `ZER0_LIVE=1`, like
+  `LiveActionsCheck`).
+
+**Required tests R4-A (zer0):**
+1. `AgentsTest.shippedRegistryIsValid`: `code0` present, `mcp()` = `https://code0.smalltech.in/mcp`, its
+   redirect URI passes `OidcClients.validRedirectUri`, `healthUrl()` = `https://code0.smalltech.in/health`.
+2. `Code0RoutingTest` (pure, `SystemPrompt`): with tools `{code0__start_build, code0__start_repo_change,
+   code0__approve_repo_change, code0__publish_repo_change, code0__get_status, code0__list_builds,
+   code0__ask_code, tools0__github_read}` the prompt contains every "Code tasks go to code0" line and the
+   fallback line exactly once, after the GitHub bullet; with only `{code0__list_builds, code0__get_build,
+   code0__start_build}` (an R3 code0) it contains the header, the start_build line and the fallback line but no
+   line naming `code0__ask_code`, `code0__get_status` or a repo-change tool; with the set minus every `code0__`
+   tool the prompt equals the pre-PR prompt for that set (golden string captured from `origin/main` in the test).
+3. `Code0RoutingTest` (scripted `LlmClient`, the `Zer0AgentTest` pattern, a fake `McpClient` for code0 and
+   tools0): the model's call to `code0__ask_code` (read-only in the fake's `tools/list`) runs at once and its
+   text goes back as the tool result; `code0__start_repo_change` and `code0__approve_repo_change` (not
+   read-only) become proposals ("Not done yet: the person must confirm first") and are not sent; code0's fake
+   throwing `McpException` → the tool result is "code0 could not be reached right now." and the scripted next
+   call `tools0__github_read` runs; code0 listing no tools → no `code0__` tool offered and no code0 bullet in the
+   prompt.
+4. `ProposalSummaryTest`: `of("start_repo_change", {repo: "acme-org/greeter", request: "Change the heading"})`
+   = `*Change a repo with code0* in acme-org/greeter: “Change the heading”`; approve with `{change_id:
+   "b_aaaaaaaaaa", plan_version: 2}` = `*Approve code0's plan*: change b_aaaaaaaaaa, plan version 2`; a request
+   with `<` and `&` comes out as `ReplyRenderer.escape` makes it; a 500-char request is clipped to 120.
+5. Every existing test unchanged and green.
+
+**zer0 gate R4-A:** in the worktree on the new branch, `./mvnw -B verify` → `BUILD SUCCESS`; `git diff --stat
+origin/main` lists only the files above. Real-model check: when the worktree has an `.env` with zer0's model
+settings, `set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveCode0RoutingCheck` → green
+(cases: "what does acme-org/greeter's /api/greet return?" → the first tool call is `code0__ask_code`; "change the
+heading of acme-org/greeter to Hello" → a `code0__start_repo_change` proposal; "build me a tiny expense tracker"
+→ a `code0__start_build` proposal; "is my code0 change b_aaaaaaaaaa done?" → `code0__get_status`; "list open
+PRs on acme-org/greeter" → `tools0__github_list_prs`; `code0__ask_code` throwing `McpException` → the next call is
+a `tools0__github_` tool and the reply contains "code0 was unavailable"). Without that `.env` the check is a
+PENDING-HUMAN item, recorded in the gate report. The orchestrator commits ("code0 joins the agent registry:
+code tasks route to code0 with a GitHub fallback (SMA-251)"), pushes and opens the PR on `smallTechOrg/zer0`
+(body: the registry entry, the routing bullets, the fallback rule, the secret-copy steps); CI jobs `test` and
+`site` green. **Never merged by the build.**
+
+**infra PR.** Where: `/Users/sai/workspace/code/infra`, new branch `code0-zer0-agent-<YYYYMMDD-HHMM>` from
+`origin/main`, root `gcp/ai-agent-boilerplate0/`. Step 0 (read-only, into the PR body): `gcloud secrets describe
+zer0-mcp-token-code0` and `zer0-oidc-secret-code0` (project `ai-agent-boilerplate0`) — an existing container
+gets an import block, a missing one is created. Changes (spec/architecture.md → "The infra PR (R4-A)"):
+- `platform_runtime_accounts.tf`: `"code0"` appended to `zer0_agents` and to `zer0_mcp_agents`; the two new
+  secret resources added to the `depends_on` list of `google_secret_manager_secret_iam_member.runtime`;
+- `product_zer0.tf`: `google_secret_manager_secret.zer0_mcp_token_code0` (`zer0-mcp-token-code0`) and
+  `google_secret_manager_secret.zer0_oidc_secret_code0` (`zer0-oidc-secret-code0`), each in the file's existing
+  style (labels `env = "production"`, `product = "zer0"`, `deletion_protection = false`, `replication { auto {} }`,
+  a comment naming the code0 secret whose value it copies; never a `google_secret_manager_secret_version`).
+
+**infra gate R4-A** (from `/Users/sai/workspace/code/infra/gcp/ai-agent-boilerplate0`): (1) `tofu fmt -check` →
+exit 0; (2) `tofu init -backend=false -input=false && tofu validate` → "Success! The configuration is valid.";
+(3) if credentials work: `export GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token) && tofu init
+-input=false -reconfigure && tofu plan -lock=false -input=false -no-color > /tmp/code0_r4a_plan.txt` → `Plan: 0 to
+import, 4 to add, 0 to change, 0 to destroy.` (the two containers and their two `zer0-run` accessor bindings;
+an existing container moves one "add" to "import"), and every address in the plan contains `code0` (or, if
+`main` already drifts, exactly the lines an untouched `origin/main` plan also prints — the PR body says so);
+read-only, no apply. Without credentials, the PR's CI plan comment must meet the same check before the root
+merges. The orchestrator commits, pushes and opens the PR; **never merged by the build.**
+
+#### R4-B — repo changes over MCP (start, approve through a Zer0 Confirm, publish)
+
+**Owns / changes:**
+- new `src/code0/zer0/repo_tools.py` — the handlers `start_repo_change`, `approve_repo_change`,
+  `publish_repo_change` and the shared helpers `github_person(session, who, raw_identity) -> User` (upsert the
+  person, then `delegations.ensure_for_identity`), `github_refusal(e: GitHubAccessError) -> str` (the MCP
+  sentences of spec/api.md → "Round 2 R4 — Zer0 MCP tools") and `resolve_repo(raw, account) -> str` (a bare
+  `name` → `<account>/<name>`); `src/code0/zer0/tools.py` (only: their
+  `TOOL_SPECS` entries and `make_tools` lines; `_identify` also returns the raw header to these handlers; the
+  module docstring lists the tools);
+- `src/code0/github/delegations.py` (only: new `ensure_for_identity`), `src/code0/github/exchange.py` (only:
+  `delegate(…, source: Literal["id_token", "identity"] = "id_token")`, logged as `source`);
+- `src/code0/repo/service.py` (only: `_insert` writes the person's `notify_default` back only when `origin ==
+  "web"`; `approve_plan`'s `plan_changed` message unchanged — the MCP layer words its own);
+- `src/code0/repo/publish.py` (only: when an attempt fails with GitHub reason `no_delegation`, append — once per
+  change, inside the same transaction as `publish_error` — a `needs_you` event titled "code0 needs someone to
+  open the pull request", detail `{publish: true}`; no other change);
+- `src/code0/notify/messages.py` (only: the plan-ready text and the new publish needs-you text, spec/agent.md
+  §11 → "Round 2 R4");
+- `tests/fixtures/fake_zer0_exchange.py` (only: optional `signer=` — a `FakeZer0Signer` whose key verifies
+  **identity** subjects: `typ` `zer0-identity`, no `nonce`, `aud` = the client, unexpired; `linked` not true or a
+  `slack:` subject → 400 `invalid_grant` "This Slack account is not linked to Zer0."; each `jti` once; gives a
+  delegation with `expires_in` 1800 (knob `identity_ttl_s`); records subject kind `identity`);
+  `tests/fixtures/fake_zer0_signer.py` (only: optional `exchange=` — `POST /oauth2/token` is forwarded to it, as
+  `fake_issuer.py` does; a test-only `GET /_fake/identity?tenant=&role=&sub=&linked=` on 127.0.0.1 that returns a
+  freshly minted identity for `aud` `code0`; a CLI `python tests/fixtures/fake_zer0_signer.py --port 0
+  --client-secret S --exchange-github-url URL --connect acme=acme-org [--connect …]` that starts the signer with an
+  attached `FakeZer0Exchange` and prints `FAKE_ZER0_URL=http://127.0.0.1:<port>`);
+- `tests/integration/zer0/conftest.py` (only: fixture `github_world` — the signer with an attached fake
+  exchange, a fake GitHub seeded with `acme-org/greeter` from `tests/fixtures/repo_pyapp` and
+  `smallTechOrg/app`, connections `acme → acme-org`, `smalltech → smallTechOrg`, settings wired as R3-C's
+  `fake_github` / `fake_exchange` fixtures do);
+- `tests/integration/tenancy/conftest.py` (only: `mcp:start_repo_change`, `mcp:approve_repo_change`,
+  `mcp:publish_repo_change`); `tests/integration/tenancy/test_cross_tenant_mcp.py` (only: their cases);
+- tests: new `tests/integration/zer0/test_mcp_repo_change.py`, `tests/unit/github/test_identity_delegation.py`,
+  `tests/unit/notify/test_messages_r4.py`; `tests/integration/zer0/test_mcp_transport.py` (only: the
+  `tools/list` expectation lists the new tools).
+
+**Required tests R4-B** (real MCP client through `Zer0.session` against the app, `github_world`; identities minted
+by the signer with `linked: true`, tenant `acme` unless named):
+1. **Start:** an `acme` editor's `start_repo_change {repo: "acme-org/greeter", request: "Change the home page
+   heading to Hello, code0"}` → not `isError`; `structuredContent` = `{change_id, url, status: "queued", state:
+   "planning", repo: "acme-org/greeter"}` with `url` = `<CODE0_PUBLIC_URL>/b/<change_id>`; the row has `kind
+   repo_change`, `origin mcp`, `notify true`, `created_by` = the users row keyed (`acme`, sub); the person's
+   `notify_default` is unchanged (false); `base.bundle` exists. `repo: "greeter"` → the same `acme-org/greeter`.
+   The fake exchange recorded one `delegation` exchange with subject kind `identity` then a `github:read` borrow;
+   `zer0_delegations.expires_at` ≈ now + 30 min (± 60 s).
+2. **Delegation precedence** (`test_identity_delegation.py`): a row from a web sign-in (+12 h) → no exchange,
+   row unchanged; a row with 5 min left → exchanged, row now ≈ +30 min; an identity delegation never replaces
+   a row that lives longer; Zer0 refusing the identity (`invalid_grant`) → `GitHubAccessError(no_delegation)` and
+   the old row kept; the identity JWT, `z0d_` and `ghs_` never appear in caplog.
+3. **Start refusals**, each an `isError` result with the exact sentence and nothing created (no `builds` row, no
+   clone in the fake's log): unlinked identity → "Link your Slack account to Zer0 first — Zer0 sent you a one-time
+   link."; viewer → "You need editor access to code0 to change repos. Ask a Zer0 admin."; `repo: "a b"` and a
+   9-char request → the validation sentences; the same identity token used twice → "That request was already
+   used once. Ask Zer0 again." (the second call); no Claude login → the policy sentence; tenant `beta` (no
+   connection) → "Connect GitHub for your team in Zer0 first. Zer0 says: GitHub is not connected for beta…";
+   `repo: "smallTechOrg/app"` from `acme` → "Repo not found in your team's GitHub." with no `git-upload-pack`;
+   a 6th unfinished change → the "already has 5 repo changes" sentence; the fake exchange answering 503 → "GitHub
+   or Zer0 is unavailable right now. Try again in a minute.".
+4. **Approve through a Confirm:** a change seeded in `awaiting_approval` with plan version 1 (via
+   `repo.service.record_plan`); `approve_repo_change {change_id, plan_version: 1}` by an `acme` editor →
+   `{change_id, url, status: "queued", state: "working", approved_plan_version: 1}`; `approved_by` =
+   `acting_user_id` = that person, event "Plan approved by <name>", a `github:code.write` borrow recorded.
+   `plan_version: 2` → "The plan changed — check the change's status for the new version." and nothing
+   changed; a change not awaiting → "This plan isn't waiting for approval."; viewer → the editor sentence;
+   unlinked → the link sentence; replayed `jti` → the replay sentence; an `mvp` build id, an unknown id and a
+   `smalltech` change id → the same "No such change." (byte-identical); `link_scopes` without
+   `github:code.write` → "Your team's Zer0 admin needs to allow this for code0 on GitHub. Zer0 says: …" and the
+   change stays `awaiting_approval`.
+5. **Publish needs-you + `publish_repo_change`:** a change in `publishing` (R3-G fixtures: a stored result and
+   `repo.bundle`) whose approver's delegation is deleted → `publish.run_once` records `publish_error` and exactly
+   one `needs_you` event `{publish: true}`; a second failed attempt adds none; with `notify` true an outbox row
+   is created whose composed text contains "publish code0 change <id>". Then `publish_repo_change {change_id}`
+   by another `acme` editor → the fake PR #1 opens inside the call, result `{change_id, url, status:
+   "succeeded", pr: {number: 1, url, draft: false}}`, `acting_user_id` = that editor, the push log has exactly
+   `refs/heads/code0/<id>`; on a change not `publishing` → "Nothing to publish."; while another publish holds
+   the lock → "code0 is already opening the pull request. Ask for the status in a minute."
+6. **Notification texts** (`test_messages_r4.py`): plan ready → title "code0 needs your approval: <title>", text
+   contains the plan summary, "plan version 1", "<n> files" and `tell Zer0 "approve code0 plan <id>"`, ≤ 1000;
+   publish needs-you → title "code0 needs you to open the pull request: <title>", text as spec/agent.md §11;
+   `deadline_at` null for both.
+7. **Logs:** one `event=auth` line per call with `tool` and `decision` (`allowed`, `unlinked`, `below_editor`,
+   `replay`, `bad_arguments`, `refused_<reason>`), `build_id` on allowed writes; never the identity token.
+8. **Listing:** `tools/list` contains the three tools, each `readOnlyHint` false, input schemas exactly
+   spec/api.md's (`additionalProperties: false`).
+9. **Cross-tenant:** a `smalltech` identity's `approve_repo_change` / `publish_repo_change` on an `acme` change →
+   "No such change." and the `acme` row unchanged; a person in both tenants (same `sub`) gets two `users` rows and
+   two delegations, each exchange recorded with its own tenant; matrix entries present.
+
+**Gate R4-B:** the R4 slice gate with `code0_r2p4_r4b_1_test`.
+
+#### R4-C — status and links (`get_status`, `list_builds`, conventions, `/health`)
+
+**Owns / changes:**
+- new `src/code0/zer0/status.py` — `build_status(session, settings, who, build)` and
+  `change_status(session, settings, who, build)` (spec/api.md → `get_status` result shapes) and `next_step`;
+  `src/code0/zer0/tools.py` (only: `get_status` (ids `b_…`; `a_…` answers "No such question." until R4-D),
+  `get_build` → the same handler for `b_` ids, `list_builds` (spec/api.md: `kind`, `limit` 1–50 default 20,
+  `total`, `truncated`, the R3 `kind = 'mvp'` filter removed), the generic **unknown-argument** check for every
+  tool (handlers take `**extra`; any key outside the tool's schema → "Unknown argument: <name>."), the
+  `MCPServer` `instructions` text, and the descriptions in `TOOL_SPECS` for these three tools);
+- `src/code0/main.py` (only: `/health` and `/healthz` add `"status": "ok" | "error"` and `"version":
+  CODE0_VERSION or "dev"`; existing keys kept), `src/code0/config.py` (only: `version: str = "dev"` from
+  `CODE0_VERSION`), `.env.example` (only: `CODE0_VERSION`, documented as "set by a deploy; shown on /health");
+- `tests/integration/tenancy/conftest.py` (only: `mcp:get_status`; `mcp:get_build` and `mcp:list_builds` now
+  also cover repo changes); `tests/integration/tenancy/test_cross_tenant_mcp.py` (only: those cases);
+- tests: new `tests/integration/zer0/test_mcp_status.py`, `tests/unit/zer0/test_status_shape.py`;
+  `tests/integration/zer0/test_mcp_tools.py` (only: the `list_builds` limit cases now 1–50 default 20 and
+  `total`/`truncated`; the R3-B "repo change is No such build" case replaced by R4's — named in the report);
+  `tests/integration/builds/test_repo_kind_guards.py` (only: R3-B test 6's MCP assertions now expect the change
+  in `list_builds` and a change result from `get_build` — named in the report); new `tests/unit/core/test_health.py`.
+
+**Required tests R4-C:**
+1. `get_status` of an `mvp` build = R3's `get_build` fields + `kind: "mvp"` + `next_step` (`answer_questions`
+   while a card is pending, else `none`); `get_build` on the same id returns the identical structure.
+2. `get_status` of a change in each state — `planning`, `awaiting_approval` (plan v1 with 3 files, a mock),
+   `working`, `testing`, `publishing` with `publish_error`, `pr_open` (PR #1, `ci`, `preview_url`), `failed`,
+   `cancelled` — matches spec/api.md field by field; `plan` never has `mock_html`; `approach` is clipped to 1500
+   chars; `can_approve` true for an editor and false for a viewer in `awaiting_approval`; `next_step` =
+   `approve_plan` / `publish` / `none` as specified; every link absolute (`url`, `plan_mock_url`, `pr.url`,
+   `preview_url`).
+3. `list_builds`: two `mvp` builds and two changes → `kind: "all"` lists 4 newest first with `kind`, changes with
+   `repo` and `pr_url`; `"apps"` 2, `"changes"` 2; 25 builds → default 20 returned, `total` 25, `truncated`
+   true; `limit: 50` ok, `limit: 51` / `0` → "limit must be a whole number from 1 to 50."; `mine` unchanged;
+   `{"status": "all", "foo": 1}` → "Unknown argument: foo." (and the same check on every tool, one case each).
+4. `/health`: `{"ok": true, "db": "ok", "status": "ok", "version": "dev", …}`; with `CODE0_VERSION=3f2c1a9` →
+   `"version": "3f2c1a9"`; with the DB down → 503 and `"status": "error"`.
+5. Cross-tenant: an `acme` identity's `get_status` / `get_build` of a `smalltech` build or change → "No such
+   build." (byte-identical to an unknown id); `list_builds` lists no `smalltech` row of either kind.
+6. `tools/list`: `get_status`, `get_build`, `list_builds` are `readOnlyHint` true; the server's `instructions`
+   equal spec/api.md's.
+
+**Gate R4-C:** the R4 slice gate with `code0_r2p4_r4c_1_test`.
+
+#### R4-D — `ask_code` (the `ask` worker execution)
+
+**Owns / changes:**
+- new `src/code0/db/migrations/versions/0008_code_asks.py` (spec/data.md → `0008_code_asks`);
+  `src/code0/db/models.py` (only: `CodeAsk` model, `AskStatus` enum, `"code_asks"` appended to `ALL_TABLES`);
+- new `src/code0/asks/__init__.py`, `service.py` (`start_ask`, `wait_for`, `describe`, `record_claim`,
+  `record_answer`, `sweep`, `prune`, `redact`), `internal_routes.py` (`POST /internal/asks/{id}/claim`, `POST
+  /internal/asks/{id}/answer`); `src/code0/main.py` (only: include the asks router);
+- `src/code0/repo/clone.py` (only: new `snapshot_tree` — depth-1 clone + `git archive`, the shared clone
+  semaphore); `src/code0/storage/grants.py` (only: `grant_ask_tree(ask_id, base_url)` — one GET grant for
+  `asks/<id>/tree.tar.gz`); `src/code0/storage/base.py` (only: `ASK_TREE_KEY_RE` for that key in the grant check);
+- `src/code0/builds/runner.py`, `src/code0/builds/runner_cloudrun.py` (only: `start(…, command: Literal["run",
+  "ask"] = "run")` — argv `… ask <id>`, local log `logs/ask-<id>.log`, Cloud Run override args `["worker", "ask",
+  <id>]` and `timeout: "900s"` for `ask`; `CODE0_ASK_CLAIM` passes the local env scrub like
+  `CODE0_BUILD_CLAIM`);
+- `src/code0/worker/__main__.py` (and `src/code0/__main__.py` only if its `worker` pass-through needs it):
+  `ask <id>` subcommand; new `src/code0/worker/ask.py` (`run_ask`, `extract_tree`, `cited_files`);
+  `src/code0/worker/api.py` (only: `AskApi` — claim and answer, the §4.9 retry rules with a 60 s budget);
+- `src/code0/claude/cli.py` (only: `ask_argv`), `src/code0/claude/policy.py` (only: kind `ask`, decided like
+  `mcp`), `src/code0/config.py` (only: `ask_model` / `ask_effort` from `CODE0_ASK_MODEL` / `CODE0_ASK_EFFORT`,
+  defaults `claude-sonnet-5-5` / `low`), `.env.example` (only: those two);
+- new `src/code0/prompts/ask_code.md` (verbatim from spec/agent.md §4.12);
+- `src/code0/builds/tick.py` (only: step `asks` — `asks.sweep()` after the watcher, and `asks.prune()` in the
+  hourly prune; the local in-process dispatcher loop runs `asks.sweep()` every 30 s);
+- new `src/code0/zer0/ask_tools.py` (`ask_code`; `get_status` for `a_` ids via `asks.describe`);
+  `src/code0/zer0/tools.py` (only: `ask_code`'s `TOOL_SPECS` entry and `make_tools` line, and `get_status`
+  routing `a_` ids to `ask_tools`);
+- `tests/fixtures/fake_claude.py` (only: a prompt starting `code0 CODE QUESTION` in a directory scenario picks
+  `ask.json` — the `--output-format json` envelope — and honours `FAKE_CLAUDE_SLEEP_S`); new scenarios
+  `tests/fixtures/streams/ask_ok/` (Glob/Grep/Read tool uses, then a result whose text ends with the answer
+  between the markers citing `greet/app.py:12` and `tests/test_app.py`), `ask_leak/` (the answer contains the value
+  of `CLAUDE_CODE_OAUTH_TOKEN` from its env and `ghs_abcdefghijklmnopqrstuvwxyz0123456789`), `ask_limit/` (a
+  usage-limit result with `resetsAt`), `ask_nomarkers/` (a plain answer without markers);
+  `tests/fixtures/worker_harness.py` (only: `run_ask(ask_id)`);
+- `tests/integration/tenancy/conftest.py` (only: `mcp:ask_code`, `POST /internal/asks/{id}/claim`, `POST
+  /internal/asks/{id}/answer`); `tests/integration/tenancy/test_cross_tenant_mcp.py` (only: those cases);
+  `tests/unit/core/test_migration_conventions.py` (only: `test_0008_is_checked`);
+  `tests/unit/core/test_migration_0004.py` … `…_0007.py` (only: the head is now `0008_code_asks`);
+- tests: new `tests/unit/core/test_migration_0008.py`, `tests/unit/worker/test_ask_extract.py`,
+  `tests/unit/claude/test_ask_argv.py`, `tests/unit/builds/test_runner_ask.py`,
+  `tests/integration/asks/test_snapshot.py`, `tests/integration/asks/test_ask_flow.py`,
+  `tests/integration/asks/test_ask_internal.py`, `tests/integration/zer0/test_mcp_ask_code.py`.
+
+**Required tests R4-D:**
+1. **Migration** (scratch DB at `0007_repo_changes`): `upgrade` creates `code_asks` with its check constraint,
+   FK and indexes; a row with `status 'x'` → check violation; `downgrade` drops it; `upgrade` again succeeds; the
+   expand-only checker passes on `0008`.
+2. **Snapshot** (fake GitHub, `acme-org/greeter`): `snapshot_tree` stores `asks/<id>/tree.tar.gz` whose members
+   are exactly the fixture's files under no prefix (no `.git`, no symlink); the clone argv has `--depth 1
+   --single-branch --branch main --no-tags`; `base_sha` = the seeded head; a second ask of the same repo with the
+   same head (via `git ls-remote`) → `storage.copy` and **no** `git-upload-pack` in the fake's log; a new commit on
+   `main` → a fresh clone; the token appears in no argv and no log line.
+3. **Extraction** (`test_ask_extract.py`): a member that is a symlink, a hard link, a device, an absolute path or
+   contains `..` → skipped and counted; more than 50 000 members or 1 GiB extracted → `ExtractError` "This
+   repository is too big to read here."; regular files and directories land under the target only.
+4. **argv** (`test_ask_argv.py`): `ask_argv()` = `claude -p --output-format json --model claude-sonnet-5-5
+   --effort low --tools Read,Grep,Glob --disallowedTools Bash Write Edit MultiEdit NotebookEdit WebFetch WebSearch
+   Task AskUserQuestion --max-turns 40 --strict-mcp-config --mcp-config {"mcpServers":{}}` (order as
+   spec/agent.md §4.12); no `--permission-mode`, no `--plugin-dir`, no `--resume`; `CODE0_ASK_MODEL=opus` →
+   `--model opus`; `CODE0_ASK_EFFORT=` (empty) → no `--effort`.
+5. **Flow** (`test_ask_flow.py`, worker subprocess via `worker_harness.run_ask`, fake CLI `ask_ok`, LocalRunner
+   with `CODE0_WORKER_CMD` = the env probe wrapper): the claim answers `{token, ask, claude_env, config, tree}`;
+   the CLI ran in a directory holding `greet/app.py` and no `.git`; the prompt starts `code0 CODE QUESTION` and holds
+   the question inside one `<user_text>` pair; the stored answer is the text between the markers; `files` =
+   `[{path: "greet/app.py", line: 12, url: "<repo_url>/blob/<base_sha>/greet/app.py#L12"}, {path:
+   "tests/test_app.py", line: null, url: …}]`; status `answered`; the worker exits 0; the worker's own environment
+   (probe record) holds no `CODE0_*` name other than `CODE0_ASK_CLAIM`, `CODE0_STORAGE` and `CODE0_INTERNAL_URL`
+   and no `*GITHUB*` / `GH_TOKEN` name; the CLI's environment
+   (`FAKE_CLAUDE_RECORD`) has no `CODE0_*` name, no `*GITHUB*` / `GH_TOKEN` name and no ask token; one
+   `event=claude_call kind=ask` line.
+6. **Tool** (`test_mcp_ask_code.py`, MCP client, `github_world`): an `acme` **viewer**'s `ask_code {repo:
+   "greeter", question: "What does /api/greet return?"}` → not `isError`, `{ask_id, repo: "acme-org/greeter",
+   status: "answered", answer, files, base_sha}` within the call; with `FAKE_CLAUDE_SLEEP_S=5` and the wait budget
+   shortened to 2 s by a test seam → `{ask_id, status: "running"}` and the sentence "code0 is still reading
+   acme-org/greeter…"; then `get_status {id: <ask_id>}` after the fake finishes → `answered`. Refusals with exact
+   sentences: unlinked; bad repo; a 4-char or 2001-char question; replayed `jti`; `beta` (no connection);
+   `smallTechOrg/app` → "Repo not found in your team's GitHub."; a third unanswered question of the team → "code0
+   is answering other code questions for your team right now. Try again in a minute."; the 31st in an hour → the
+   hourly sentence; the team's pool `limited` until 14:30 → "code0's Claude login is at its usage limit until
+   ~14:30. Try again then." with no clone; no Claude login → the policy sentence.
+7. **Answer hygiene:** `ask_leak` → the stored and returned answer contains neither the token value nor the
+   `ghs_…` string (each `[redacted]`); `ask_nomarkers` → the whole text, clipped to 3000 chars; `ask_limit` →
+   `failed`, sentence "code0's Claude login hit its usage limit — try again after ~HH:MM."; a CLI that never
+   answers (sleep past the session timeout, shortened by a seam) → `failed` "code0 couldn't answer within 7
+   minutes. Ask a narrower question.".
+8. **Internal routes:** a claim twice → 403 the second time; a claim after 15 min → 403; another ask's token on
+   `answer` → 401; `answer` when not `running` → 409; a body over 256 KiB → 413; a failed claim because the pool
+   has no login → the ask `failed` (`auth` sentence) and 403.
+9. **Sweep and prune:** an ask `queued` or `running` for more than 900 s → `failed` "code0 couldn't answer in
+   time. Try again in a minute." and `runner.stop` called with its ref; asks older than 24 h deleted with their
+   `asks/<id>/tree.tar.gz`; a row younger than 24 h is kept.
+10. **Runner:** `CloudRunJobRunner.build_request("a_aaaaaaaaaa", env, command="ask")` → override args `["worker",
+    "ask", "a_aaaaaaaaaa"]`, `timeout` `900s`, env contains `CODE0_ASK_CLAIM`; `command="run"` unchanged
+    byte-for-byte; `LocalRunner` argv ends `ask a_aaaaaaaaaa` and logs to `logs/ask-a_aaaaaaaaaa.log`.
+11. **Isolation:** another person of `acme` → `get_status` of the first person's ask → "No such question."; a
+    `smalltech` identity → the same sentence; matrix entries present; the policy's `decide(t, "ask")` =
+    `decide(t, "mcp")` for owner, fallback and own-login tenants.
+
+**Gate R4-D:** the R4 slice gate with `code0_r2p4_r4d_1_test`, plus
+`createdb code0_r2p4_r4d_1_mig && export CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_r4d_1_mig?host=/tmp' && uv run alembic upgrade head && uv run alembic current | grep -q '0008_code_asks (head)' && uv run alembic downgrade -1 && uv run alembic upgrade head && unset CODE0_DATABASE_URL`.
+
+#### R4-E — the live-server MCP suite, the real ask e2e file, docs
+
+**Owns / changes:**
+- new `tests/e2e/test_mcp_zer0.py` — a live code0 server (`e2e_support.start_server`, port **8020**, own DB
+  `code0_r4_mcp_test` recreated, `CODE0_MCP_TOKEN` set, `CODE0_ZER0_ISSUER` = a `FakeZer0Signer` with an
+  attached fake exchange started by a new `e2e_support.start_fake_signer(exchange=…)`, R3's
+  `start_fake_github(seed={"acme-org/greeter": tests/fixtures/repo_pyapp})`, the fake CLI with scenarios
+  `repo_change_ok` and `ask_ok`, `CODE0_RUNNER=local`) driven by the real MCP client over HTTP (the
+  `mcp` SDK's `streamable_http_client`, as `tests/integration/zer0/conftest.py` does, against `http://127.0.0.1:8020/mcp`);
+- `tests/e2e/e2e_support.py` (only: `start_fake_signer`);
+- new `tests/e2e/test_real_ask_code.py` (skipped unless `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1`);
+- `README.md` (only: "Zer0 MCP" — the seven tools, how to try them locally with the fakes and the MCP client,
+  the Zer0 registration steps); `deploy/README.md` (only: the R4 deploy steps of spec/architecture.md → "R4 deploy
+  plan").
+
+**Required tests R4-E** (`test_mcp_zer0.py`):
+1. **Journey:** `acme` editor `start_repo_change` → poll `get_status` (≤ 60 s) until `state
+   awaiting_approval` with `next_step "approve_plan"`, a `plan` and an absolute `plan_mock_url` that answers 200
+   `image/png` → `approve_repo_change` with that `plan_version` → poll until `state "pr_open"` → `pr.url` is the
+   fake's PR #1, `pr.draft` false, `tests.status "passed"`; the fake's push log = exactly
+   `[refs/heads/code0/<id>]` and its `main` sha unchanged; `list_builds {kind: "changes"}` shows the change with
+   `pr_url`.
+2. **Ask:** `ask_code {repo: "acme-org/greeter", question: "Which file implements /api/greet?"}` → answered
+   within the call, `files[0].path == "greet/app.py"`, its `url` starts with the fake repo's `html_url`.
+3. **Per-tool access suite** (parametrized over every tool with valid arguments): viewer vs editor (writes →
+   the editor sentence for a viewer; reads allowed), linked vs unlinked (writes and `ask_code` refused for
+   unlinked; `list_builds` / `get_status` allowed), a replayed `jti` on every write and on `ask_code` → the
+   replay sentence, a `smalltech` identity on `acme` ids → "No such build." / "No such change." / "No such
+   question.", a wrong bearer → HTTP 401, no `X-Zer0-Identity` → "code0 needs to know who is asking — ask
+   through Zer0".
+4. **Unavailability as Zer0 sees it:** with the server stopped, the MCP client's call raises a connection error
+   (what Zer0 turns into "code0 could not be reached right now."); with the fake exchange answering 503,
+   `ask_code` → "GitHub or Zer0 is unavailable right now. Try again in a minute." — the two cases the zer0 prompt
+   treats as fallback.
+
+**`tests/e2e/test_real_ask_code.py`** (the R4 gate's real e2e): local server on port **8021**, own DB
+`code0_r4_real_test` (recreated), the real CLI, fake GitHub seeded `acme-org/greeter` from
+`tests/fixtures/repo_pyapp`, fake signer + fake exchange connecting `acme`, `CODE0_WORKER_CMD` =
+`tests/e2e/worker_env_probe.py` wrapping the real worker. Steps: an `acme` viewer (linked) calls `ask_code {repo:
+"acme-org/greeter", question: "What does GET /api/greet?name=Ada return, and which file implements it?"}`; if it
+returns `running`, poll `get_status` ≤ 10 min. Asserts: status `answered`; the answer contains `greet/app.py` and
+`Hello, Ada` (or `Hello, <name>`); `files` includes `greet/app.py` with a `/blob/<base_sha>/` URL; ≤ 3000
+chars; the probe's records contain no `*GITHUB*` / `GH_TOKEN` name and no `CODE0_*` name other than
+`CODE0_ASK_CLAIM`, `CODE0_STORAGE` and `CODE0_INTERNAL_URL`; the server log has one
+`event=claude_call` with `kind ask` and one `event=ask` with `outcome answered`; nothing was written to storage
+outside `asks/<id>/`.
+
+**Gate R4-E:** the R4 slice gate with `code0_r2p4_r4e_1_test` (skipped count 9), plus
+`CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_r4e_1_test?host=/tmp' uv run pytest tests/e2e/test_mcp_zer0.py -q` → green.
+
+#### R4 gate (all must pass, in order)
+1. **Migration round-trip** on a scratch DB: `createdb code0_r2p4_r4gate_1_mig && export CODE0_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_r4gate_1_mig?host=/tmp' && uv run alembic upgrade head && uv run alembic current | grep -q '0008_code_asks (head)' && uv run alembic downgrade -1 && uv run alembic upgrade head && unset CODE0_DATABASE_URL`.
+2. **Full pytest:** `createdb code0_r2p4_r4gate_1_test && CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_r4gate_1_test?host=/tmp' uv run pytest -q` → 0 failed, 9 skipped, passed ≥ B + every test R4 added (incl. `tests/e2e/test_mcp_zer0.py` and the isolation suite).
+3. **Playwright:** `CODE0_TEST_DATABASE_URL='postgresql+psycopg://sai@/code0_r2p4_r4gate_1_test?host=/tmp' CODE0_SHOTS_DIR=/Users/sai/workspace/code/.code0-reviews/round2-p4-shots uv run pytest tests/e2e/test_ui_fake.py tests/e2e/test_landing.py -q` → green, ≥ P.
+4. **Deploy dry run (unchanged by R4):** `shellcheck deploy/*.sh && bash deploy/deploy.sh > /tmp/code0_r2p4_r4gate_plan.txt` → exit 0; `git diff c198843 -- deploy/deploy.sh deploy/cloudbuild.yaml deploy/Dockerfile` is empty.
+5. **ONE real-CLI e2e:** `CODE0_REAL_CLAUDE=1 CODE0_REAL_E2E=1 uv run pytest tests/e2e/test_real_ask_code.py -q -s` → passes (a real `ask_code` answer about the fixture repo served by the fake GitHub through the fake Zer0 exchange; never real GitHub).
+6. **zer0 PR open** on `smallTechOrg/zer0` (branch `code0-mcp-agent-<YYYYMMDD-HHMM>`) with CI `test` and `site` green, and the `LiveCode0RoutingCheck` result (or its PENDING note) in the report; **infra PR open** on `smallTechOrg/infra` (branch `code0-zer0-agent-<YYYYMMDD-HHMM>`) with `tofu fmt -check` / `tofu validate` green and the plan (or CI's plan comment) meeting R4-A's check; both URLs in the gate report; neither merged.
+7. **Whole-tree drift audit** (qa-auditor) → CLEAN: R3 gate step 7's list, plus: no spec, doc or code comment says MCP read tools show `mvp` builds only, that a repo change's id is "No such build." over MCP, or that Zer0 registers code0 through `MCP_AGENTS` (history notes marked "until R4" / "R3" excepted); spec/architecture.md "Zer0 MCP (Round 2 R4)" = the code (`zer0/*.py`, `asks/*`, `worker/ask.py`, `ask_argv`, the redaction rule, the wait budget, the limits); spec/api.md's R4 tool schemas, sentences and internal routes = the code; spec/data.md's `0008` = the migration; spec/agent.md §4.12's prompt = `prompts/ask_code.md` verbatim and §11's R4 texts = `notify/messages.py`; the zer0 PR's diff = R4-A's list and its prompt text = spec/architecture.md's; the infra PR's HCL = "The infra PR (R4-A)"; README describes the R4 local setup.
+8. Working tree clean; committed by the orchestrator (`round2-r4: Zer0 MCP — repo changes, status, ask_code; code0 in Zer0's registry`).
+
+**PENDING items (R4, for the root), in order** (spec/architecture.md → "R4 deploy plan")
+- **PENDING-DEPLOY (root), first:** `deploy/deploy.sh --apply` from the R4 commit — `image` → `migrate`
+  (`0008_code_asks`, expand-only: the R3 revision keeps serving on it) → `job` → `demos` → `service` →
+  `verify`; no env, secret or IAM change. Nothing calls the new tools until Zer0 is updated.
+- **PENDING-HUMAN (root): merge the infra PR** after reading its plan (4 to add: `zer0-mcp-token-code0`,
+  `zer0-oidc-secret-code0`, two `zer0-run` accessor bindings). Then copy the two values (never generate new
+  ones): `gcloud secrets versions access latest --secret code0-mcp-token --project ai-agent-boilerplate0 |
+  gcloud secrets versions add zer0-mcp-token-code0 --data-file=- --project ai-agent-boilerplate0` and the same
+  from `code0-zer0-client-secret` to `zer0-oidc-secret-code0`.
+- **PENDING-HUMAN (root): merge the zer0 PR**, then deploy zer0 (GitHub → smallTechOrg/zer0 → Actions →
+  **Deploy** on `main`, or `gh workflow run deploy.yml --ref main`). Its deploy mounts the two secrets because
+  they now have versions. On `https://zer0.smalltech.in/admin` the registry page lists code0 as "ok · dev" and
+  the OIDC client `code0` as managed by the registry with its secret "from ZER0_OIDC_SECRET_*"; a code0 web
+  sign-in still works.
+- **PENDING-HUMAN (each tenant's Zer0 owner/admin):** people who should use code0 from Slack need a code0 role in
+  Zer0 (viewer to ask and check, editor to build and change); the `code0 → github` agent link from R3 must be
+  enabled with `github:read` (and `github:code.write` for changes).
+- **PENDING-HUMAN (owner), the Slack checks:** (1) in Slack, "ask code0 what <a sandbox repo, e.g.
+  smallTechOrg/code0-sandbox> does" → an answer with file links; (2) "change the README title of <sandbox repo>
+  to …" → Confirm → a plan notification in Slack → "approve the code0 plan <id>" → Confirm → later a "Pull request
+  opened" notification (or the "open the pull request" one → "publish code0 change <id>" → Confirm) → a PR, never
+  merged; (3) "how is code0 change <id> going?" → status with links; (4) with code0 unreachable (e.g. its Cloud
+  Run service scaled to an image that answers 503 on `/mcp`, or `ZER0_MCP_TOKEN_CODE0` temporarily unset in a
+  staging Zer0), "what does <sandbox repo>'s main file do?" → Zer0 answers through the tools0 GitHub tools and
+  says code0 was unavailable. A person deletes the sandbox PR and branch afterwards.
+- **PENDING-HUMAN (owner):** accept the R4 standing risk in spec/architecture.md → "Security after R4" (a code
+  question's session can read its own Claude token like every session; the answer is redacted, and the
+  session has no network tool).
+- Carried: apply `0008_code_asks` to the local dev DB `code0` (`uv run alembic upgrade head`) — human step; the
+  R3 items still open.
+
+**How the user tests R4:** locally, `uv run alembic upgrade head`; in two terminals start the R3 fake GitHub
+(`python tests/fixtures/fake_github.py --port 8070 --token unused --root /tmp/fgh --seed
+acme-org/greeter=tests/fixtures/repo_pyapp`) and `python tests/fixtures/fake_zer0_signer.py --port 8072
+--client-secret local-secret-0123456789abcdef --exchange-github-url http://127.0.0.1:8070 --connect
+acme=acme-org`; run `CODE0_MCP_TOKEN=local-mcp-token CODE0_ZER0_ISSUER=http://127.0.0.1:8072
+CODE0_ZER0_CLIENT_SECRET=local-secret-0123456789abcdef CODE0_GITHUB_API_URL=http://127.0.0.1:8070 uv run python
+-m code0`. With any MCP client pointed at `http://localhost:8001/mcp` (bearer `local-mcp-token`, header
+`X-Zer0-Identity` = the body of `curl -s 'http://127.0.0.1:8072/_fake/identity?tenant=acme&role=editor&sub=u_ana&linked=true'`,
+fetched fresh for each call — identities live 300 s and each is usable once for a write): call
+`ask_code` with repo `greeter` and "what does /api/greet return?" → an answer naming `greet/app.py`;
+`start_repo_change` → a few minutes later `get_status` shows the plan; `approve_repo_change` with its
+`plan_version` → later `get_status` shows "pr_open" and the fake PR link. After the root's merges and deploys:
+the Slack checks above.

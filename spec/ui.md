@@ -466,6 +466,12 @@ Headings (UI polish round 1): the code area is **"Get the code"** and the chat *
   yet" only while `watching`. The builds list's `repo.pr` gives the row's "View PR" link and the Draft badge.
   The home page's `/?repo=<owner/name>` opens the Change a repo card with that repo chosen.
 
+**Round 2 R4 — no new screen.** Repo changes started or approved from Zer0 use the R3 build page unchanged
+("Plan approved by <name>" in the timeline names whoever confirmed in Zer0). The one new event, the `needs_you`
+row "code0 needs someone to open the pull request" (`detail.publish`), renders as an ordinary timeline row with
+the existing needs-you style; the PR panel's **Try again** (R3) is how a person resolves it in code0. Code
+questions (`ask_code`) have no UI: they live in Zer0's conversation only.
+
 ## Screen 4 — Settings (`/settings`, Phase 4, admins only; Round 2 R2: any team's admins — below)
 - Heading "Settings — <tenant>"; section **Claude login** (`claude-login`, not a live region): which
   login builds use — "This team's own Claude login (saved 3 Dec by Sai)" / "smallTech owner's Claude Pro

@@ -68,7 +68,8 @@ whether the worker is a local process or a cloud job.
 | Tenant settings (Phase 4) | `tenants/store.py`, `tenants/service.py`, `tenants/routes.py`, `claude/credentials.py` | per-tenant Claude login store + provider + admin API |
 | Iterate (Phase 4) | `builds/iterate.py`, `worker/iterate.py`, `prompts/iterate.md` | revisions (spec/agent.md §4.8) |
 | Export (Phase 4) | `export/github.py`, `export/service.py`, `export/download.py`, `export/routes.py` | GitHub export behind `GitHubClient`; zip download |
-| Zer0 MCP surface (Phase 4) | `zer0/identity.py`, `zer0/tools.py`, `zer0/server.py` | `/mcp` for Zer0; X-Zer0-Identity verification; list/get/start build tools |
+| Zer0 MCP surface (Phase 4) | `zer0/identity.py`, `zer0/tools.py`, `zer0/server.py` (Round 2 R4: + `zer0/repo_tools.py`, `zer0/status.py`, `zer0/ask_tools.py`) | `/mcp` for Zer0; X-Zer0-Identity verification; list/get/start build tools; (R4) repo changes start/approve/publish, `get_status`, `ask_code` — "Zer0 MCP (Round 2 R4)" |
+| Code questions (Round 2 R4) | `asks/service.py`, `asks/internal_routes.py`, `worker/ask.py`, `prompts/ask_code.md` | `code_asks` records, snapshots, the slot-free `worker ask <id>` execution, answer hygiene, sweep and prune |
 
 ## Interfaces (fixed — slices code against these)
 
@@ -344,6 +345,44 @@ def detect(ws: Path) -> Detected: ...              # (command | None, rule)
 def run_tests(ws: Path, command: str, *, timeout_s: int = 1800, env: dict[str, str]) -> TestRun: ...
 def render_mock(html: str, out: Path) -> str | None: ...          # None = ok, else the plain reason
 def capture(ws: Path, base_sha: str, pages: list[PlanPage], app_command: str, out_dir: Path) -> tuple[list[tuple[int, Path, Path]], str | None]: ...
+
+# ---- Round 2 R4 (the owning slice in brackets) ---------------------------------------------------------
+# github/delegations.py [R4-B]
+def ensure_for_identity(session: Session, user: User, identity_jwt: str, settings: Settings) -> None: ...
+    # stored delegation with > 10 min left → nothing; else Zer0Exchange.delegate(identity_jwt, source="identity")
+    # and save only when it outlives the stored row; raises GitHubAccessError (no_delegation on invalid_grant)
+# github/exchange.py [R4-B]: Zer0Exchange.delegate(subject_jwt, *, tenant=None, sub=None,
+#     source: Literal["id_token", "identity"] = "id_token") -> Delegation       # same form; `source` is logged
+# zer0/repo_tools.py [R4-B]
+def github_person(session: Session, who: Zer0Identity, raw_identity: str) -> User: ...   # upsert + ensure_for_identity
+def github_refusal(e: GitHubAccessError) -> str: ...                                     # the MCP sentences (spec/api.md)
+def resolve_repo(raw: str, account: str) -> str: ...                                     # "name" → "<account>/name"
+# zer0/status.py [R4-C]
+def build_status(session: Session, settings: Settings, who: Zer0Identity, build: Build) -> dict[str, Any]: ...
+def change_status(session: Session, settings: Settings, who: Zer0Identity, build: Build) -> dict[str, Any]: ...
+def next_step(build: Build, change: dict[str, Any] | None, needs_card: bool) -> str: ...
+# asks/service.py [R4-D]
+ASK_WAIT_S = 170; ASK_DEADLINE_S = 900; ASK_SESSION_S = 420; ASK_MAX_TURNS = 40; ANSWER_MAX = 3000
+TENANT_OPEN_MAX = 2; PROCESS_OPEN_MAX = 4; TENANT_HOURLY_MAX = 30; REUSE_WINDOW = timedelta(hours=24)
+def start_ask(session: Session, user: User, repo: str, question: str) -> CodeAsk: ...   # AppError / GitHubAccessError
+async def wait_for(ask_id: str, deadline_monotonic: float) -> CodeAsk: ...           # polls every 2 s
+def describe(session: Session, ask: CodeAsk) -> dict[str, Any]: ...                  # the get_status / ask_code shape
+def record_claim(session: Session, ask_id: str, code: str, execution: str) -> dict[str, Any]: ...   # 403 / 503
+def record_answer(session: Session, ask: CodeAsk, payload: dict[str, Any]) -> None: ...
+def redact(text: str, secrets: Sequence[str]) -> str: ...
+def sweep(now: datetime | None = None) -> int: ...
+def prune(now: datetime | None = None) -> int: ...
+# repo/clone.py [R4-D]
+def snapshot_tree(client: GitHubClient, repo: RepoInfo, ask_id: str, storage: Storage, settings: Settings) -> TreeResult: ...   # (base_branch, base_sha, size_bytes, reused)
+# builds/runner.py [R4-D]
+class BuildRunner(Protocol):
+    def start(self, build_id: str, env: dict[str, str], *, command: Literal["run", "ask"] = "run") -> str: ...
+# claude/cli.py [R4-D]
+def ask_argv(settings: Settings | None = None) -> list[str]: ...
+# worker/ask.py [R4-D]
+def run_ask(ask_id: str) -> int: ...                                 # exit code
+def extract_tree(archive: Path, dest: Path) -> int: ...              # members written; ExtractError when too big
+def cited_files(answer: str, repo_dir: Path) -> list[dict[str, Any]]: ...   # [{path, line}] ≤ 20
 ```
 
 Demo launch commands (env scrubbed to `PATH`, `HOME`, `LANG`, `UV_CACHE_DIR` plus `ROOT_PATH`,
@@ -461,6 +500,7 @@ src/code0/
       script.py.mako
       versions/0001_initial.py  0002_resume_attempts.py  0003_away_mode.py (3A)  0004_living_projects.py (4A)
                0005_hardening.py (5A)  0006_multi_tenant.py (Round 2 R2-A)  0007_repo_changes.py (Round 2 R3-B)
+               0008_code_asks.py (Round 2 R4-D)
   tenancy.py              # Round 2 R2-A: valid_slug (= zer0's), OWNER_POOL, tenant_pool(), owner_tenant()
   storage/
     __init__.py           # get_storage()
@@ -479,6 +519,9 @@ src/code0/
   repo/                   # Round 2 R3 (R3-B stubs): schema.py (R3-B, complete) service.py clone.py routes.py
                           #   internal_routes.py (R3-E/F) publish.py prbody.py watch.py shots.py (R3-G)
   zer0/                   # 4F (4A stub server): identity.py tools.py server.py — NOT named "mcp" (would shadow the SDK)
+                          #   Round 2 R4: repo_tools.py (R4-B) status.py (R4-C) ask_tools.py (R4-D)
+  asks/                   # Round 2 R4 (R4-D): service.py (code questions: start, wait, describe, answer, sweep, prune)
+                          #   internal_routes.py (POST /internal/asks/{id}/claim, …/answer)
   claude/
     __init__.py
     cli.py
@@ -537,6 +580,7 @@ src/code0/
     repo.py               # Round 2 R3 (R3-E plan mode, R3-F change mode): repo-change sessions
     repotests.py          # Round 2 R3 (R3-E detect, R3-F run): the repo's own tests
     screens.py            # Round 2 R3 (R3-E): headless Chromium — mock rendering + before/after page screenshots
+    ask.py                # Round 2 R4 (R4-D): `worker ask <id>` — claim, snapshot extraction, the read-only session, answer
   askbridge/
     __init__.py
     __main__.py           # S0 spike mode; 1B adds HTTP mode
@@ -566,7 +610,7 @@ src/code0/
   prompts/
     intake.md  intake_repair.md  build.md  resume_after_limit.md  resume_from_checkpoint.md  repair_demo.md
     retry_with_hint.md (3D)  iterate.md (4D)  _rules.md (4D)
-    repo_plan.md  repo_plan_repair.md (R3-E)  repo_change.md  repo_tests_failed.md (R3-F)
+    repo_plan.md  repo_plan_repair.md (R3-E)  repo_change.md  repo_tests_failed.md (R3-F)  ask_code.md (R4-D)
 tests/
   conftest.py             # S0: test DB, truncation, app client, session fixtures, fake CLI fixture
   fixtures/
@@ -585,13 +629,14 @@ tests/
     fake_zer0_exchange.py # R3-C: Zer0's token endpoint (jwt → delegation, delegation → GitHub token) with Zer0's
                           #   rules and error sentences; standalone (own discovery) or attached to FakeIssuer
     repo_pyapp/           # R3-C: the fixture tenant repo — a tiny stdlib Python web app + unittest/pytest tests
-    fake_zer0_signer.py   # 4F: RSA key, discovery + JWKS server, mint_identity(...) per zer0 identity §A
+    fake_zer0_signer.py   # 4F: RSA key, discovery + JWKS server, mint_identity(...) per zer0 identity §A; R4-B: optional
+                          #   attached FakeZer0Exchange (identity subjects → 30-min delegations), /_fake/identity, a CLI
     fake_google_oidc.py   # 5D: RSA key + JWKS server standing in for Google's certs; mint_id_token(email, aud, …)
     mvp_spy/              # 5B: fixture MVP whose page tries to read code0's /api/me (B1 regression)
     worker_harness.py     # 4B: WorkerHarness — runs the real worker as a DB-less subprocess against a live service (claim, scrubbed env, CODE0_STORAGE=service)
     worker_shim.py        # 4B: the subprocess entry (`worker_shim.py run <id>`): makes the DB engine unimportable, then runs code0.worker with test seams (verify/wait RPC, faults)
   unit/<area>/            # core (S0), auth, intake, builds, worker, demos, storage, deploy, notify, tenants, iterate, export, zer0, claude (close-out: test_onboarding.py)
-  integration/<area>/     # auth, intake, builds, worker, demos, notify, tenants (+ claude_env_probe.py), iterate, export, zer0,
+  integration/<area>/     # auth, intake, builds, worker, demos, notify, tenants (+ claude_env_probe.py), iterate, export, zer0, asks (R4),
                           #   tenancy (Round 2 R2-C: two-tenant world, route inventory, a cross-tenant test per route)
   e2e/
     conftest.py           # puts tests/e2e on sys.path (so tests import e2e_support)
@@ -607,6 +652,8 @@ tests/
     test_landing.py       # Round 2 R1 (R1-L): landing at 375/1280, signed-in `/`, keyboard, screenshots ($CODE0_SHOTS_DIR)
     test_real_repo_change.py  # Round 2 R3 (R3-H; real CLI; CODE0_REAL_E2E=1): a repo change on the fixture repo
                           #   served by the fake GitHub, through the fake Zer0 exchange → a non-draft PR with tests passed
+    test_mcp_zer0.py      # Round 2 R4 (R4-E): live server on 8020 + fakes, the real MCP client: journey + per-tool access suite
+    test_real_ask_code.py # Round 2 R4 (R4-E; real CLI; CODE0_REAL_E2E=1): ask_code about the fixture repo → an answer citing greet/app.py
 data/                     # gitignored: bucket/, workspaces/, demos/, logs/, tmp/
 ```
 
@@ -674,6 +721,9 @@ spec capability files listed in `spec/capabilities/index.md`.
 | `CODE0_GITHUB_SOURCE` | `zer0` | (Round 2 R3) where GitHub tokens come from: `zer0` (borrowed per person through Zer0's token endpoint — discovery of `CODE0_ZER0_ISSUER`, client `CODE0_ZER0_CLIENT_ID`/`_SECRET`; GitHub features are unavailable without an issuer) \| `pat` (`CODE0_GITHUB_TOKEN`, local development only: any other `CODE0_ENV` refuses to start with `ConfigError("CODE0_GITHUB_SOURCE=pat is only allowed with CODE0_ENV=local")`) |
 | `CODE0_REPO_MAX_MB` | `500` | (Round 2 R3) the largest repository a repo change accepts: GitHub's reported `size` and the bundle code0 makes (integer 1–5000) |
 | `CODE0_MCP_TOKEN` | unset (`/mcp` → 404) | (Phase 4) secret; the bearer Zer0 sends to code0's MCP endpoint |
+| `CODE0_ASK_MODEL` / `CODE0_ASK_EFFORT` | `claude-sonnet-5-5` / `low` | (Round 2 R4) model and `--effort` of an `ask_code` session (spec/agent.md §4.12; the usage policy's Sonnet 5.5, low effort); sent to the worker in the ask claim's config; empty effort = CLI default |
+| `CODE0_ASK_CLAIM` | — (runtime, set by the runner) | (Round 2 R4) the one-time claim code of a `worker ask <id>` execution; popped from the env at start, like `CODE0_BUILD_CLAIM` |
+| `CODE0_VERSION` | `dev` | (Round 2 R4) shown as `version` on `/health` (zer0 agent-standard §4); not set by `deploy.sh` in R4 |
 | `CODE0_DEMOS_URL` | unset → local in-process demos at `http://127.0.0.1:${CODE0_DEMOS_PORT}` | (Phase 5) public base URL of the demos origin; every `demo_url` is `<this>/apps/<id>/`. **Required with `CODE0_ENV=production`** (the service refuses to start without it; it then starts no demos itself). Must not share an origin with `CODE0_PUBLIC_URL` (refused at start) |
 | `CODE0_DEMOS_PORT` | `8002` | (Phase 5) local only, used when `CODE0_DEMOS_URL` is unset: `python -m code0` also serves the demos app on `CODE0_HOST:CODE0_DEMOS_PORT` in the same process; `0` = no local demos server (tests that don't need one) |
 | `CODE0_DEMOS_SA_EMAIL` | unset (no Google-token caller accepted for `/internal/demos/*`) | (Phase 5) service: the `code0-demos` SA email whose Google ID tokens may call `/internal/demos/*` |
@@ -1017,6 +1067,8 @@ metadata server — can reach only **its own build**.
 - Read tools never expose emails: `list_builds` gives the creator's name only. Its `failed` filter is
   status `failed` alone (cancelled builds appear only under `all`).
 - Zer0-side registration (PENDING-HUMAN): spec/capabilities/zer0-agent.md → "Registration in Zer0".
+- **Round 2 R4:** five more tools, every write and `ask_code` consume their `jti`, read tools include repo
+  changes, and registration goes through Zer0's agent registry — "Zer0 MCP (Round 2 R4)".
 
 ## Hardening (Phase 5)
 
@@ -2619,7 +2671,290 @@ lists repo changes as ordinary cancelled/finished builds; export falls back to t
   if not, the push fails "GitHub refused the token" and the org admin adds the repo to the installation).
 - The R2 one-instance assumptions (`--max-instances 1`) also cover the borrow cache and the clone semaphore.
 
-## Round 2 design seams (R2–R4; detailed contracts come with each phase's spec pass)
+## Zer0 MCP (Round 2 R4, slices R4-A … R4-E)
+
+R4 makes code0 a registered agent of Zer0 (zer0 spec/agent-standard.md §1) whose MCP tools cover the four code
+tasks the owner routes to it — build an app, change a repo, status and links, questions about a repo's code —
+each acting as the asking person, in their tenant, with their code0 role. Tool contracts, sentences and schemas:
+spec/api.md → "Round 2 R4 — Zer0 MCP tools"; product rules: spec/capabilities/zer0-agent.md, repo-change.md,
+ask-code.md.
+
+### Tools and identity (`zer0/tools.py`, `repo_tools.py`, `status.py`, `ask_tools.py`)
+
+- The Phase 4 `/mcp` mount, bearer gate, body cap, stateless JSON-response session manager and
+  `identity.verify_identity` are unchanged. `tools.py` keeps the registry (`TOOL_SPECS`, `make_tools`,
+  `build_mcp_server`) and the shared steps; each R4 tool lives in its own module.
+- **Shared steps per call**, in the order of spec/api.md: verify the identity (`_identify` returns the verified
+  `Zer0Identity` **and** the raw header — the raw JWT is held only for this call, for a possible delegation
+  exchange, never logged or stored) → `linked` (writes and `ask_code`) → role → unknown arguments (handlers take
+  `**extra`; `extra` non-empty → "Unknown argument: <first name>.") → the tool's argument checks → `jti` (the
+  Phase 4 `ReplayCache`, now consumed by every write and by `ask_code`) → the work, in a worker thread
+  (`anyio.to_thread.run_sync`), except `ask_code`'s wait, which is an async poll.
+- **People:** `upsert_person` (Phase 4) keys the person by (`tenant`, `sub`); unlinked identities never get a row
+  (they can only list and read status).
+- **Loading:** builds and changes only through `auth.scope.tenant_build_or_none(session, who.tenant, id)`; a
+  change additionally needs `kind = 'repo_change'`; questions only by (`tenant`, `user_id`, `id`). Every miss is
+  the same sentence ("No such build." / "No such change." / "No such question.").
+- **Annotations:** reads and `ask_code` carry `readOnlyHint: true` (Zer0 runs them at once); `start_build`,
+  `start_repo_change`, `approve_repo_change`, `publish_repo_change` carry `readOnlyHint: false` (Zer0 shows its
+  Confirm card and runs the call as the person who pressed it, with that person's fresh identity — zer0
+  `SlackHandler.runOne`).
+- **Conventions** (zer0 agent-standard §3): `list_builds` `limit` default 20 / max 50 with `total` and `truncated`;
+  every item that has a page carries an absolute `url`; undeclared arguments refused by name.
+
+### GitHub for a person on MCP (`github/delegations.ensure_for_identity`, R4-B)
+
+R3's borrowing needs a delegation for the person (Zer0 lends only for a person). A web sign-in gives a 12-hour
+one; a Slack person may never have signed in to code0. So a GitHub-using tool calls `github_person(session, who,
+raw_identity)`:
+1. `upsert_person` → the `users` row.
+2. `delegations.load(user)` with more than 10 minutes left → use it (no Zer0 call).
+3. Else `Zer0Exchange.delegate(raw_identity, source="identity")` — the same RFC 8693 form as at sign-in with the
+   MCP identity as `subject_token` (zer0 identity.md C.1 exchange 1: "an MCP identity header (no `nonce`) gives
+   30 minutes"; "at the start of an MCP call"). Saved only when there is no row or the new `expires_at` is later.
+   Zer0 refuses unlinked subjects and reused `jti`s (`invalid_grant` → `no_delegation` → "code0 couldn't get
+   GitHub access for you from Zer0. Ask again.").
+4. Then R3's `access.get_access().borrow(session, user, scopes)` exactly as for a web user (cache, tenant binding,
+   errors).
+The delegation is bound by Zer0 to (client `code0`, person, tenant), like a sign-in one. > **Assumed:** storing a
+30-minute delegation in the same row is safe because it is only ever replaced by a longer-lived one.
+
+### Repo changes from Zer0 (`zer0/repo_tools.py`, R4-B)
+
+- **Start:** `repo.service.start_change(…, notify=True, origin="mcp")` — R3's checks, clone and rows; the bare
+  `name` form is resolved first with `resolve_repo(raw, borrowed.account)` after a cached `github:read` borrow;
+  `_insert` writes `users.notify_default` back only for `origin == "web"` (an MCP start never changes the
+  person's web default — the Phase 4 `start_build` rule). The clone runs inside the tool call (≤ 150 s; Zer0's
+  MCP call timeout is 240 s).
+- **Plan ready:** R3's `needs_you` event `{plan: true, plan_version}` → Slack through the outbox; R4's text names
+  the version and tells the person they can approve in code0 or tell Zer0 (spec/agent.md §11).
+- **Approve:** Zer0's model reads the plan with `get_status`, proposes `approve_repo_change {change_id,
+  plan_version}`, and Zer0's Confirm runs it as the presser. `repo.service.approve_plan` is unchanged: the
+  version must be the stored one, the approver's `github:code.write` borrow must work, and `acting_user_id` =
+  the approver. A plan is still never approved by a timeout or by anyone below editor.
+- **Publish when the approver's access ran out:** publishing borrows `github:code.write` for `acting_user_id`
+  (R3). After a Slack-only approval that person's delegation lasts 30 minutes, often less than the change
+  session. `repo/publish.py` then records R3's `publish_error` and — once per change, when the reason is
+  `no_delegation` — a `needs_you` event "code0 needs someone to open the pull request" `{publish: true}`, which
+  the outbox sends to Slack. The person confirms `publish_repo_change` (it runs R3's `run_once(id,
+  user_id=<presser>, budget_s=120)` inside the call, with the presser's fresh delegation, who becomes
+  `acting_user_id`) or presses Try again in code0. R3's automatic retries (tick backoff, 24 h) keep running and
+  succeed on their own as soon as the approver has a fresh delegation (any GitHub-using code0 tool, or a web
+  sign-in).
+- "Ask for changes" stays in the code0 UI (`get_status` gives the page URL and `revisions_left`).
+
+### Status and links (`zer0/status.py`, R4-C)
+
+`get_status` projects recorded facts only (no LLM): a build → R3's `get_build` fields + `kind` + `next_step`; a
+change → `repo.service.describe` narrowed to what a chat needs (plan without `mock_html`, `approach` ≤ 1500
+chars, tests without the tail) + `next_step`; a question → `asks.service.describe`. Every link is absolute:
+`<CODE0_PUBLIC_URL>/b/<id>`, the demos origin's `demo_url`, the `/shots/…` mock URL, the PR's GitHub URL, the
+repo's own preview URL, `<repo_url>/blob/<base_sha>/<path>#L<n>` for cited files. `list_builds` covers both
+build kinds (R3's `kind = 'mvp'` filter on MCP is removed).
+
+### Code questions (`asks/`, `worker/ask.py`, R4-D)
+
+**Data flow** (`ask_code`):
+1. Shared steps; `policy.require_login(tenant, "ask")` → pool (kind `ask` is decided like `mcp`); the pool's
+   `claude_pool_status` `limited` with `resets_at` > now → refused before any GitHub call; open-question and
+   hourly counts (spec/api.md) under a per-tenant advisory lock (`hashtext('code0.ask:<tenant>')`).
+2. `github_person` + `github:read` borrow → `GET /repos/{full}` (owner must equal `github_account`; archived,
+   empty and > `CODE0_REPO_MAX_MB` refused with R3's sentences).
+3. **Snapshot** (`repo.clone.snapshot_tree`, in a temp dir under `{CODE0_DATA_DIR}/tmp/ask-<id>`, R3's git env —
+   scrubbed, hooks off, no redirects, the token only in `http.<origin>.extraHeader`): `git ls-remote <clone_url>
+   refs/heads/<default>` → head sha; if a `code_asks` row of the **same tenant**, `repo_id` and `base_sha` created
+   in the last 24 h has its `asks/<that id>/tree.tar.gz`, `storage.copy` it to `asks/<id>/tree.tar.gz` (no
+   clone); else `git clone --depth 1 --single-branch --branch <default> --no-tags <clone_url> repo` (timeout 90 s,
+   R3's clone semaphore: ≤ 2 clones per process), `git -C repo archive --format=tar.gz -o tree.tar.gz HEAD`, size
+   ≤ `CODE0_REPO_MAX_MB`, `storage.put_file`. Temp dir removed in `finally`.
+4. One transaction: `code_asks` row (`queued`, `claude_pool`, claim hash, `claim_expires_at = now + 15 min`).
+   Then `runner.start(id, {CODE0_ASK_CLAIM, CODE0_STORAGE: "service", CODE0_INTERNAL_URL}, command="ask")`;
+   `runner_ref` stored right after (only over an unset value). A runner error → `failed start_failed`.
+5. **Worker** (spec/agent.md §4.12): claim → download and extract → the read-only session → answer.
+6. `POST /internal/asks/{id}/answer` → `record_answer`: answer hygiene (below), `answered` / `failed`, token
+   retired.
+7. The tool polls the row every 2 s until it is final or 170 s have passed since the call began, then answers
+   (spec/api.md). Later, `get_status(<a_ id>)` reads the row.
+- **Liveness:** no heartbeat — a question is short. `asks.sweep()` (each tick, after the watcher; locally every
+  30 s from the in-process dispatcher loop) fails every `queued`/`running` row older than 900 s (`deadline`) and
+  calls `runner.stop(runner_ref)`. `asks.prune()` (the tick's hourly prune) deletes rows and their objects 24 h
+  after creation.
+- **Cloud Run:** the same job `code0-worker`, `jobs.run` with container override args `["worker", "ask", <id>]`,
+  the env above and `timeout: "900s"` (the service account `code0-run` already holds
+  `roles/run.jobsExecutorWithOverrides` on the job). No VPC, no secret, no DB on the job (B3 unchanged).
+- **Why not a build row:** a `builds` row holds its pool's single slot from dispatch to the end and joins the
+  pool's FIFO queue; a 30-second question would wait behind a 3-hour build. A question holds no slot; the
+  open-question limits bound what it can take from the shared Pro quota.
+
+**Answer hygiene** (`asks.service.record_answer` / `redact`, service side): replace with `[redacted]` every
+occurrence of (a) each value in `PoolCredentialProvider.env_for_pool(ask.claude_pool)` of length ≥ 16, (b)
+`sk-ant-[A-Za-z0-9_-]{10,}`, `ghs_[A-Za-z0-9]{20,}`, `gh[pousr]_[A-Za-z0-9]{20,}`, `z0d_[A-Za-z0-9_-]{20,}`,
+`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}` (JWTs), `-----BEGIN [A-Z ]*PRIVATE KEY-----`;
+then strip control characters except newlines and clip to 3000 chars. File paths: relative, no `..`/`\`/NUL,
+≤ 300 chars, ≤ 20. The answer is stored and returned only after this.
+
+### Isolation (R4)
+
+- Every MCP tool acts in the identity's tenant as the (`tenant`, `sub`) person; other tenants' builds, changes
+  and questions are "No such …", byte-identical to unknown ids; a question is readable by its asker only.
+- GitHub: the delegation used is the person's own (`zer0_delegations` row of that users row), Zer0 binds it to
+  the tenant, the borrow cache is keyed by tenant and user (R3), and a snapshot is reused only within the same
+  tenant, repo id and head commit — after the asker's own `github:read` borrow and `ls-remote` succeeded.
+- The internal ask endpoints accept only the ask's own claim code / token (SHA-256 stored), like the build ones.
+- `CROSS_TENANT_MATRIX` gains `mcp:start_repo_change`, `mcp:approve_repo_change`, `mcp:publish_repo_change`,
+  `mcp:get_status`, `mcp:ask_code`, `POST /internal/asks/{id}/claim`, `POST /internal/asks/{id}/answer`, each
+  with its case in `tests/integration/tenancy/test_cross_tenant_mcp.py`.
+
+### The zer0 PR (R4-A)
+
+File list: spec/roadmap.md → "R4-A". The content that matters:
+
+- **Registry entry** (`src/main/resources/agents.json`): `code0`, title "code0: builds apps and changes repos",
+  URL `https://code0.smalltech.in`, MCP `https://code0.smalltech.in/mcp`, redirect URI
+  `https://code0.smalltech.in/auth/zer0/callback`. Zer0 then (a) calls code0's MCP server once
+  `ZER0_MCP_TOKEN_CODE0` is set (`AgentRegistry.clientsFor`), offering its tools as `code0__<tool>` to people with
+  a code0 role, and (b) manages the `code0` OIDC client from the registry (`OidcClients.syncFromEnvironment`: the
+  redirect URI from the entry; the secret from `ZER0_OIDC_SECRET_CODE0` when set, else the admin-page secret it
+  has today — a `secret_from_env` flag is only withdrawn when it came from the env).
+- **Routing** (`SystemPrompt.code0(Set<String> tools)`): one line per offered tool — a line appears only when its
+  tool is in `tools` (so an older code0 that offers fewer tools never gets a rule for a missing one), all after
+  the existing "GitHub:" bullet, which is unchanged; nothing is added when no `code0__` tool is offered, so the
+  prompt is then byte-identical to today's. Verbatim (Java text block, each `\` a line continuation):
+  ```
+  - Code tasks go to code0 (its tools start with code0__):
+    - To build an app, tool or prototype from an idea, call code0__start_build with the idea in the \
+  person's words.                                                                   [code0__start_build]
+    - To change, fix or add something in one of the team's GitHub repositories, call \
+  code0__start_repo_change with the repo (owner/name, or just its name) and the change in the person's \
+  words. code0 writes a plan first: never say the change is made.                  [code0__start_repo_change]
+    - For the status, progress or links of a code0 build, change or code question ("is my build done?", \
+  "where is the PR?"), call code0__get_status with the id from the thread or from a code0 message, or \
+  code0__list_builds to find it.                                         [code0__get_status]
+    - To approve a code0 plan ("approve the code0 plan b_…"), call code0__get_status first, give the \
+  plan's summary and files in two lines, then call code0__approve_repo_change with that change_id and its \
+  plan_version. To change the plan instead, give the change's code0 link.          [code0__approve_repo_change]
+    - To open the pull request of a code0 change that waits to publish ("publish code0 change b_…"), call \
+  code0__publish_repo_change.                                                      [code0__publish_repo_change]
+    - For questions about what the code in a repository does, how something works or where it is \
+  implemented, call code0__ask_code with the repo and the question, rephrased to stand alone. If it says it \
+  is still reading, say so and that they can ask you again for the answer.         [code0__ask_code]
+  - Only when a code0 tool result says code0 could not be reached, hit an internal error, or that GitHub \
+  or Zer0 is unavailable: answer a question about code with the tools0__github_ tools instead \
+  (tools0__github_search, tools0__github_read) and start your reply with "code0 was unavailable, so I \
+  looked at GitHub directly." Building apps and changing repos need code0: say it is unavailable and to \
+  try again later. When code0 refuses (access, arguments, limits, GitHub not connected, "No such …"), \
+  pass on its sentence and do not use another tool instead.                        [any code0__ tool]
+  ```
+  (the bracketed names say which offered tool includes the line; they are not part of the text).
+- **Deterministic fallback** needs no new code: a code0 that is down makes Zer0's `McpClient` throw and
+  `Zer0Agent.Run.run` returns "code0 could not be reached right now." as the tool result (existing); a code0
+  whose `tools/list` fails keeps its last good tool list for 30 s retries (existing `AgentRegistry`), and one
+  that never listed offers no `code0__` tool — then no code0 line is in the prompt and the existing GitHub bullet
+  routes code questions to tools0.
+- **Confirm cards** (`ProposalSummary`): headlines for the four code0 writes, the request/idea quoted, the
+  change id and plan version named — the person sees exactly which plan version they approve.
+
+### The infra PR (R4-A)
+
+In `smallTechOrg/infra`, `gcp/ai-agent-boilerplate0/`:
+- `platform_runtime_accounts.tf`: `zer0_agents` and `zer0_mcp_agents` each gain `"code0"` (last); this adds
+  `zer0-mcp-token-code0` and `zer0-oidc-secret-code0` to `runtime_secrets.zer0`, hence two
+  `google_secret_manager_secret_iam_member.runtime["zer0/<secret>"]` accessor bindings for `zer0-run`; the two
+  new secret resources join that resource's `depends_on` list.
+- `product_zer0.tf`, two containers in the file's style:
+  ```hcl
+  # The bearer token Zer0 calls https://code0.smalltech.in/mcp with (SMA-251). Same value as code0-mcp-token
+  # (product_code0.tf); the value is added by hand, never in Terraform state.
+  resource "google_secret_manager_secret" "zer0_mcp_token_code0" {
+    labels = {
+      env     = "production"
+      product = "zer0"
+    }
+    deletion_protection = false
+    project             = local.project
+    secret_id           = "zer0-mcp-token-code0"
+    replication {
+      auto {}
+    }
+  }
+
+  # code0's Zer0 sign-in client secret as Zer0 reads it (ZER0_OIDC_SECRET_CODE0). Same value as
+  # code0-zer0-client-secret (product_code0.tf); added by hand. Without a version Zer0 keeps the secret it
+  # manages on its admin page.
+  resource "google_secret_manager_secret" "zer0_oidc_secret_code0" {
+    labels = {
+      env     = "production"
+      product = "zer0"
+    }
+    deletion_protection = false
+    project             = local.project
+    secret_id           = "zer0-oidc-secret-code0"
+    replication {
+      auto {}
+    }
+  }
+  ```
+  (an existing container found by the step-0 inventory becomes an `import` block next to its resource instead).
+- No code0 resource changes: `code0-mcp-token` already exists and is mounted as `CODE0_MCP_TOKEN`, and the job
+  override for asks needs no new grant. zer0's own `deploy/deploy.sh` mounts `zer0-mcp-token-<agent>` /
+  `zer0-oidc-secret-<agent>` for every registry agent whose secret has a version — no zer0 deploy change.
+
+### Security after R4
+
+- **Who can do what from Slack** is exactly code0's roles: Zer0 sends a per-call identity; code0 re-checks role,
+  `linked` and tenant on every call; writes run only after a Confirm, as the presser; every write and every
+  question consumes its `jti`.
+- **GitHub from Slack** uses Zer0's own rules (membership, role on code0, the enabled `code0 → github` link and
+  its scopes, the tenant's connection) through a 30-minute delegation made from the person's identity; nothing
+  standing is added.
+- **A code question's session** can read only its snapshot through Read/Grep/Glob — but like every Claude
+  session it can read its own process environment through `Read` (`/proc/self/environ`), i.e. the pool's Claude
+  token. It has no network tool, so the only way out is the answer, which the service redacts (the exact token
+  value and token shapes). > **ACCEPTED RISK — PENDING-HUMAN owner acceptance:** a crafted repo could try to make
+  the answer carry an encoded form of the token that the redaction doesn't recognise; mitigations: no network
+  tool, ≤ 3000-char answers shown only to the asker, the token is the same one every build session already holds,
+  rotation of the owner token is the response.
+- A question can make code0 clone any repo of the asker's own team that Zer0's App can read — what the person
+  can already read on GitHub through Zer0.
+
+### R4 deploy plan (applying it is PENDING-DEPLOY / PENDING-HUMAN)
+
+1. **code0 first:** `deploy/deploy.sh --apply` from the R4 commit — `image` → `migrate` (`0008_code_asks`,
+   expand-only: the R3 revision keeps serving on it) → `job` → `demos` → `service` → `verify`. No env, secret or
+   IAM change. Until Zer0 is updated nothing calls the new tools.
+2. **infra:** the root merges the infra PR (4 to add), then copies the values by hand (never new values):
+   `gcloud secrets versions access latest --secret code0-mcp-token --project ai-agent-boilerplate0 | gcloud
+   secrets versions add zer0-mcp-token-code0 --data-file=- --project ai-agent-boilerplate0`, and the same from
+   `code0-zer0-client-secret` into `zer0-oidc-secret-code0`.
+3. **zer0:** the root merges the zer0 PR and runs zer0's **Deploy** workflow on `main` (it mounts the two secrets
+   because they now have versions). Check on `https://zer0.smalltech.in/admin`: the registry lists code0 ("ok ·
+   dev"), and the OIDC client `code0` is registry-managed with its secret "from ZER0_OIDC_SECRET_*"; a code0
+   sign-in still works.
+4. **Per tenant** (PENDING-HUMAN, Zer0 owners/admins): code0 roles for the people who should use it from Slack;
+   the R3 `code0 → github` link enabled with `github:read` (and `github:code.write` for changes).
+5. **Slack checks** (PENDING-HUMAN): spec/roadmap.md → "PENDING items (R4)".
+
+**Rollback:** redeploy the R3 code0 image (the schema stays; `code_asks` is ignored; open questions are simply
+never answered and their rows are not pruned until R4 returns — harmless). In Zer0, removing the registry entry
+(a zer0 PR) or unsetting the `zer0-mcp-token-code0` version stops Zer0 calling code0; the routing lines vanish
+with code0's tools.
+
+### Known limitations (R4)
+
+- A code question reads the **default branch at its head only**, without git history; no other branch, tag or
+  commit, and no "who changed this" answers.
+- Code questions share the Pro quota with builds (no slot): ≤ 2 open per team, ≤ 4 per process, ≤ 30 per team
+  per hour; a question's usage-limit hit is not written to the pool's status row.
+- A slow answer (> 170 s) is not pushed to Slack; the person asks again.
+- After a Slack-only approval, publishing usually needs one more Confirm (`publish_repo_change`) or a Try again in
+  code0, because Zer0's MCP delegations last 30 minutes.
+- "Ask for changes" on a plan is only in the code0 UI.
+- No repo listing over MCP: a bare repo name is resolved in the team's org; discovery stays with
+  `tools0__github_search`.
+- The one-instance assumption (`--max-instances 1`) also covers the per-process open-question limit and the
+  `jti` replay cache.
+
+## Round 2 design seams (R2–R4; each phase's spec pass replaced its notes with the detailed sections above)
 
 **R2 — multi-tenant (SMA-252).** Detailed above in "Multi-tenant (Round 2 R2)" (the R2 spec pass replaced
 the seam notes that stood here).
@@ -2634,11 +2969,8 @@ approved by a timeout).
 `github.access.status`, `github.access.get_access().borrow`, `repo.clone.clone_to_bundle` (for `ask_code`'s
 read-only clone). In R3 the MCP read tools still list and show `kind = 'mvp'` builds only.
 
-**R4 — Zer0 MCP (SMA-251).** New tools in `zer0/tools.py` on the same identity verification:
-`start_repo_change(repo, request)` (editor; returns the change id and its code0 link; approval in the UI or
-`approve_repo_change(change_id)` after a Zer0 confirm), `get_status(id)` for builds and changes (links:
-build page, demo, PR), `ask_code(repo, question)` (viewer; runs as a short worker execution of kind `ask`
-with read-only tools and a borrowed `github:read` token used by the service to fetch the repo; the tool
-answers within its time budget or returns an id to poll). Registration: `MCP_AGENTS +=
-code0|https://code0.smalltech.in/mcp` and the bearer pair (`code0-mcp-token` = `zer0-mcp-token-code0`);
-Zer0's routing and fallback to `tools0 github_*` live in Zer0.
+**R4 — Zer0 MCP (SMA-251).** Detailed above in "Zer0 MCP (Round 2 R4)" (the R4 spec pass replaced the seam
+notes; three seam details changed: `approve_repo_change` also takes the `plan_version` the person saw;
+`publish_repo_change` was added because Zer0's MCP-identity delegations last 30 minutes; and registration is
+Zer0's agent registry `agents.json` — `MCP_AGENTS` predates it — with the bearer pair `code0-mcp-token` =
+`zer0-mcp-token-code0` copied by hand).

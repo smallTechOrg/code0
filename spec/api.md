@@ -25,7 +25,7 @@ outside these prefixes and caps its own body at 256 KiB.
 
 | Method | Path | Auth | Response |
 |---|---|---|---|
-| GET | `/health` (alias `/healthz`; Cloud Run reserves `/healthz`, so probe `/health` when deployed) | public | `{"ok": true, "db": "ok"\|"error", "claude_bin": bool}` (503 if db error) |
+| GET | `/health` (alias `/healthz`; Cloud Run reserves `/healthz`, so probe `/health` when deployed) | public | `{"ok": true, "db": "ok"\|"error", "claude_bin": bool}` (503 if db error). Round 2 R4 (R4-C, zer0 agent-standard §4) adds `"status": "ok"\|"error"` (`error` exactly when 503) and `"version": <CODE0_VERSION, else "dev">`; the old keys stay |
 
 ## Auth (slice 1A)
 
@@ -200,7 +200,9 @@ plain page, identical for every reason.
 Tools (all scoped to the identity's tenant, which must equal `CODE0_ZER0_TENANT`; Round 2 R2: any valid
 tenant slug — `list_builds` / `get_build` see only that tenant's builds, another tenant's id is "No such
 build." like an unknown one, and `start_build` creates the build in that tenant on its Claude login pool,
-refused only by `require_login(tenant, "mcp")`):
+refused only by `require_login(tenant, "mcp")`). **Round 2 R4** adds five tools, changes `list_builds`, makes
+`get_build` an alias of `get_status` and includes repo changes everywhere — next section; the rows below are the
+Phase 4 / R2 contract):
 
 | Tool | Role | Annotations | Input | Result (text: one human sentence + a JSON block) |
 |---|---|---|---|---|
@@ -216,6 +218,156 @@ tenant ("code0 here serves smalltech only" — **removed in Round 2 R2**), no ro
 admin."; the role is `roles[0]` only). There is no legacy mode: code0 always behaves as
 `REQUIRE_IDENTITY=true`, and with no issuer configured every tool call is refused ("code0's Zer0 link
 isn't configured") and logged.
+
+## Round 2 R4 — Zer0 MCP tools (slices R4-B, R4-C, R4-D)
+
+Same endpoint, bearer, identity verification and refusal style as "Zer0 MCP surface" above (an identity
+refusal is a tool result with `isError: true` and one plain sentence; a wrong bearer is HTTP 401). Every tool is
+scoped to the identity's tenant and acts as the person keyed by (`tenant`, `sub`). Every result is one human
+sentence + a JSON block in `content`, and the same data as `structuredContent`; refusals carry no
+`structuredContent`. Design: spec/architecture.md → "Zer0 MCP (Round 2 R4)".
+
+**Rules for every tool** (checked in this order; the first that fails is the result):
+1. identity (above) → 2. `linked: true` for writes and for `ask_code` ("Link your Slack account to Zer0 first —
+   Zer0 sent you a one-time link."; the Phase 4 `start_build` order) → 3. role (`viewer`+ for reads and
+   `ask_code`, `editor`+ for writes) → 4.
+   arguments: any argument the tool does not declare → "Unknown argument: <name>." (zer0 agent-standard §3), then
+   the tool's own checks → 5. **`jti`** consumed for every write and for `ask_code` (a replay → "That request was
+   already used once. Ask Zer0 again."; consumed before any later check, so a refused call can't be replayed) →
+   6. the tool's checks below.
+- Role refusals: viewer on `start_build` → "You need editor access to code0 to start builds. Ask a Zer0 admin."
+  (unchanged); viewer on `start_repo_change` / `approve_repo_change` / `publish_repo_change` → "You need editor
+  access to code0 to change repos. Ask a Zer0 admin."; no role → "You don't have access to code0. Ask a Zer0
+  admin.".
+- **GitHub for the person** (`start_repo_change`, `approve_repo_change`, `publish_repo_change`, `ask_code`): the
+  person's stored delegation when it has > 10 min left, else this call's `X-Zer0-Identity` exchanged for a
+  30-minute delegation (spec/architecture.md → "GitHub for a person on MCP"). GitHub access errors become these
+  sentences (`<z>` = " Zer0 says: " + Zer0's own sentence, when it gave one):
+
+  | reason | MCP sentence |
+  |---|---|
+  | `not_configured` | "GitHub via Zer0 isn't set up for this code0 yet." |
+  | `no_delegation` | "code0 couldn't get GitHub access for you from Zer0. Ask again." |
+  | `not_connected` | "Connect GitHub for your team in Zer0 first.<z>" |
+  | `scope` | "Your team's Zer0 admin needs to allow this for code0 on GitHub.<z>" |
+  | `unavailable` | "GitHub or Zer0 is unavailable right now. Try again in a minute." |
+  | `refused` | "code0 couldn't get GitHub access for you." |
+- An unexpected exception → "code0 hit an internal error. Try again in a minute." (logged `mcp_tool_failed`).
+  This sentence, the `unavailable` one and a transport failure are the only outcomes Zer0 treats as "code0
+  unavailable" (its fallback rule); everything else is a refusal Zer0 relays.
+- `repo` arguments (`start_repo_change`, `ask_code`): `owner/name` matching R3's `POST /api/changes` pattern, or a
+  bare `name` (`^[A-Za-z0-9._-]{1,100}$`) meaning `<the borrowed token's github_account>/<name>`; anything else →
+  "Give the repo as owner/name, or just its name in your team's GitHub organisation.". A repo outside the
+  team's org → "Repo not found in your team's GitHub." (no clone).
+- Logs: one `event=auth` line per call (`sub`, `tenant`, `tool`, `decision`; `role` on allowed calls;
+  `build_id` / `ask_id` when one was created or acted on). Never the identity token, a delegation or a GitHub
+  token.
+
+**Server `instructions`** (R4-C): "code0 builds apps from ideas, changes a team's GitHub repositories through
+pull requests a person reviews, and answers questions about a repository's code. Every tool acts for the asking
+person in their team."
+
+| Tool | Role | Annotations | Input (`additionalProperties: false`) | Result `structuredContent` |
+|---|---|---|---|---|
+| `list_builds` (R4-C, changed) | viewer | `readOnlyHint: true` | `{status?: "active"\|"succeeded"\|"failed"\|"all" = "all", kind?: "all"\|"apps"\|"changes" = "all", mine?: bool = false, limit?: 1–50 = 20}` | `{builds: [{id, kind: "mvp"\|"repo_change", title, status, stage, state: <repo_change.state>\|null, repo: str\|null, revision, created_by, created_at, url, demo_url, pr_url}], total, truncated}` newest first; `total` = all matches; `truncated` = `total > len(builds)`; `limit` out of range → "limit must be a whole number from 1 to 50."; names only, never emails (unchanged); R3's "mvp only" filter is gone |
+| `get_status` (R4-C; `a_` ids R4-D) | viewer | `readOnlyHint: true` | `{id: str ≤ 64}` — a build or change id (`b_…`) or a code question id (`a_…`) | by kind, below. Unknown id, another tenant's id → "No such build." (`b_…`); a question of another person or tenant, or unknown → "No such question." (`a_…`); any other shape → "No such build." |
+| `get_build` (kept, alias) | viewer | `readOnlyHint: true` | `{build_id}` | exactly `get_status {id: build_id}` for `b_` ids (description says "Same as get_status; kept for older threads.") |
+| `start_build` | editor | — | unchanged | unchanged |
+| `start_repo_change` (R4-B) | editor | `readOnlyHint: false` | `{repo: str ≤ 140, request: str (10–4000 after trimming and strip_user_tags; raw > 16 000 → the length sentence)}` | `{change_id, url, status: "queued", state: "planning", repo}` |
+| `approve_repo_change` (R4-B) | editor | `readOnlyHint: false` | `{change_id: str ≤ 64, plan_version: int ≥ 1}` | `{change_id, url, status: "queued", state: "working", approved_plan_version}` |
+| `publish_repo_change` (R4-B) | editor | `readOnlyHint: false` | `{change_id: str ≤ 64}` | `{change_id, url, status, state, pr: {number, url, draft}\|null, publish_error: str\|null}` |
+| `ask_code` (R4-D) | viewer | `readOnlyHint: true` | `{repo: str ≤ 140, question: str (5–2000 after trimming and strip_user_tags)}` | `{ask_id, repo, status: "answered"\|"queued"\|"running"\|"failed", answer: str\|null, files: [{path, line: int\|null, url}], base_sha, error: str\|null}` |
+
+Tool descriptions (what Zer0's model reads — they decide routing; verbatim in `TOOL_SPECS`):
+- `list_builds`: "List this team's code0 builds and repo changes, newest first: id, kind, title, status, who
+  started it, when, and links to the code0 page, the demo and the pull request."
+- `get_status`: "Show one code0 build, repo change or code question by its id (b_… or a_…): status, what it needs
+  next, the plan of a change waiting for approval, and links to the code0 page, the demo, the pull request, the
+  repo's preview and the answer."
+- `start_repo_change`: "Change an existing GitHub repository of the asking person's team. code0 reads the repo
+  and writes a plan; the person approves it in code0 or by asking Zer0 to approve it; then code0 makes the change
+  on its own branch, runs the repo's tests and opens a pull request. It never pushes to the main branch and never
+  merges. Give the repo as owner/name (or just its name) and the change in the person's words."
+- `approve_repo_change`: "Approve the plan of a code0 repo change so code0 starts the work. Needs the change id and
+  the plan_version from get_status: only the plan version the person saw is approved."
+- `publish_repo_change`: "Open the pull request of a finished code0 repo change that is waiting to publish (for
+  example when code0's GitHub access for the approver ran out)."
+- `ask_code`: "Answer a question about the code in one of the team's GitHub repositories: what it does, how
+  something works, where something is implemented. Read-only: code0 reads the default branch and answers with
+  file references. Takes up to about three minutes; if it needs longer it returns an id to check with
+  get_status."
+
+**`get_status` results:**
+- **Build** (`kind "mvp"`): R3's `get_build` fields `{id, title, status, stage, needs_you, queue_position, timers:
+  {total_s, active_s}, failure_reason, url, demo_url, partial_demo_url}` + `{kind: "mvp", next_step}`. Sentence:
+  "<title> is <status>." (+ " It needs someone to answer questions in code0." when a card is pending).
+- **Change** (`kind "repo_change"`): `{id, kind, title, repo, base_branch, status, state, next_step, request,
+  plan: null | {version, summary, approach (≤ 1500 chars), files: [{path, change, why}], risks, questions,
+  test_command, ui_change, pages: [{path, label}]}, plan_mock_url, revisions_left, can_approve, approved_by:
+  {name}\|null, approved_plan_version, tests: null | {status, command, passed, failed}, summary, pr: null |
+  {number, url, draft}, ci, preview_url, publish_error, can_publish, failure_reason, url}` — from
+  `repo.service.describe` (never `mock_html`, never a test tail). `can_approve` / `can_publish` use the
+  identity's role. Sentences: "<title>: code0 is reading the repo and writing a plan." / "…: plan version <v> is
+  waiting for approval — <summary>." / "…: code0 is making the change." / "…: code0 is running the repo's tests."
+  / "…: code0 is opening the pull request." (+ " It needs someone: <publish_error>" when set) / "…: pull request
+  #<n> is open (<ready for review|a draft — the tests didn't pass>)." / "…: failed — <failure_reason>" / "…: was
+  cancelled.".
+- **Question** (`kind "ask"`, the asker only): `{id, kind: "ask", repo, question, status, answer, files, base_sha,
+  error, created_at}`. Sentences: "code0's answer about <repo>:" + the answer / "code0 is still reading <repo>.
+  Ask again in a minute." / "code0 couldn't answer: <error>".
+- `next_step` ∈ `answer_questions` (a pending card: "answer in code0 at <url>"), `approve_plan` (change in
+  `awaiting_approval`), `publish` (change in `publishing` with `publish_error`), `wait` (queued / running /
+  testing / publishing without an error), `none` (terminal).
+
+**`start_repo_change`** — after the common rules: `repo.service.start_change(session, user, repo, request,
+notify=True, origin="mcp")` (R3's checks in R3's order, the clone inside the call, ≤ 150 s), which does **not**
+write the person's `notify_default` for `origin = "mcp"`. Refusals are R3's sentences (`POST /api/changes`) except
+the GitHub ones (table above): e.g. "Your team already has 5 repo changes in progress — finish or cancel one
+first.", "This repository is archived.", "This repository is empty — there is nothing to change yet.", "This
+repository is too big for code0 (over 500 MB).", "code0 is copying other repositories right now. Try again in a
+minute.", the policy's "No Claude login for this team yet — a code0 admin can add one in Settings.". Sentence on
+success: "Started change <id> on <repo>. code0 is reading the repo and will message you in Slack when the plan is
+ready to approve."
+
+**`approve_repo_change`** — loads the build through the tenant-checked loader; not a `repo_change` of this
+tenant, or unknown → "No such change." (byte-identical in every case). Then `repo.service.approve_plan(session,
+build, user, plan_version)` with R3's checks; MCP wording: `not_awaiting` → "This plan isn't waiting for
+approval."; `plan_changed` → "The plan changed — check the change's status for the new version."; GitHub errors
+(the approver's `github:code.write` borrow) as above; nothing changes on any refusal. Sentence: "Approved plan
+version <v> of <id>. code0 is making the change and will message you when the pull request is open."
+
+**`publish_repo_change`** — "No such change." as above; not `publishing` → "Nothing to publish."; then
+`repo.publish.run_once(id, user_id=<the person>, budget_s=120)` inside the call (the person becomes
+`acting_user_id` when their borrow works — R3's "Try again" rule). Outcomes: `opened` → "Opened pull request #<n>:
+<url>"; `busy` → "code0 is already opening the pull request. Ask for the status in a minute."; `error` → isError
+with the stored `publish_error` sentence (GitHub access errors use the MCP sentences); `refused` → isError with
+the failure sentence; `cancelled` → "This change was cancelled.".
+
+**`ask_code`** — after the common rules: `require_login(tenant, "ask")` (policy sentence); the team's Claude pool
+`limited` with `resets_at` in the future → "code0's Claude login is at its usage limit until ~<HH:MM>. Try again
+then."; ≥ 2 unanswered questions of the team, or ≥ 4 in this process → "code0 is answering other code questions
+for your team right now. Try again in a minute."; ≥ 30 questions of the team in the last hour → "Your team has
+asked code0 30 code questions in the last hour. Try again later."; GitHub for the person + `github:read` borrow;
+the repo checks of R3 (`not found`, archived, empty, too big — same sentences); the snapshot (≤ 90 s, the R3 clone
+semaphore: a third concurrent clone → "code0 is copying other repositories right now. Try again in a minute.";
+failure → "code0 couldn't copy the repository. Try again in a minute."); the question row; the worker execution
+started (a runner error → the question `failed` and "code0 couldn't start reading the repository. Try again in a
+minute."). Then it waits until the question is answered or failed or **170 s** have passed since the call began
+(polling every 2 s): answered → "code0's answer about <repo>:" + the answer; failed → isError with the stored
+sentence; still open → not an error, status `queued`/`running`, sentence "code0 is still reading <repo>. Ask me
+again in a minute for the answer to <ask_id>." Each `files[].url` = `<repo_url>/blob/<base_sha>/<path>` (each path
+segment percent-encoded) + `#L<line>` when a line was cited.
+
+## Internal — code questions (Round 2 R4, slice R4-D; called by `python -m code0.worker ask <id>`)
+
+Both answer only for the ask in the path; the claim code / ask token is bound to one ask id. Bodies ≤ 256 KiB
+(413 above). Nothing here is tenant-scoped by session; another ask's code or token → 403 / 401 exactly like a
+wrong one.
+
+| Method | Path | Auth | Behaviour |
+|---|---|---|---|
+| POST | `/internal/asks/{id}/claim` | `Authorization: Bearer <claim code>` (one-time, from `CODE0_ASK_CLAIM`, 15 min) | Body `{execution: "cloudrun:<name>"\|"local:<pid>"}`. Valid only while the ask is `queued`, the code unused and unexpired, and `runner_ref` unset or naming `execution`. Mints the ask token (SHA-256 stored), clears the claim, `queued → running`, `started_at = now` → 200 `{token, ask: {id, repo_full_name, base_branch, base_sha, question}, claude_env: {..}, config: {ask_model, ask_effort, max_turns: 40, session_timeout_s: 420, internal_url}, tree: {url, headers, expires_at}}` (`tree` = a GET grant for `asks/<id>/tree.tar.gz`, TTL 900 s; `claude_env` = `PoolCredentialProvider.env_for_pool(code_asks.claude_pool)`). Refused → 403 `forbidden` with no hint; a pool whose login is gone → the ask `failed` with the `auth` sentence, committed, then 403; a credential store that can't be read → 503 (the claim stays redeemable) |
+| POST | `/internal/asks/{id}/answer` | `Authorization: Bearer <ask token>` | Body `{answer: str ≤ 20 000, files: [{path: str ≤ 300, line: int\|null}] ≤ 20}` **or** `{failure_kind: "usage_limit"\|"auth"\|"timeout"\|"too_big"\|"crashed"\|"internal", resets_at?: ISO-8601}`. Only while `running` (else 409 `conflict`); wrong/missing token → 401. The service redacts (spec/architecture.md → "Answer hygiene"), clips the answer to 3000 chars, drops file paths that are absolute, contain `..`/`\`/NUL or are over 300 chars, stores the answer or the failure sentence (spec/agent.md §4.12), `→ answered` / `failed`, `finished_at = now`, retires the token → 200 `{}` |
 
 ## Internal — ask bridge + worker nudge (slice 1D/2B; called by `code0.askbridge` and the worker)
 
@@ -374,6 +526,15 @@ grant_type=urn:ietf:params:oauth:grant-type:token-exchange
 &requested_token_type=urn:zer0:params:oauth:token-type:delegation
 → 200 {"access_token": "z0d_…", "issued_token_type": "urn:zer0:params:oauth:token-type:delegation",
        "token_type": "N_A", "expires_in": 43200}
+
+# (1b) Round 2 R4, at an MCP call that needs GitHub and finds no stored delegation with > 10 min left:
+#      the call's X-Zer0-Identity → delegation (identity.md C.1: "an MCP identity header (no nonce) gives 30 minutes")
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+&subject_token=<the X-Zer0-Identity JWT just verified>
+&subject_token_type=urn:ietf:params:oauth:token-type:jwt
+&requested_token_type=urn:zer0:params:oauth:token-type:delegation
+→ 200 {… same shape …, "expires_in": 1800}
+#      Zer0 refuses it (400 invalid_grant) for an unlinked Slack subject, a reused jti or an expired token.
 
 # (2) per GitHub operation: delegation → GitHub installation token
 grant_type=urn:ietf:params:oauth:grant-type:token-exchange
