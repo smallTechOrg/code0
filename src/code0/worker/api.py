@@ -200,7 +200,8 @@ class WorkerApi:
         return f"/internal/builds/{self.build_id}/{tail}"
 
     def _request(self, method: str, tail: str, *, json: Any = None, params: dict | None = None,
-                 bearer: str | None = None, budget_s: float | None = None) -> httpx.Response:
+                 bearer: str | None = None, budget_s: float | None = None,
+                 conflict_reasons: tuple[str, ...] = ()) -> httpx.Response:
         budget = self.retry_budget_s if budget_s is None else budget_s
         with self._calls_lock:
             call_no = next(self._calls)
@@ -221,6 +222,9 @@ class WorkerApi:
             else:
                 if r.status_code < 400:
                     return r
+                if r.status_code == 409 and conflict_reasons \
+                        and _error_detail(r).get("reason") in conflict_reasons:
+                    raise ApiRejected(f"{method} {tail}: HTTP 409", status=409, detail=_error_detail(r))
                 if r.status_code in (401, 409):
                     raise ApiGone(f"{method} {tail}: HTTP {r.status_code}")
                 if r.status_code == 403:
@@ -294,6 +298,12 @@ class WorkerApi:
         A 422 (the service re-validated the plan and disagrees) raises ``ApiRejected`` with
         ``status == 422`` and ``detail["errors"]``."""
         return int(self._request("POST", "repo-plan", json=payload).json().get("plan_version") or 0)
+
+    def repo_result(self, result: dict[str, Any]) -> None:
+        """Round 2 R3 (R3-F): hand the change session's ``RepoResult`` to the service. A 409 whose reason is
+        ``work_not_saved`` ("The work wasn't saved yet.") raises ``ApiRejected`` with ``status == 409`` — the
+        worker re-checkpoints and retries; any other 401/409 is ``ApiGone`` like everywhere else."""
+        self._request("POST", "repo-result", json={"result": result}, conflict_reasons=("work_not_saved",))
 
     def checkpoint(self, head: str, *, budget_s: float | None = None) -> None:
         """Phase 5 (H5/H2): ``builds/<id>/repo.bundle`` at ``head`` is in storage → the service sets

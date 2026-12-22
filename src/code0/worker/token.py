@@ -23,9 +23,11 @@ from code0.logging import get_logger
 log = get_logger("code0.worker.token")
 
 # Round 2 R3: a repo change's worker also ends when its plan waits for approval (and, R3-F, when it
-# hands the work to the service to publish); /finished then dispatches the next queued build.
+# hands the work to the service to publish — that /finished waits up to 300 s: the service publishes
+# meanwhile); /finished then dispatches the next queued build.
 PARKED_FOR_PEOPLE = frozenset({"awaiting_approval", "publishing"})
 NOTIFY_TIMEOUT_S = 10.0
+PUBLISH_TIMEOUT_S = 300.0       # a ``publishing`` repo change: the service publishes during this very call
 NOTIFY_ATTEMPTS = 3
 NOTIFY_BACKOFF_S = 1.0
 
@@ -41,9 +43,10 @@ def notify_finished(build_id: str, token: str, status: str, *, settings: Setting
     url = f"{settings.effective_internal_url.rstrip('/')}/internal/builds/{build_id}/finished"
     headers = {"Authorization": f"Bearer {token}"}
     problem = ""
+    timeout = PUBLISH_TIMEOUT_S if status == "publishing" else NOTIFY_TIMEOUT_S
     for attempt in range(1, NOTIFY_ATTEMPTS + 1):
         try:
-            with httpx.Client(timeout=NOTIFY_TIMEOUT_S, transport=transport) as c:
+            with httpx.Client(timeout=timeout, transport=transport) as c:
                 r = c.post(url, headers=headers)
         except httpx.HTTPError as e:
             problem = e.__class__.__name__

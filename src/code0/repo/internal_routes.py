@@ -27,6 +27,7 @@ log = get_logger("code0.repo.internal")
 router = APIRouter(prefix="/internal")
 
 PLAN_BODY_MAX = 1024 * 1024      # 1 MiB
+RESULT_BODY_MAX = 256 * 1024     # a RepoResult is a few KB (summary ≤ 1500, tail ≤ 8000, ≤ 5 shot pairs)
 
 
 async def _body(request: Request, cap: int) -> Any:
@@ -54,6 +55,21 @@ def _repo_plan(build_id: str, request: Request, payload: Any):
             raise AppError("conflict", "This build is not a repo change.", detail={"status": build.status})
         version = service.record_plan(s, build, payload)
         return {"plan_version": version}
+
+
+@router.post("/builds/{build_id}/repo-result")
+async def repo_result(build_id: str, request: Request):
+    payload = await _body(request, RESULT_BODY_MAX)
+    return await run_in_threadpool(_repo_result, build_id, request, payload)
+
+
+def _repo_result(build_id: str, request: Request, payload: Any):
+    with session_scope() as s:
+        build = _worker_auth(s, request, build_id, slot_only=True)
+        if build.kind != "repo_change":
+            raise AppError("conflict", "This build is not a repo change.", detail={"status": build.status})
+        service.record_result(s, build, payload)
+        return {}
 
 
 def start(app: FastAPI) -> None:

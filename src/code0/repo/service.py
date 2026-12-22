@@ -432,5 +432,107 @@ def _key_url(rc: RepoChange, key: Any) -> str | None:
     return None
 
 
-def record_result(session: Session, build: Build, payload: dict[str, Any]) -> None:
-    raise NotImplementedError("R3-F")
+# ---- the change session's result ---------------------------------------------------------------------------
+
+RESULT_SUMMARY_MAX = 1500
+RESULT_TAIL_MAX = 8000
+SHOT_MAX_PAGES = 5
+SHOTS_DROPPED_NOTE = "Some screenshots couldn't be saved and were left out."
+NOT_SAVED = "The work wasn't saved yet."
+_SHOT_RE = re.compile(r"^builds/(?P<id>[^/]+)/shots/(?P<side>before|after)-(?P<n>\d{1,2})\.png$")
+_HEAD_FULL_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _checkpoint_head(build_id: str) -> str | None:
+    """The head of the build's last checkpoint (``state.json`` is written with each ``repo.bundle`` upload,
+    just before the worker registers it with ``POST …/checkpoint``); None without a bundle or state."""
+    import json
+
+    from code0.storage import bundle_key, state_key
+
+    storage = get_storage()
+    if not storage.exists(bundle_key(build_id)):
+        return None
+    raw = storage.get_bytes(state_key(build_id))
+    try:
+        state = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    head = state.get("head") if isinstance(state, dict) else None
+    return head.lower() if isinstance(head, str) and _HEAD_FULL_RE.match(head) else None
+
+
+def _clean_shots(build_id: str, shots: Any) -> tuple[list[dict[str, str]], bool]:
+    """The shot pairs that name this build's own ``before-<n>.png`` / ``after-<n>.png`` (same ``n``) and
+    exist in storage → (pairs, whether any were dropped)."""
+    storage = get_storage()
+    out: list[dict[str, str]] = []
+    dropped = False
+    seen: set[int] = set()
+    for pair in shots if isinstance(shots, list) else []:
+        ok = False
+        if isinstance(pair, dict):
+            b, a = _SHOT_RE.match(str(pair.get("before_key") or "")), _SHOT_RE.match(str(pair.get("after_key") or ""))
+            path = str(pair.get("path") or "")
+            if (b and a and b["id"] == build_id == a["id"] and b["side"] == "before" and a["side"] == "after"
+                    and b["n"] == a["n"] and 1 <= int(b["n"]) <= SHOT_MAX_PAGES and int(b["n"]) not in seen
+                    and path.startswith("/") and len(path) <= 200 and not any(c.isspace() for c in path)
+                    and storage.exists(pair["before_key"]) and storage.exists(pair["after_key"])):
+                seen.add(int(b["n"]))
+                out.append({"label": _flat(str(pair.get("label") or path), 80), "path": path,
+                            "before_key": pair["before_key"], "after_key": pair["after_key"]})
+                ok = True
+        dropped = dropped or not ok
+    return out, dropped
+
+
+def record_result(session: Session, build: Build, payload: Any) -> None:
+    """``POST …/repo-result`` (spec/api.md): store the change session's ``RepoResult`` and move the build
+    ``running``/``waiting → publishing`` (token retired, slot freed, pending cards cancelled); the first
+    publish is due at once. ``build`` is locked by the caller and holds its slot.
+
+    409 unless the build is a ``repo_change`` whose ``next_session`` is ``change``; 409 ``work_not_saved``
+    "The work wasn't saved yet." when ``head_sha`` is not the head of the last checkpoint (the worker
+    re-uploads and retries); 422 ``validation`` when the result does not validate."""
+    from pydantic import ValidationError
+
+    from code0 import questions
+    from code0.builds import lifecycle
+    from code0.repo.schema import RepoResult
+
+    rc = _change(session, build)
+    if rc.next_session != "change":
+        raise AppError("conflict", "This build is not waiting for a result.",
+                       detail={"reason": "not_change_session", "status": build.status})
+    raw = payload.get("result") if isinstance(payload, dict) else None
+    if not isinstance(raw, dict):
+        raise AppError("validation", "Send {result: RepoResult}.")
+    try:
+        result = RepoResult.model_validate(raw)
+    except ValidationError as e:
+        raise AppError("validation", "The result is not valid.", detail={"errors": _validation_errors(e)}) from None
+    head = result.head_sha.strip().lower()
+    if not _HEAD_FULL_RE.match(head):
+        raise AppError("validation", "head_sha must be a full commit id.", detail={"errors": ["head_sha: invalid"]})
+    if _checkpoint_head(build.id) != head:
+        raise AppError("conflict", NOT_SAVED, detail={"reason": "work_not_saved"})
+    shots, dropped = _clean_shots(build.id, [p.model_dump() for p in result.shots])
+    note = _flat(result.shots_note, 300) if result.shots_note else None
+    if dropped and not note:
+        note = SHOTS_DROPPED_NOTE
+    t = result.tests
+    risks = [_flat(r, 300) for r in result.risks if str(r).strip()][:10]
+    tests = {"command": _flat(t.command, 300) if t.command else None, "status": t.status, "exit_code": t.exit_code,
+             "passed": t.passed, "failed": t.failed, "errors": t.errors,
+             "duration_s": max(0.0, float(t.duration_s or 0.0)), "tail": (t.tail or "")[-RESULT_TAIL_MAX:],
+             "note": _flat(t.note, 300) if t.note else None}
+    rc.result = {"head_sha": head, "summary": (result.summary or "").strip()[:RESULT_SUMMARY_MAX], "risks": risks,
+                 "tests": tests, "shots": shots, "shots_note": note}
+    rc.publish_attempts = 0
+    rc.publish_error = None
+    rc.next_publish_at = utcnow()
+    build.stage = Stage.publishing.value
+    questions.cancel_pending(session, build.id)
+    if not lifecycle.transition(session, build, BuildStatus.publishing):
+        raise AppError("conflict", "This build is not running.", detail={"status": build.status})
+    log.info("repo_result_stored", extra={"build_id": build.id, "tests": t.status, "shots": len(shots)})

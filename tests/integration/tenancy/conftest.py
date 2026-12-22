@@ -106,6 +106,7 @@ CROSS_TENANT_MATRIX: dict[str, Case] = {
     ]),
     "POST /internal/builds/{build_id}/claim": Case(INTERNAL, "test_claim_code_of_another_build_is_403"),
     "POST /internal/builds/{build_id}/repo-plan": Case(REPO, "test_repo_plan_refuses_another_builds_token"),
+    "POST /internal/builds/{build_id}/repo-result": Case(REPO, "test_repo_result_refuses_another_builds_token"),
     "GET /internal/blob/{key:path}": Case(
         INTERNAL, "test_local_blob_url_is_bound_to_one_key",
         "a blob is addressed by its HMAC-signed key; no session or tenant is involved"),

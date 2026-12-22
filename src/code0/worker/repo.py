@@ -19,11 +19,28 @@ Plan session (``run_plan``):
 7. flush the log and events, ``POST …/repo-plan`` (the service moves the build to ``awaiting_approval`` and
    retires the token), then the worker exits 0 after the ``/finished`` nudge.
 
+Change session (``run_change``, R3-F):
+
+1. the workspace (``prepare_repo_workspace(with_bridge=True)``: the build's own ``repo.bundle`` when a
+   checkpoint exists — an interrupted or limit-paused session — else ``base.bundle``), ``.code0/plan.md`` = the
+   approved plan, ``.code0/mcp.json`` for the ask bridge; the CLI argv is the build argv **without**
+   ``--plugin-dir``; the §4.5 loop for limits (§4.10 pause → park), transients and resumes;
+2. on success: whatever the session left uncommitted is committed by the worker; nothing committed since
+   ``base_sha`` → ``no_changes``;
+3. the repository's own tests (``repotests.run_tests``, the worker's run — not the session's claims — decides
+   draft vs ready), at most 2 fix rounds (``--resume`` with ``repo_tests_failed.md``); a still failing test is
+   recorded, not a build failure;
+4. screenshots before/after (``screens.capture``; a failure is a ``shots_note``, never a build failure);
+5. the final checkpoint, ``POST …/repo-result`` (a 409 "work wasn't saved yet" → checkpoint again, retry),
+   then the worker exits with status ``publishing`` and its ``/finished`` call waits up to 300 s while the
+   service publishes. The session never holds a GitHub token and the worker never pushes.
+
 Runs in the worker process: no database imports.
 """
 
 from __future__ import annotations
 
+import re
 import shutil
 import time
 import uuid
@@ -31,16 +48,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from code0 import prompts
-from code0.claude import cli, limits
+from code0.claude import cli, limits, onboarding
 from code0.db.models import FailureKind
 from code0.logging import get_logger
-from code0.repo.schema import RepoPlan, extract_plan
+from code0.repo.schema import RepoPlan, RepoResult, ShotPair, TestRun, extract_plan, extract_summary
 from code0.storage.base import StorageError, base_bundle_key, bundle_key
 from code0.usertext import strip_user_tags
-from code0.worker import failures, screens, workspace
+from code0.worker import checkpoint, claude_session, failures, screens, wip, workspace
 from code0.worker.api import ApiRejected
+from code0.worker.checkpoint import Checkpointer
 from code0.worker.highlights import Extractor, Highlight
-from code0.worker.repotests import Detected, detect
+from code0.worker.repotests import Detected, detect, run_tests, sanitized_env
 from code0.worker.workspace import git
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -59,6 +77,13 @@ MAX_TRANSIENT = 3
 TRANSIENT_BASE_S = 60.0
 DISCARDED_NOTE = "code0 discarded changes made while planning"
 PLAN_STAGE_TITLE = "Reading the repository and planning"
+CHANGE_STAGE_TITLE = "Working on the change"
+TEST_STAGE_TITLE = "Running the repo's tests"
+SHOTS_STAGE_TITLE = "Taking screenshots"
+LEFTOVER_MESSAGE = "code0: remaining changes from the session"
+MAX_FIX_ROUNDS = 2
+RESULT_RETRIES = 3
+SUMMARY_MAX = 1500
 
 
 # ---- workspace --------------------------------------------------------------------------------------------
@@ -176,10 +201,6 @@ def run(w: BuildWorker) -> str:
     if rc.get("session") == "change":
         return run_change(w)
     return run_plan(w)
-
-
-def run_change(w: BuildWorker) -> str:
-    raise NotImplementedError("R3-F: the change session")
 
 
 # ---- the plan session -------------------------------------------------------------------------------------
@@ -376,3 +397,358 @@ def run_plan(w: BuildWorker) -> str:
                             {"errors": len(errors)}))
         prompt = prompts.render("repo_plan_repair", errors="; ".join(errors))
         kind = "repo_plan_repair"
+
+
+# ---- the change session -----------------------------------------------------------------------------------
+
+
+class _ChangeExtractor(Extractor):
+    """The harness-oriented stage rules (``verify``, ``phase``, ``spec``…) do not describe a repo change: the
+    worker writes its own stages (``repo_work``, ``repo_test``, ``repo_shots``). Commits, notes and progress
+    still stream as highlights."""
+
+    def feed(self, event):
+        return [h for h in super().feed(event) if h.kind != "stage"]
+
+
+def change_argv(settings: Settings, mcp_config: Path, *, resume_id: str | None = None) -> list[str]:
+    """The build argv (§4.3) without ``--plugin-dir``: no harness plugin, the ask bridge's ``--mcp-config``."""
+    argv = cli.build_argv(mcp_config, settings, resume_id=resume_id)
+    while "--plugin-dir" in argv:
+        i = argv.index("--plugin-dir")
+        del argv[i:i + 2]
+    return argv
+
+
+def _is_gh_secret(name: str, value: str) -> bool:
+    up = name.upper()
+    return "GITHUB" in up or up in ("GH_TOKEN", "GH_ENTERPRISE_TOKEN") \
+        or re.match(r"(gh[pousr]_|github_pat_|z0d_)", value) is not None
+
+
+def cli_env(w: BuildWorker) -> dict[str, str]:
+    """The change session's CLI environment: the claim's Claude credential, nothing of GitHub or Zer0."""
+    return {k: v for k, v in w._child_env().items() if not _is_gh_secret(k, str(v))}
+
+
+def repo_command_env(w: BuildWorker) -> dict[str, str]:
+    """The environment of the repository's own commands (tests, the app): the CLI scrub without the Claude
+    credential or anything GitHub, plus ``CI=1`` (``repotests.sanitized_env``)."""
+    return sanitized_env(cli.child_env(w.tenant, w.settings, credential_env={}))
+
+
+def render_plan_text(plan: dict[str, Any], version: int) -> str:
+    """The approved plan as text (``.code0/plan.md`` and the prompt's ``plan``): summary, approach, files with
+    why, risks, questions and the test command."""
+    lines = [f"Approved plan (version {version}): {plan.get('summary') or ''}", "",
+             "Approach:", str(plan.get("approach") or ""), "", "Files:"]
+    for f in plan.get("files") or []:
+        if isinstance(f, dict):
+            lines.append(f"- {f.get('path')} ({f.get('change')}): {f.get('why') or ''}")
+    for title, key in (("Risks", "risks"), ("Questions the person was asked to settle", "questions")):
+        items = [str(x) for x in plan.get(key) or []]
+        if items:
+            lines += ["", f"{title}:", *[f"- {x}" for x in items]]
+    cmd = plan.get("test_command")
+    if cmd:
+        lines += ["", f"Tests: {cmd} — {plan.get('test_reason') or ''}".rstrip(" —")]
+    return "\n".join(lines)
+
+
+def render_change_prompt(build: WorkerBuild, rc: dict[str, Any]) -> str:
+    plan = rc.get("plan") if isinstance(rc.get("plan"), dict) else {}
+    pages = [p for p in plan.get("pages") or [] if isinstance(p, dict)]
+    shown = ", ".join(f"{p.get('path')} ({p.get('label')})" for p in pages) or "none"
+    return prompts.render(
+        "repo_change", build_id=build.id, repo=str(rc.get("repo_full_name") or ""),
+        branch=str(rc.get("branch") or f"code0/{build.id}"), base_branch=str(rc.get("base_branch") or ""),
+        request=strip_user_tags(str(rc.get("request") or "")).strip(),
+        plan=strip_user_tags(render_plan_text(plan, int(rc.get("plan_version") or 0))).strip(),
+        test_command=str(rc.get("test_command") or "none found"), pages=strip_user_tags(shown))
+
+
+def _commit_leftovers(w: BuildWorker, branch: str) -> bool:
+    """On the change branch (never another): commit whatever the session left uncommitted outside ``.code0/``
+    (excluded) as ``code0: remaining changes from the session``. → True when a commit was made."""
+    ws = w.ws
+    current = git(ws, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
+    if current != branch:
+        git(ws, "checkout", "-q", branch)
+    if not git(ws, "status", "--porcelain", check=False).stdout.strip():
+        return False
+    git(ws, "add", "-A", check=False)
+    done = git(ws, "commit", "-q", "-m", LEFTOVER_MESSAGE, check=False)
+    if done.returncode != 0:
+        log.warning("leftover_commit_failed", extra={"build_id": w.build_id})
+        return False
+    w._append(Highlight("commit", f"Saved progress: remaining changes from the session",
+                        {"subject": LEFTOVER_MESSAGE, "sha": git(ws, "rev-parse", "--short=7", "HEAD",
+                                                                  check=False).stdout.strip() or None}))
+    return True
+
+
+def _commits_since(ws: Path, base_sha: str, branch: str) -> int:
+    out = git(ws, "rev-list", "--count", f"{base_sha}..refs/heads/{branch}", check=False).stdout.strip()
+    return int(out) if out.isdigit() else 0
+
+
+def _risks(summary: str) -> list[str]:
+    out = []
+    for line in summary.splitlines():
+        m = re.match(r"^\s*-\s*Risk:\s*(.+?)\s*$", line)
+        if m:
+            out.append(" ".join(m.group(1).split())[:300])
+    return out[:10]
+
+
+def _change_session(w: BuildWorker, prompt: str, resume_id: str | None, kind: str) -> Outcome:
+    """One CLI call of the change session (``BuildWorker._session`` with the repo argv and env)."""
+    from code0.worker.session import Outcome, _Lost
+
+    w._limit = w._transient = None
+    argv = change_argv(w.settings, workspace.mcp_config_path(w.ws), resume_id=resume_id)
+    env = cli_env(w)
+    onboarding.ensure_onboarded(env)
+    result = cli.run_stream(prompt, argv=argv, cwd=w.ws, env=env, kind=kind, on_line=w._on_line,
+                            should_cancel=w._should_stop, build_id=w.build_id)
+    if result.session_id and result.session_id != w.session_id:
+        w._save_session_id(result.session_id)
+    if w._lost.is_set():
+        raise _Lost
+    if result.cancelled or w._should_stop():
+        return Outcome("stopped", result)
+    w.uploader.raise_if_failed()
+    if result.cli_missing:
+        return Outcome("error", result)
+    ev = result.result_event
+    clean = bool(ev) and ev.get("subtype") == "success" and not ev.get("is_error") \
+        and limits.detect(ev, tz=w.settings.tz) is None
+    if w._limit is not None and not clean:
+        return Outcome("usage_limit", result, w._limit)
+    if clean:
+        if failures.blocked_reason(str(ev.get("result") or "")) is not None:
+            return Outcome("error", result)
+        return Outcome("success", result)
+    if w._transient is not None:
+        return Outcome("transient", result, w._transient)
+    return Outcome("error", result)
+
+
+def _start_change(w: BuildWorker, rc: dict[str, Any]) -> tuple[str, str, str | None, str]:
+    """Workspace + the first CLI call → ``(prompt, kind, resume_id, fresh_prompt)``. A fresh session starts
+    from ``base.bundle``; a checkpoint (an interruption, a usage-limit pause) resumes from the build's own
+    ``repo.bundle`` and session snapshot with ``resume_after_limit.md``."""
+    from code0.worker import session as sess
+
+    b = w.build
+    state = checkpoint.read_state(w.storage, w.build_id)
+    resumed = state is not None or w.storage.exists(bundle_key(w.build_id)) or bool(b.after_limit)
+    w.ws = prepare_repo_workspace(b, w.token, w.settings, w.storage, with_bridge=True)
+    plan = rc.get("plan") if isinstance(rc.get("plan"), dict) else {}
+    (w.ws / ".code0" / "plan.md").write_text(render_plan_text(plan, int(rc.get("plan_version") or 0)) + "\n",
+                                             encoding="utf-8")
+    initial = render_change_prompt(b, rc)
+    w.extractor = _ChangeExtractor(resuming=True, workspace=w.ws)
+    w.extractor.quiet_next_init = True
+    if not resumed:
+        w.session_id = None                 # the claim's session id is the plan session's: never resumed here
+        w._ensure_onboarded()
+        w._append(Highlight("stage", CHANGE_STAGE_TITLE, {"stage": "repo_work"}))
+        return initial, "repo_change", None, initial
+    sid = (state or {}).get("claude_session_id") or b.claude_session_id
+    w.session_id = sid
+    if b.after_limit:
+        wip.fetch(w.ws, w.storage, w.build_id)
+        wip.restore(w.ws)
+    session_ok = checkpoint.restore_session(w.ws, w.storage, w.build_id, sid) or (
+        claude_session.valid_session_id(sid) and claude_session.find_transcript(sid, w.ws) is not None)
+    w._ensure_onboarded()
+    seen = w.api.events_since(0)
+    w.extractor = _ChangeExtractor(resuming=True, workspace=w.ws)
+    w.extractor.seed(seen)
+    w.extractor.quiet_next_init = True
+    w.extractor.resume_reason = "Resumed"
+    w._limit_fallbacks = sess._trailing_untimed_pauses(seen)
+    commits = checkpoint.commit_log(w.ws)
+    if not b.after_limit:       # after a limit the service wrote the "resumed" row at the re-dispatch
+        n = len([ln for ln in commits.splitlines() if ln and not ln.startswith("(")])
+        w._append(Highlight("resumed", "Resumed from checkpoint",
+                            {"from": "checkpoint", "session": session_ok, "commits": n,
+                             "attempt": w._resume_attempts}))
+    after = prompts.render("resume_after_limit")
+    fresh = f"{initial}\n\n{after}"
+    if session_ok and sid:
+        return after, "resume", sid, fresh
+    return fresh, "repo_change", None, fresh
+
+
+def _test_highlight(w: BuildWorker, run: TestRun, *, fixing: bool) -> None:
+    from code0.worker.highlights import redact_command
+
+    detail: dict[str, Any] = {k: getattr(run, k) for k in ("passed", "failed", "errors") if getattr(run, k) is not None}
+    if run.command:
+        detail["command"] = redact_command(run.command)[:200]
+    if run.status == "passed":
+        n = run.passed
+        w._append(Highlight("gate_pass", f"Tests passed ({n})" if n else "The repository's tests passed", detail))
+    elif run.status == "failed":
+        bad = (run.failed or 0) + (run.errors or 0)
+        what = f" ({bad} of {bad + (run.passed or 0)})" if bad else ""
+        w._append(Highlight("gate_fail", f"Tests failed{what}" + (" — code0 is fixing them" if fixing else ""),
+                            detail))
+    else:
+        w._append(Highlight("note", f"The tests weren't run: {run.note or run.status}", detail))
+
+
+def _run_repo_tests(w: BuildWorker, command: str | None, *, fixing_left: bool) -> TestRun:
+    if not command:
+        rule = detect(w.ws).rule
+        return TestRun(command=None, status="none", note=rule)
+    run = run_tests(w.ws, command, env=repo_command_env(w), should_stop=w._should_stop)
+    _test_highlight(w, run, fixing=fixing_left and run.status == "failed")
+    return run
+
+
+def _shots(w: BuildWorker, plan: RepoPlan | None, base_sha: str) -> tuple[list[ShotPair], str | None]:
+    """Before/after screenshots of the plan's pages (``screens.capture``) uploaded as
+    ``builds/<id>/shots/{before,after}-<n>.png`` → ``(pairs, shots_note)``; never raises."""
+    if plan is None or (not plan.ui_change and not plan.pages):
+        return [], "This change doesn't touch anything a person sees."
+    if not plan.app_command:
+        return [], "The plan didn't say how to start the app, so code0 couldn't take screenshots."
+    if not plan.pages:
+        return [], "The plan listed no pages to screenshot."
+    w._append(Highlight("stage", SHOTS_STAGE_TITLE, {"stage": "repo_shots"}))
+    out_dir = w.ws / ".code0" / "shots"
+    shutil.rmtree(out_dir, ignore_errors=True)
+    try:
+        pairs, note = screens.capture(w.ws, base_sha, list(plan.pages), plan.app_command, out_dir,
+                                      env=repo_command_env(w))
+    except Exception:  # noqa: BLE001 — screenshots never fail a change
+        log.warning("capture_crashed", extra={"build_id": w.build_id}, exc_info=True)
+        return [], "code0 couldn't take screenshots."
+    shots: list[ShotPair] = []
+    for n, before, after in pairs:
+        keys = (f"builds/{w.build_id}/shots/before-{n}.png", f"builds/{w.build_id}/shots/after-{n}.png")
+        try:
+            w.storage.put_file(keys[0], before)
+            w.storage.put_file(keys[1], after)
+        except (StorageError, OSError):
+            log.warning("shot_upload_failed", extra={"build_id": w.build_id, "n": n}, exc_info=True)
+            note = note or "Some screenshots couldn't be saved."
+            continue
+        page = plan.pages[n - 1]
+        shots.append(ShotPair(label=page.label, path=page.path, before_key=keys[0], after_key=keys[1]))
+    return shots, note
+
+
+def _post_result(w: BuildWorker, result: RepoResult) -> None:
+    """``POST …/repo-result``; "The work wasn't saved yet." (409) → checkpoint again (forced) and retry."""
+    attempt = 0
+    while True:
+        try:
+            w.api.repo_result(result.model_dump(mode="json"))
+            return
+        except ApiRejected as e:
+            if e.status != 409 or attempt >= RESULT_RETRIES:
+                raise
+            attempt += 1
+            log.warning("repo_result_not_saved", extra={"build_id": w.build_id, "attempt": attempt})
+            w._final_checkpoint(force=True)
+
+
+def run_change(w: BuildWorker) -> str:
+    """The change session (module doc). → the build's final status from this worker's view (``publishing``
+    once the result is stored)."""
+    from code0.worker.session import _Stop
+
+    rc = w.build.repo_change or {}
+    base_sha, branch = str(rc.get("base_sha") or ""), str(rc.get("branch") or f"code0/{w.build_id}")
+    plan: RepoPlan | None = None
+    if isinstance(rc.get("plan"), dict):
+        try:
+            plan = RepoPlan.model_validate(rc["plan"])
+        except Exception:  # noqa: BLE001 — the service validated it; a drifted schema is not fatal here
+            plan = None
+    command = rc.get("test_command") or None
+    prompt, kind, resume_id, fresh = _start_change(w, rc)
+    w.checkpointer = Checkpointer(w.ws, w.build_id, w.storage, w._state, on_bundle=w._register_checkpoint)
+    fresh_fallback = resume_id is not None
+    transient = 0
+    rounds = 0
+    summary_text: str | None = None
+
+    while True:
+        out = _change_session(w, prompt, resume_id, kind)
+        if fresh_fallback:
+            fresh_fallback = False
+            if out.kind == "error" and not out.result.init_event:
+                w._append(Highlight("note", "Couldn't reopen the Claude session — continuing in a new one",
+                                    {"from": "checkpoint"}))
+                prompt, kind, resume_id = fresh, "repo_change", None
+                continue
+        resume_id = out.result.session_id or w.session_id or resume_id
+        if out.kind == "stopped":
+            return w._stopped()
+        if out.kind == "usage_limit":
+            assert out.signal is not None
+            return w.pause_and_exit(out.signal, w._limit_fallbacks)
+        if out.kind == "transient":
+            if transient >= MAX_TRANSIENT:
+                return w._fail(FailureKind.transient_exhausted)
+            transient += 1
+            w._transients = transient
+            delay = TRANSIENT_BASE_S * 2 ** transient
+            w._append(Highlight("note", f"Claude's service is busy — retrying in {max(1, round(delay / 60))} min",
+                                {"retry": transient}))
+            if w.wait(delay):
+                raise _Stop
+            w.extractor.resume_reason = "Resumed after a Claude service error"
+            prompt, kind = ((prompts.render("resume_after_limit"), "resume") if resume_id else (fresh, "repo_change"))
+            continue
+        if out.kind != "success":
+            failure = failures.classify(out.result)
+            return w._fail(failure.kind, reason=failure.reason, extra_tail=out.result.stderr_tail)
+
+        # -- the session says it is done: commit what it left, check there is something, run the tests ------
+        try:
+            _commit_leftovers(w, branch)
+        except Exception:  # noqa: BLE001 — a branch the session left in a state git refuses to leave
+            log.error("change_branch_unusable", extra={"build_id": w.build_id}, exc_info=True)
+            return w._fail(FailureKind.internal, reason="code0 couldn't get back onto the change branch.")
+        if _commits_since(w.ws, base_sha, branch) == 0:
+            return w._fail(FailureKind.no_changes)
+        text = str(out.result.result_event.get("result") or "")
+        summary_text = extract_summary(text) or summary_text
+        w._append(Highlight("stage", TEST_STAGE_TITLE, {"stage": "repo_test"}))
+        tests = _run_repo_tests(w, command, fixing_left=rounds < MAX_FIX_ROUNDS)
+        if w._should_stop():
+            return w._stopped()
+        if tests.status == "failed" and rounds < MAX_FIX_ROUNDS and resume_id:
+            rounds += 1
+            w._append(Highlight("note", f"Tests failed — asking the agent to fix them ({rounds} of {MAX_FIX_ROUNDS})",
+                                {"repair": rounds}))
+            w.extractor.resume_reason = "Resumed to fix the tests"
+            w._append(Highlight("stage", CHANGE_STAGE_TITLE, {"stage": "repo_work"}))
+            prompt = prompts.render("repo_tests_failed", command=command or "", round=rounds,
+                                    tail=strip_user_tags(tests.tail or ""))
+            kind = "repo_fix"
+            continue
+        break
+
+    # -- screenshots, the final checkpoint, the result -------------------------------------------------------
+    shots, shots_note = _shots(w, plan, base_sha)
+    if w._should_stop():
+        return w._stopped()
+    w._final_checkpoint(force=True)
+    head = git(w.ws, "rev-parse", f"refs/heads/{branch}").stdout.strip()
+    summary = (summary_text or (plan.summary if plan is not None else "") or "code0 made the change.")[:SUMMARY_MAX]
+    result = RepoResult(head_sha=head, summary=summary, risks=_risks(summary_text or ""), tests=tests,
+                        shots=shots, shots_note=shots_note)
+    w._flush_log()
+    w._flush_events()
+    _post_result(w, result)
+    log.info("repo_result_posted", extra={"build_id": w.build_id, "tests": tests.status, "shots": len(shots),
+                                          "fix_rounds": rounds})
+    w._ended.set()      # the service retired the token and freed the slot: nothing more to send
+    return "publishing"

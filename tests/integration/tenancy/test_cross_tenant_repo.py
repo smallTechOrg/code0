@@ -119,7 +119,25 @@ async def test_repo_plan_refuses_another_builds_token(repo_world, client, snap):
     assert _rc(w.A.planning.id) == before_rc
 
 
+async def test_repo_result_refuses_another_builds_token(repo_world, client, snap):
+    w = repo_world
+    body = {"result": {"head_sha": "a" * 40, "summary": "x", "tests": {"status": "none"}}}
+    before_rc, before_b = _rc(w.A.planning.id), snap(w.A.planning.id)
+    for token in (w.B.planning_token, w.B.token, "tok-nothing", ""):
+        r = await client.post(f"/internal/builds/{w.A.planning.id}/repo-result", json=body,
+                              headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 401, (token, r.text)
+    assert (await client.post(f"/internal/builds/{w.A.planning.id}/repo-result", json=body)).status_code == 401
+    assert _rc(w.A.planning.id) == before_rc and snap(w.A.planning.id) == before_b
+    # a build's own token reaches the route — and a plan session's token is refused there (next_session plan)
+    r = await client.post(f"/internal/builds/{w.B.planning.id}/repo-result", json=body,
+                          headers={"Authorization": f"Bearer {w.B.planning_token}"})
+    assert r.status_code == 409 and r.json()["error"]["detail"]["reason"] == "not_change_session"
+    assert _rc(w.A.planning.id) == before_rc
+
+
 async def test_the_matrix_lists_the_new_routes(matrix):
     for key in ("POST /api/changes", "POST /api/builds/{build_id}/plan/approve",
-                "POST /api/builds/{build_id}/plan/revise", "POST /internal/builds/{build_id}/repo-plan"):
+                "POST /api/builds/{build_id}/plan/revise", "POST /internal/builds/{build_id}/repo-plan",
+                "POST /internal/builds/{build_id}/repo-result"):
         assert matrix[key].file == "test_cross_tenant_repo.py"
