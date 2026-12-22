@@ -752,15 +752,15 @@ else from `base.bundle`; `git checkout -B code0/<id>` at the bundle's `code0/<id
 
 | field | rule |
 |---|---|
-| `summary` | 10–300 chars, one line |
+| `summary` | 10–300 chars, one line (whitespace/newlines are collapsed and an over-long summary is clipped to 300 with “…”, not refused) |
 | `approach` | 20–4000 chars, plain text, newlines allowed |
-| `files` | 1–50 × `{path, change: add\|modify\|delete, why ≤ 300}`; `path` relative, ≤ 300, no `..`/leading `/`/backslash/NUL, not under `.github/workflows/` (the plan may not propose workflow edits) and not under `.code0/` |
-| `risks` | 0–10 × ≤ 300 chars |
-| `questions` | 0–5 × ≤ 300 chars (things the editor should settle before approving; answered through "Ask for changes") |
+| `files` | 1–50 × `{path, change: add\|modify\|delete, why ≤ 300}` (obvious synonyms are mapped: create/new → add, update/edit/change → modify, remove → delete; an over-long `why` is clipped); `path` relative, ≤ 300, no `..`/leading `/`/backslash/NUL, not under `.github/workflows/` (the plan may not propose workflow edits) and not under `.code0/` |
+| `risks` | 0–10 × ≤ 300 chars (extra items dropped, long ones clipped) |
+| `questions` | 0–5 × ≤ 300 chars, extra dropped / long clipped (things the editor should settle before approving; answered through "Ask for changes") |
 | `test_command` | ≤ 300 chars, one line, or null (null + `detected.command` set → the detected one is used) |
 | `test_reason` | ≤ 300 chars: why this command (or why none) |
 | `ui_change` | bool |
-| `pages` | 0–5 × `{path: starts with "/", ≤ 200, no whitespace; label ≤ 80, optional — defaults to the path}` (a bare `"/path"` string is accepted as `{path}`); must be empty when `app_command` is null |
+| `pages` | 0–5 × `{path: starts with "/", ≤ 200, no whitespace; label ≤ 80, optional — defaults to the path}` (a bare `"/path"` string is accepted as `{path}`); allowed with `app_command` null — screenshots are then skipped with a note |
 | `app_command` | ≤ 300 chars, one line, or null: how to start the app so it serves on `127.0.0.1:$PORT` |
 | `mock_html` | ≤ 60 000 chars or null; **required** when `ui_change` (a self-contained static page: inline CSS, no scripts, no external URLs) |
 

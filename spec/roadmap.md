@@ -1919,7 +1919,7 @@ must be green. **Never merged by the build** (PENDING-HUMAN).
    exist; `downgrade` removes them and the column (a seeded `repo_change` build and its events are deleted
    first); `upgrade` again succeeds; the expand-only checker passes on `0007`.
 2. `RepoPlan` accepts the spec/agent.md example; refuses: 0 or 51 files, a `../x` / `/etc/x` / `a\b` /
-   `.github/workflows/ci.yml` / `.code0/x` path, a page without a leading `/`, pages with `app_command` null,
+   `.github/workflows/ci.yml` / `.code0/x` path, a page without a leading `/`,
    `ui_change` true with `mock_html` null, a 60 001-char mock, extra keys, a two-line `test_command`.
    `extract_plan`: markers win over a fence; the last marker pair wins; a fence alone works; garbage → `(None,
    errors)` with ≤ 10 errors of ≤ 200 chars. `extract_summary` returns the text between its markers (≤ 1500)

@@ -64,24 +64,35 @@ def test_file_count_bounds():
 @pytest.mark.parametrize("bad", [
     {"pages": [{"path": "home", "label": "Home"}], "app_command": "x"},          # no leading /
     {"pages": [{"path": "/a b", "label": "x"}], "app_command": "x"},            # whitespace
-    {"pages": [{"path": "/", "label": "Home"}], "app_command": None},            # pages need app_command
     {"ui_change": True, "mock_html": None},                                      # mock required
     {"ui_change": True, "mock_html": "x" * 60_001},
     {"mock_html": "x" * 60_001},
     {"test_command": "npm ci\nnpm test"},
     {"app_command": "a\nb"},
     {"summary": "short"},
-    {"summary": "line one is long enough\nline two"},
     {"approach": "too short"},
-    {"risks": ["r"] * 11},
-    {"risks": ["x" * 301]},
-    {"questions": ["q"] * 6},
     {"unexpected": 1},
     {"ui_change": "yes"},
 ])
 def test_invalid_plans_are_refused(bad):
     with pytest.raises(ValidationError):
         RepoPlan.model_validate(plan(**bad))
+
+
+def test_format_slips_seen_live_are_normalised_not_refused():
+    # b_ehdkvhjd7y (2026-12-22): a long summary, "change": "create", and pages with no app_command.
+    p = RepoPlan.model_validate(plan(
+        summary="word " * 100, ui_change=True, mock_html="<html></html>",
+        files=[{"path": "a.html", "change": "create", "why": "w" * 400},
+               {"path": "b.py", "change": "Update", "why": "x"},
+               {"path": "c.py", "change": "remove", "why": "x"}],
+        risks=["r" * 400] * 12, questions=["q"] * 7, pages=["/replies"], app_command=None))
+    assert len(p.summary) == 300 and p.summary.endswith("…") and "\n" not in p.summary
+    assert [f.change for f in p.files] == ["add", "modify", "delete"] and len(p.files[0].why) == 300
+    assert len(p.risks) == 10 and all(len(r) == 300 for r in p.risks) and len(p.questions) == 5
+    assert p.pages == [PlanPage(path="/replies", label="/replies")] and p.app_command is None
+    wrapped = RepoPlan.model_validate(plan(summary="line one is long enough\nline two"))
+    assert wrapped.summary == "line one is long enough line two"
 
 
 def test_a_60000_char_mock_is_accepted():

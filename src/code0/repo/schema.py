@@ -38,10 +38,35 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+_CHANGE_ALIASES = {
+    "add": "add", "added": "add", "create": "add", "created": "add", "new": "add",
+    "modify": "modify", "modified": "modify", "update": "modify", "updated": "modify", "edit": "modify",
+    "edited": "modify", "change": "modify", "changed": "modify",
+    "delete": "delete", "deleted": "delete", "remove": "delete", "removed": "delete",
+}
+
+
+def _clip_text(v: object, n: int) -> object:
+    """Prose fields are clipped, not refused: a real plan failed only because its summary ran long."""
+    return v if not isinstance(v, str) or len(v) <= n else v[: n - 1].rstrip() + "…"
+
+
 class PlanFile(_Strict):
     path: str = Field(min_length=1, max_length=300)
     change: Literal["add", "modify", "delete"]
     why: str = Field(max_length=300)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lenient(cls, v: object) -> object:
+        # Real models write "create"/"update"/"remove"; map the obvious synonyms instead of failing the plan.
+        if isinstance(v, dict):
+            v = dict(v)
+            c = v.get("change")
+            if isinstance(c, str):
+                v["change"] = _CHANGE_ALIASES.get(c.strip().lower(), c)
+            v["why"] = _clip_text(v.get("why", ""), 300)
+        return v
 
     @field_validator("path")
     @classmethod
@@ -103,6 +128,24 @@ class RepoPlan(_Strict):
     app_command: str | None = Field(default=None, max_length=300)
     mock_html: str | None = Field(default=None, max_length=MOCK_HTML_MAX)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _lenient(cls, v: object) -> object:
+        # Format slips in prose (a long or wrapped summary, a long risk) are fixed here, not bounced back to
+        # the model: a live build (b_ehdkvhjd7y) failed plan_invalid on exactly these.
+        if not isinstance(v, dict):
+            return v
+        v = dict(v)
+        if isinstance(v.get("summary"), str):
+            v["summary"] = _clip_text(" ".join(v["summary"].split()), 300)
+        v["approach"] = _clip_text(v.get("approach"), 4000)
+        v["test_reason"] = _clip_text(v.get("test_reason", ""), 300)
+        for key, most in (("risks", 10), ("questions", 5)):
+            items = v.get(key)
+            if isinstance(items, list):
+                v[key] = [_clip_text(x, 300) for x in items[:most]]
+        return v
+
     @field_validator("summary")
     @classmethod
     def _summary_line(cls, v: str) -> str:
@@ -128,8 +171,6 @@ class RepoPlan(_Strict):
 
     @model_validator(mode="after")
     def _check(self) -> RepoPlan:
-        if self.pages and self.app_command is None:
-            raise ValueError("pages must be empty when app_command is null")
         if self.ui_change and self.mock_html is None:
             raise ValueError("mock_html is required when ui_change is true")
         return self
