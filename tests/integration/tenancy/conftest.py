@@ -124,6 +124,10 @@ CROSS_TENANT_MATRIX: dict[str, Case] = {
     "mcp:list_builds": Case(MCP, "test_list_builds_is_the_identitys_tenant_only"),
     "mcp:get_build": Case(MCP, "test_get_build_of_another_tenant_is_no_such_build"),
     "mcp:start_build": Case(MCP, "test_start_build_runs_in_the_identitys_tenant"),
+    # Round 2 R4 (R4-B)
+    "mcp:start_repo_change": Case(MCP, "test_start_repo_change_runs_in_the_identitys_tenant_and_repo_scope"),
+    "mcp:approve_repo_change": Case(MCP, "test_approve_repo_change_of_another_tenant_is_no_such_change"),
+    "mcp:publish_repo_change": Case(MCP, "test_publish_repo_change_of_another_tenant_is_no_such_change"),
 }
 
 
@@ -395,6 +399,7 @@ signer = Z.signer
 mcp_on = Z.mcp_on
 mcp_app = Z.mcp_app
 zer0 = Z.zer0
+mcp_github_world = Z.github_world   # R4-B: signer + fake exchange + fake GitHub behind MCP identities
 all_logs = Z.all_logs
 text_of = Z.text_of
 auth_lines = Z.auth_lines

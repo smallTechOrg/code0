@@ -1,6 +1,6 @@
 """A fake Zer0 token-exchange endpoint (zer0 identity.md C.1/C.5; spec/api.md -> "Zer0 token exchange").
 
-``FakeZer0Exchange(client_id="code0", client_secret=..., github=<FakeGitHub|url>, issuer=None)``:
+``FakeZer0Exchange(client_id="code0", client_secret=..., github=<FakeGitHub|url>, issuer=None, signer=None)``:
 
 - ``POST /oauth2/token`` for the token-exchange grant only (an authorization-code request -> 400
   ``unsupported_grant_type``); ``client_secret_basic`` (``urlenc(id):urlenc(secret)``), else 401
@@ -8,6 +8,11 @@
 - Exchange 1 (``subject_token_type`` jwt -> a delegation ``z0d_...``, ``expires_in`` 43200): the ID token is
   verified with the attached ``FakeIssuer``'s key (``nonce`` present, no ``typ``, ``aud`` = the client;
   each ``jti`` once -> ``invalid_grant`` "The subject token has already been exchanged.").
+- Exchange 1 with an MCP identity (R4-B; ``signer=<FakeZer0Signer>``): a ``subject_token`` whose ``typ`` is
+  ``zer0-identity`` is verified with the signer's key (no ``nonce``, ``aud`` = the client, unexpired); a
+  ``linked`` claim that is not true, or a ``slack:`` subject -> 400 ``invalid_grant`` "This Slack account is not
+  linked to Zer0."; each ``jti`` once; the delegation lives ``identity_ttl_s`` (default 1800); the request is
+  recorded with ``subject_kind`` ``identity``.
 - Exchange 2 (delegation -> a GitHub installation token ``ghs_fake_<tenant>_<n>_<random>``, registered with
   the fake GitHub as (org, permissions per Zer0's scope mapping)): the subject is a ``z0d_...`` this fake
   minted or, with ``accept_dev`` (default), ``dev:<tenant>:<sub>``.
@@ -74,11 +79,13 @@ def _scope_permissions(scopes) -> dict[str, str]:
 
 class FakeZer0Exchange:
     def __init__(self, client_id: str = "code0", client_secret: str = "fake-zer0-exchange-secret",
-                 github: Any = None, issuer: Any = None) -> None:
+                 github: Any = None, issuer: Any = None, signer: Any = None) -> None:
         self.client_id = client_id
         self.client_secret = client_secret
         self.github = github            # a FakeGitHub (in-process) or a base URL (separate process)
         self.issuer = issuer            # a FakeIssuer (its key verifies ID tokens)
+        self.signer = signer            # a FakeZer0Signer (its key verifies MCP identities)
+        self.identity_ttl_s = 1800
         self.accept_dev = True
         self.connected: dict[str, str] = {}
         self.link_scopes: dict[str, set[str]] = {}
@@ -186,6 +193,8 @@ class FakeZer0Exchange:
     def _issuer_url(self) -> str:
         if self.issuer is not None:
             return self.issuer.url
+        if self.signer is not None:
+            return self.signer.url
         return self.url if self._server is not None else "https://zer0.example"
 
     def handle_token(self, authorization: str, form: dict[str, str], *, query: str = "",
@@ -236,6 +245,9 @@ class FakeZer0Exchange:
         if form.get("requested_token_type") != TYPE_DELEGATION or form.get("audience") or form.get("scope"):
             return self._done(rec, "invalid_request", self._err(
                 400, "invalid_request", "audience is not allowed when requesting a delegation"))
+        if self.signer is not None and self._is_identity(form.get("subject_token", "")):
+            rec["subject_kind"] = "identity"
+            return self._delegate_identity(rec, form)
         claims = self._verify_id_token(form.get("subject_token", ""))
         if claims is None:
             return self._done(rec, "invalid_grant", self._err(
@@ -255,6 +267,42 @@ class FakeZer0Exchange:
         token = self.make_delegation(str(claims.get("tenant")), str(claims.get("sub")))
         return self._done(rec, "ok", (200, {"access_token": token, "issued_token_type": TYPE_DELEGATION,
                                             "token_type": "N_A", "expires_in": DELEGATION_TTL}, {}))
+
+    @staticmethod
+    def _is_identity(token: str) -> bool:
+        try:
+            return jwt.decode(token, options={"verify_signature": False}).get("typ") == "zer0-identity"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _delegate_identity(self, rec: dict, form: dict[str, str]):
+        invalid = self._err(400, "invalid_grant", "The subject token is invalid or has expired.")
+        try:
+            jwk = self.signer.jwks()["keys"][0]
+            key = RSAAlgorithm.from_jwk(json.dumps(jwk))
+            claims = jwt.decode(form.get("subject_token", ""), key, algorithms=["RS256"],
+                                audience=self.client_id, issuer=self.signer.url, leeway=60,
+                                options={"require": ["iss", "aud", "sub", "exp", "iat", "jti"]})
+        except Exception:  # noqa: BLE001
+            return self._done(rec, "invalid_grant", invalid)
+        if claims.get("typ") != "zer0-identity" or "nonce" in claims:
+            return self._done(rec, "invalid_grant", invalid)
+        rec["tenant"] = claims.get("tenant")
+        sub = str(claims.get("sub"))
+        if claims.get("linked") is not True or sub.startswith("slack:"):
+            return self._done(rec, "invalid_grant", self._err(
+                400, "invalid_grant", "This Slack account is not linked to Zer0."))
+        jti = claims.get("jti")
+        with self._lock:
+            again = isinstance(jti, str) and jti in self._seen_jti
+            if isinstance(jti, str):
+                self._seen_jti.add(jti)
+        if again:
+            return self._done(rec, "invalid_grant", self._err(
+                400, "invalid_grant", "The subject token has already been exchanged."))
+        token = self.make_delegation(str(claims.get("tenant")), sub, expires_in=self.identity_ttl_s)
+        return self._done(rec, "ok", (200, {"access_token": token, "issued_token_type": TYPE_DELEGATION,
+                                            "token_type": "N_A", "expires_in": self.identity_ttl_s}, {}))
 
     def _verify_id_token(self, token: str) -> dict[str, Any] | None:
         if self.issuer is None:

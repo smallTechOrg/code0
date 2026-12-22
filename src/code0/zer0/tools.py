@@ -1,4 +1,5 @@
-"""The three tools code0 offers Zer0 (spec/api.md → "Zer0 MCP surface"; spec/capabilities/zer0-agent.md).
+"""The tools code0 offers Zer0 (spec/api.md → "Zer0 MCP surface", "Round 2 R4 — Zer0 MCP tools";
+spec/capabilities/zer0-agent.md).
 
 Every call first verifies ``X-Zer0-Identity`` (``identity.verify_identity``) and logs one
 ``event=auth`` line (``sub``, ``tenant``, ``tool``, ``decision``; never the token). Every refusal is
@@ -12,6 +13,11 @@ a tool result with ``isError: true`` and one plain sentence — never a JSON-RPC
   without a Claude login (``claude.policy.require_login``'s 409 sentence). Creates the build
   like the web form's "Just build it": ``skip_intake``, ``notify = true``, ``origin = 'mcp'``,
   ``created_by`` = the user keyed by (``tenant``, ``sub``), created if absent.
+
+- ``start_repo_change``, ``approve_repo_change``, ``publish_repo_change`` (editor; R4-B, ``repo_tools.py``) — repo
+  changes as the signed-in person: start a change, approve its plan version through a Zer0 Confirm, open its pull
+  request. Their handlers receive the raw identity header (``_identify`` returns it too) for a possible delegation
+  exchange; it is never logged or stored.
 
 Results are one human sentence + a JSON block (and the same data as ``structuredContent``). They never
 carry the idea's transcript, prompts, logs, output tails or any secret.
@@ -55,6 +61,7 @@ from code0.errors import AppError
 from code0.logging import get_logger
 
 from . import identity as ident
+from . import repo_tools
 
 log = get_logger("code0.zer0")
 
@@ -186,14 +193,17 @@ def _header(ctx: Context | None) -> str | None:
     return value
 
 
-async def _identify(env: ToolEnv, ctx: Context | None, tool: str) -> ident.Zer0Identity:
+async def _identify(env: ToolEnv, ctx: Context | None, tool: str) -> tuple[ident.Zer0Identity, str | None]:
+    """The verified identity and the raw header it came from (held only for this call — a GitHub-using tool may
+    exchange it for a delegation; never logged or stored)."""
     settings = env.settings()
+    raw = _header(ctx)
     try:
-        who = await ident.verify_identity(_header(ctx), settings, env.oidc(settings))
+        who = await ident.verify_identity(raw, settings, env.oidc(settings))
     except ident.IdentityRefused as exc:
         _auth_log(tool, exc.decision, sub=exc.sub, tenant=exc.tenant)
         raise _Refused(exc.reason, exc.decision) from None
-    return who
+    return who, raw
 
 
 def _role_at_least(who: ident.Zer0Identity, role: Role) -> bool:
@@ -359,7 +369,7 @@ def make_tools(env: ToolEnv) -> dict[str, Callable[..., Any]]:
                           limit: Any = None) -> CallToolResult:
         tool = "list_builds"
         try:
-            who = await _identify(env, ctx, tool)
+            who, _raw = await _identify(env, ctx, tool)
             if not _role_at_least(who, Role.viewer):
                 _auth_log(tool, "no_role", sub=who.sub, tenant=who.tenant)
                 return error_result(ident.NO_ROLE)
@@ -383,7 +393,7 @@ def make_tools(env: ToolEnv) -> dict[str, Callable[..., Any]]:
     async def get_build(ctx: Context, build_id: Any = None) -> CallToolResult:
         tool = "get_build"
         try:
-            who = await _identify(env, ctx, tool)
+            who, _raw = await _identify(env, ctx, tool)
             if not _role_at_least(who, Role.viewer):
                 _auth_log(tool, "no_role", sub=who.sub, tenant=who.tenant)
                 return error_result(ident.NO_ROLE)
@@ -408,7 +418,7 @@ def make_tools(env: ToolEnv) -> dict[str, Callable[..., Any]]:
     async def start_build(ctx: Context, idea: Any = None, scope: Any = None) -> CallToolResult:
         tool = "start_build"
         try:
-            who = await _identify(env, ctx, tool)
+            who, _raw = await _identify(env, ctx, tool)
         except _Refused as exc:
             return error_result(exc.reason)
         if not who.linked:
@@ -447,7 +457,8 @@ def make_tools(env: ToolEnv) -> dict[str, Callable[..., Any]]:
                     "needs you or finishes.")
         return ok_result(sentence, out, out)
 
-    return {"list_builds": list_builds, "get_build": get_build, "start_build": start_build}
+    return {"list_builds": list_builds, "get_build": get_build, "start_build": start_build,
+            **repo_tools.make_repo_tools(env)}
 
 
 TOOL_SPECS: dict[str, dict[str, Any]] = {
@@ -458,11 +469,12 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
     "start_build": {"description": START_DESCRIPTION, "schema": START_SCHEMA,
                     "annotations": ToolAnnotations(title="Start a code0 build", read_only_hint=False,
                                                    destructive_hint=False, idempotent_hint=False)},
+    **repo_tools.TOOL_SPECS,
 }
 
 
 def build_mcp_server(env: ToolEnv):
-    """An ``MCPServer`` with the three tools (untyped parameters + explicit input schemas)."""
+    """An ``MCPServer`` with the tools (untyped parameters + explicit input schemas)."""
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.tools import Tool
 

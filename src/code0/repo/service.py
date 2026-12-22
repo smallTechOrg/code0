@@ -197,7 +197,8 @@ def _insert(session: Session, user: User, info, result: clone.CloneResult, build
             notify: bool | None, origin: str) -> Build:
     now = utcnow()
     chosen = bool(user.notify_default) if notify is None else bool(notify)
-    user.notify_default = chosen
+    if origin == "web":     # R4-B: a Slack-started change never rewrites the person's web default
+        user.notify_default = chosen
     build = Build(
         id=build_id, tenant=user.tenant, created_by=user.id, idea=request, scope="phase1", skip_intake=True,
         title=make_title(info.full_name, request), status=BuildStatus.queued.value,

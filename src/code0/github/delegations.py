@@ -34,6 +34,7 @@ log = get_logger("code0.github.delegations")
 
 HKDF_INFO = b"code0 zer0 delegation v1"
 PRUNE_AFTER = timedelta(hours=24)
+MIN_LEFT = timedelta(minutes=10)    # a stored delegation with less left is not trusted for a new call (R4-B)
 
 
 def _fernet(settings: Settings | None = None) -> Fernet:
@@ -107,6 +108,33 @@ def exchange_at_sign_in(id_token: str, user: User, settings: Settings) -> None:
     except Exception as exc:  # noqa: BLE001 — sign-in must never fail because of this
         log.warning("zer0_exchange", extra={"kind": "delegation", "tenant": user.tenant, "sub": user.sub,
                                             "decision": "error", "error": type(exc).__name__})
+
+
+def ensure_for_identity(session: Session, user: User, raw_identity: str,
+                        settings: Settings | None = None) -> Delegation:
+    """A delegation for ``user`` on an MCP call (spec/architecture.md → "GitHub for a person on MCP").
+
+    The stored one when it has more than 10 minutes left (a web sign-in's 12 h); else this call's
+    ``X-Zer0-Identity`` exchanged for a 30-minute delegation (``source="identity"``), stored only when there is
+    no row or it outlives the stored one — a short identity delegation never replaces a longer-lived row.
+    Zer0 refusing the identity (an unlinked person, a reused ``jti``) is ``GitHubAccessError(no_delegation)``
+    and the stored row is kept. The raw identity is never logged or stored."""
+    if settings is None:
+        from code0.config import get_settings
+
+        settings = get_settings()
+    now = utcnow()
+    current = load(session, user)
+    if current is not None and current.expires_at - now > MIN_LEFT:
+        return current
+    if not is_configured(settings):
+        raise access_error("not_configured")
+    fresh = shared_exchange(settings).delegate(raw_identity, tenant=user.tenant, sub=user.sub,
+                                               source="identity")
+    row = session.get(Zer0Delegation, user.id)
+    if row is None or row.tenant != user.tenant or fresh.expires_at > row.expires_at:
+        save(session, user, fresh)
+    return fresh
 
 
 def prune(session: Session, now: datetime | None = None) -> int:

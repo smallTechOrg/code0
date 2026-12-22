@@ -321,17 +321,18 @@ async def test_the_plan_notification_names_the_summary_and_never_sets_a_deadline
         assert [x.kind for x in rows] == ["needs_you"]
         n = outbox.compose(s, rows[0], s.get(Build, b.id))
     assert n.title == "code0 needs your approval: acme-org/greeter: heading"
-    assert n.text == (f"{rt.VALID_PLAN['summary']} Open code0 to approve the plan or ask for changes — "
-                      "code0 never approves a plan by itself.")
+    assert n.text == (f"{rt.VALID_PLAN['summary']} (plan version 1, 2 files). Approve it in code0 or tell Zer0 "
+                      f'"approve code0 plan {b.id}" — code0 never approves a plan by itself.')
     assert n.deadline_at is None and n.url.endswith(f"/b/{b.id}")
 
 
 def test_plan_message_text_is_clipped_and_plain():
     from code0.notify import messages
 
-    title, text = messages.plan_ready("t" * 400, "line one\n\x00line two " + "w" * 400)
+    title, text = messages.plan_ready("t" * 400, "line one\n\x00line two " + "w" * 400, version=2, files=3,
+                                      build_id="b_aaaaaaaaaa")
     assert title.startswith("code0 needs your approval: ") and len(title) <= messages.TITLE_MAX
-    assert "\n" not in text.split(" Open code0")[0] and len(text.split(" Open code0")[0]) <= 300
+    assert "\n" not in text.split(" (plan version")[0] and len(text.split(" (plan version")[0]) <= 300
     assert text.endswith("code0 never approves a plan by itself.")
 
 

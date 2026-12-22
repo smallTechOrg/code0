@@ -246,7 +246,7 @@ def _run_locked(build_id: str, user_id, deadline: float) -> PublishOutcome:
         except _Cancelled:
             return PublishOutcome("cancelled", CANCELLED)
         except GitHubAccessError as e:
-            return _record_error(snap.build_id, e.message)
+            return _record_error(snap.build_id, e.message, needs_someone=e.reason == "no_delegation")
     finally:
         close = getattr(client, "close", None)
         if close is not None:
@@ -646,13 +646,26 @@ def _first_attempt(s, build: Build):
     return ev or build.updated_at or utcnow()
 
 
+def _asked_for_help(s, build_id: str) -> bool:
+    return s.execute(select(Event.seq).where(
+        Event.build_id == build_id, Event.kind == EventKind.needs_you.value,
+        Event.detail["publish"].astext == "true").limit(1)).first() is not None
+
+
 def next_delay(attempts: int) -> timedelta:
     """Backoff after ``attempts`` failed tries: 1, 2, 5, 10, 30 minutes, then every 60."""
     return timedelta(minutes=BACKOFF_MIN[attempts - 1] if 1 <= attempts <= len(BACKOFF_MIN) else RETRY_EVERY_MIN)
 
 
-def _record_error(build_id: str, message: str) -> PublishOutcome:
-    """``publish_error`` + the next automatic try (none after 24 h of failures); the build stays ``publishing``."""
+NEEDS_SOMEONE_TITLE = "code0 needs someone to open the pull request"
+
+
+def _record_error(build_id: str, message: str, *, needs_someone: bool = False) -> PublishOutcome:
+    """``publish_error`` + the next automatic try (none after 24 h of failures); the build stays ``publishing``.
+
+    R4-B: with ``needs_someone`` (the GitHub reason ``no_delegation`` — the approver's access ran out) one
+    ``needs_you`` event ``{publish: true}`` is appended per change, in this same transaction (it is the Slack
+    notification that asks a person to confirm ``publish_repo_change`` or press Try again)."""
     with session_scope() as s:
         build = lifecycle.lock_build(s, build_id)
         rc = s.get(RepoChange, build_id)
@@ -663,5 +676,7 @@ def _record_error(build_id: str, message: str) -> PublishOutcome:
         rc.publish_attempts = (rc.publish_attempts or 0) + 1
         rc.next_publish_at = (None if now - _first_attempt(s, build) >= RETRY_WINDOW
                               else now + next_delay(rc.publish_attempts))
+        if needs_someone and not _asked_for_help(s, build_id):
+            events.append(s, build_id, EventKind.needs_you, NEEDS_SOMEONE_TITLE, {"publish": True})
     log.warning("publish_error", extra={"build_id": build_id, "problem": message})
     return PublishOutcome("error", message)

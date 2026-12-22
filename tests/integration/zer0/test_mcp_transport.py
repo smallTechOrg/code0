@@ -129,7 +129,8 @@ async def test_raw_tools_call_identity_failure_is_a_tool_result_not_a_jsonrpc_er
 
 async def test_tools_list_is_unfiltered_with_annotations_and_schemas(zer0):
     tools = {t.name: t for t in await zer0.list_tools()}       # no identity header at all
-    assert set(tools) == {"list_builds", "get_build", "start_build"}
+    assert set(tools) == {"list_builds", "get_build", "start_build", "start_repo_change",
+                          "approve_repo_change", "publish_repo_change"}
     assert tools["list_builds"].annotations.read_only_hint is True
     assert tools["get_build"].annotations.read_only_hint is True
     assert tools["start_build"].annotations.read_only_hint is not True   # Zer0 asks to confirm

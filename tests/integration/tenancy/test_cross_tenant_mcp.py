@@ -88,3 +88,79 @@ async def test_start_build_runs_in_the_identitys_tenant(zer0, signer, world, all
     assert lines and all(r.tenant == "acme" for r in lines)
     assert all(r.tenant in ("acme", "smalltech") for r in auth_lines(all_logs))
     assert {r.sub for r in auth_lines(all_logs) if r.tenant == "acme"} >= {sub}
+
+
+# ---- Round 2 R4 (R4-B): the repo-change tools ----------------------------------------------------------------
+
+REQUEST = "Change the home page heading to Hello, code0"
+NO_SUCH_CHANGE = "No such change."
+
+
+def _change_row(change_id: str) -> dict:
+    from code0.db.models import RepoChange
+
+    with session_scope() as s:
+        b, rc = s.get(Build, change_id), s.get(RepoChange, change_id)
+        return {"build": {c.key: getattr(b, c.key) for c in Build.__mapper__.column_attrs},
+                "change": {c.key: getattr(rc, c.key) for c in RepoChange.__mapper__.column_attrs}}
+
+
+async def test_start_repo_change_runs_in_the_identitys_tenant_and_repo_scope(zer0, mcp_github_world, all_logs):
+    w = mcp_github_world
+    sub = "u_acme_changer_000001"
+    acme = w.signer.mint_identity(sub=sub, tenant="acme", role="editor")
+    result = await zer0.call("start_repo_change", {"repo": "acme-org/greeter", "request": REQUEST}, identity=acme)
+    assert result.is_error is False, text_of(result)
+    with session_scope() as s:
+        build = s.get(Build, result.structured_content["change_id"])
+        creator = s.get(User, build.created_by)
+        assert build.tenant == "acme" and (creator.tenant, creator.sub) == ("acme", sub)
+    # another team's repo, by full name or by a bare name: refused like an unknown repo, nothing cloned
+    others = []
+    for repo in ("smallTechOrg/app", "acme-org/nothing-here"):
+        r = await zer0.call("start_repo_change", {"repo": repo, "request": REQUEST},
+                            identity=w.signer.mint_identity(sub=sub, tenant="acme", role="editor"))
+        assert (r.is_error, text_of(r)) == (True, "Repo not found in your team's GitHub.")
+        others.append(r.model_dump_json())
+    assert len(set(others)) == 1
+    assert not any("git-upload-pack" in req[1] and "smallTechOrg" in req[1] for req in w.github.requests)
+    with session_scope() as s:
+        assert [b.tenant for b in s.execute(select(Build)).scalars()] == ["acme"]
+    lines = [r for r in auth_lines(all_logs) if r.tool == "start_repo_change"]
+    assert lines and all(r.tenant == "acme" for r in lines)
+
+
+async def _acme_change(zer0, w) -> str:
+    started = await zer0.call("start_repo_change", {"repo": "acme-org/greeter", "request": REQUEST},
+                              identity=w.signer.mint_identity(sub="u_acme_owner_0000001", tenant="acme",
+                                                              role="editor"))
+    assert started.is_error is False, text_of(started)
+    return started.structured_content["change_id"]
+
+
+async def test_approve_repo_change_of_another_tenant_is_no_such_change(zer0, mcp_github_world):
+    w = mcp_github_world
+    cid = await _acme_change(zer0, w)
+    before = _change_row(cid)
+    smalltech = lambda sub: w.signer.mint_identity(sub=sub, tenant="smalltech", role="editor")   # noqa: E731
+    foreign = await zer0.call("approve_repo_change", {"change_id": cid, "plan_version": 1},
+                              identity=smalltech("u_st_editor_0000001"))
+    unknown = await zer0.call("approve_repo_change", {"change_id": "b_zzzzzzzzzz", "plan_version": 1},
+                              identity=smalltech("u_st_editor_0000002"))
+    assert (foreign.is_error, text_of(foreign)) == (True, NO_SUCH_CHANGE)
+    assert foreign.model_dump_json() == unknown.model_dump_json()           # byte-identical to an unknown id
+    assert _change_row(cid) == before
+    assert not any(r["scope"] == "github:code.write" for r in w.exchange.requests)
+
+
+async def test_publish_repo_change_of_another_tenant_is_no_such_change(zer0, mcp_github_world):
+    w = mcp_github_world
+    cid = await _acme_change(zer0, w)
+    before = _change_row(cid)
+    smalltech = lambda sub: w.signer.mint_identity(sub=sub, tenant="smalltech", role="editor")   # noqa: E731
+    foreign = await zer0.call("publish_repo_change", {"change_id": cid}, identity=smalltech("u_st_editor_0000003"))
+    unknown = await zer0.call("publish_repo_change", {"change_id": "b_zzzzzzzzzz"},
+                              identity=smalltech("u_st_editor_0000004"))
+    assert (foreign.is_error, text_of(foreign)) == (True, NO_SUCH_CHANGE)
+    assert foreign.model_dump_json() == unknown.model_dump_json()
+    assert _change_row(cid) == before and w.github.pushes == []

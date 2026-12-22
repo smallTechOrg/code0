@@ -154,3 +154,49 @@ def text_of(result) -> str:
 
 def auth_lines(caplog) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.name == "code0.zer0" and r.getMessage() == "auth"]
+
+
+# ---- R4-B: Zer0's GitHub exchange + a fake GitHub behind the MCP identities ---------------------------------
+
+ACME_REPO = "acme-org/greeter"
+OTHER_REPO = "smallTechOrg/app"
+EXCHANGE_SECRET = "fake-zer0-exchange-secret-r4b"
+
+
+@pytest.fixture
+def github_world(signer, mcp_on, fake_github, monkeypatch):
+    """The signer with an attached fake exchange (its key verifies identity subjects), a fake GitHub seeded with
+    ``acme-org/greeter`` (from ``tests/fixtures/repo_pyapp``) and ``smallTechOrg/app``, connections ``acme →
+    acme-org`` and ``smalltech → smallTechOrg``, and settings wired like R3-C's ``fake_exchange`` (the signer is
+    the issuer, so ``/oauth2/token`` reaches the exchange). Identities: ``signer.mint_identity(...)``."""
+    from types import SimpleNamespace
+
+    from code0.config import reset_settings
+    from code0.github import access
+
+    exchange = _load_fixture("fake_zer0_exchange.py", "code0_tests_fake_zer0_exchange").FakeZer0Exchange(
+        client_id="code0", client_secret=EXCHANGE_SECRET, github=fake_github, signer=signer)
+    signer.exchange = exchange
+    exchange.connected.update({"acme": "acme-org", "smalltech": "smallTechOrg"})
+    fake_github.seed_repo(ACME_REPO, FIXTURES / "repo_pyapp")
+    fake_github.seed_repo(OTHER_REPO, FIXTURES / "repo_pyapp")
+    fake_github.exchange = exchange
+    monkeypatch.setenv("CODE0_ZER0_CLIENT_SECRET", EXCHANGE_SECRET)
+    reset_settings()
+    access.reset_caches()
+    try:
+        yield SimpleNamespace(github=fake_github, exchange=exchange, signer=signer, repo=ACME_REPO,
+                              other_repo=OTHER_REPO)
+    finally:
+        access.set_access(None)
+        access.reset_caches()
+        reset_settings()
+
+
+def _load_fixture(filename: str, name: str):
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, FIXTURES / filename)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]

@@ -12,18 +12,28 @@ Zer0's claims: ``iss``, ``aud`` (= the agent, ``code0``), ``sub``, ``email``, ``
 - ``mint_unlinked(...)`` — Zer0's token for an unlinked Slack user: ``sub = slack:<team>:<user>``,
   ``linked: false``, no ``email``, ``slack_email`` for display;
 - ``rotate_key()`` — a new key + kid; the JWKS then publishes only the new key;
-- counters ``jwks_fetches`` / ``discovery_fetches``.
+- counters ``jwks_fetches`` / ``discovery_fetches``;
+- (R4-B) ``exchange=<FakeZer0Exchange>`` (or ``signer.exchange = …``): ``POST /oauth2/token`` is forwarded to it,
+  as ``fake_issuer.py`` does, so one URL is both the issuer and the token endpoint; a test-only
+  ``GET /_fake/identity?tenant=&role=&sub=&linked=`` (127.0.0.1) answers ``{"identity": <a fresh token>}``.
+  CLI: ``python tests/fixtures/fake_zer0_signer.py --port 0 --client-secret S --exchange-github-url URL
+  --connect acme=acme-org [--connect …]`` starts the signer with an attached ``FakeZer0Exchange`` and prints
+  ``FAKE_ZER0_URL=http://127.0.0.1:<port>``.
 """
 
 from __future__ import annotations
 
+import argparse
+import importlib.util
 import json
 import secrets
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -38,9 +48,11 @@ def other_key():
 
 
 class FakeZer0Signer:
-    def __init__(self, agent: str = AGENT, tenant: str = TENANT) -> None:
+    def __init__(self, agent: str = AGENT, tenant: str = TENANT, exchange: Any = None,
+                 port: int = 0) -> None:
         self.agent = agent
         self.tenant = tenant
+        self.exchange = exchange     # an optional FakeZer0Exchange: token-exchange POSTs go to it
         self.key = other_key()
         self.kid = "zer0-" + secrets.token_hex(4)
         self.jwks_fetches = 0
@@ -48,7 +60,7 @@ class FakeZer0Signer:
         # Tests: serve this JSON body as the discovery document instead (e.g. a malformed array).
         self.discovery_override: Any = None
         self._lock = threading.Lock()
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self._server = ThreadingHTTPServer(("127.0.0.1", port), self._handler())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._stopped = False
 
@@ -150,6 +162,76 @@ class FakeZer0Signer:
                 if path == "/.well-known/jwks.json":
                     signer.jwks_fetches += 1
                     return self._json(200, signer.jwks())
+                if path == "/_fake/identity" and self.client_address[0] == "127.0.0.1":
+                    q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                    overrides: dict[str, Any] = {}
+                    if q.get("tenant"):
+                        overrides["tenant"] = q["tenant"]
+                    if q.get("sub"):
+                        overrides["sub"] = q["sub"]
+                    if "linked" in q:
+                        overrides["linked"] = q["linked"].lower() == "true"
+                    token = signer.mint_identity(role=q.get("role") or "editor", **overrides)
+                    return self._json(200, {"identity": token})
                 return self._json(404, {"error": "not_found"})
 
+            def do_POST(self) -> None:  # noqa: N802
+                parts = urlsplit(self.path)
+                if parts.path != "/oauth2/token" or signer.exchange is None:
+                    return self._json(404, {"error": "not_found"})
+                length = int(self.headers.get("Content-Length") or 0)
+                form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
+                status, body, headers = signer.exchange.handle_token(
+                    self.headers.get("Authorization", ""), form, query=parts.query,
+                    content_type=self.headers.get("Content-Type", ""))
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
+
         return Handler
+
+
+def _load_exchange_module():
+    name = "code0_tests_fake_zer0_exchange"
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("fake_zer0_exchange.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="fake Zer0 (identity signer + token exchange) for code0 tests")
+    ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--client-id", default=AGENT)
+    ap.add_argument("--client-secret", required=True)
+    ap.add_argument("--exchange-github-url", default=None)
+    ap.add_argument("--connect", action="append", default=[], metavar="tenant=org")
+    args = ap.parse_args(argv)
+    signer = FakeZer0Signer(agent=args.client_id, port=args.port)
+    exchange = _load_exchange_module().FakeZer0Exchange(
+        args.client_id, args.client_secret, github=args.exchange_github_url, signer=signer)
+    for spec in args.connect:
+        tenant, _, org = spec.partition("=")
+        exchange.connected[tenant] = org
+    signer.exchange = exchange
+    signer.start()
+    print(f"FAKE_ZER0_URL={signer.url}", flush=True)
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        signer.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

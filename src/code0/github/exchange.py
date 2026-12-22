@@ -22,7 +22,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -123,12 +123,13 @@ class Zer0Exchange:
 
     # ---- public -----------------------------------------------------------------------------------
 
-    def delegate(self, id_token: str, *, tenant: str | None = None,
-                 sub: str | None = None) -> Delegation:
-        """Exchange 1: a person's ID token → a Zer0 delegation."""
+    def delegate(self, id_token: str, *, tenant: str | None = None, sub: str | None = None,
+                 source: Literal["id_token", "identity"] = "id_token") -> Delegation:
+        """Exchange 1: a person's ID token (``source="id_token"``, 12 h) or an MCP identity
+        (``source="identity"``, 30 min; R4-B) → a Zer0 delegation. ``source`` is logged."""
         form = {"grant_type": GRANT_TOKEN_EXCHANGE, "subject_token": id_token,
                 "subject_token_type": TYPE_JWT, "requested_token_type": TYPE_DELEGATION}
-        body = self._exchange("delegation", form, tenant=tenant, sub=sub, scope=None)
+        body = self._exchange("delegation", form, tenant=tenant, sub=sub, scope=None, source=source)
         token, expires_in = self._token_and_ttl(body)
         return Delegation(token=token, expires_at=_utcnow() + timedelta(seconds=expires_in))
 
@@ -158,10 +159,13 @@ class Zer0Exchange:
         return token, expires_in
 
     def _note(self, kind: str, tenant: str | None, sub: str | None, scope: str | None,
-              decision: str, error: str | None, started: float | None) -> None:
+              decision: str, error: str | None, started: float | None, source: str | None = None) -> None:
         ms = int((time.monotonic() - started) * 1000) if started is not None else None
-        log.info("zer0_exchange", extra={"kind": kind, "tenant": tenant, "sub": sub, "scope": scope,
-                                         "decision": decision, "error": error, "ms": ms})
+        extra = {"kind": kind, "tenant": tenant, "sub": sub, "scope": scope,
+                 "decision": decision, "error": error, "ms": ms}
+        if source is not None:
+            extra["source"] = source
+        log.info("zer0_exchange", extra=extra)
 
     def _client(self, timeout: float) -> httpx.Client:
         return httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False,
@@ -207,7 +211,7 @@ class Zer0Exchange:
         return doc["token_endpoint"]
 
     def _exchange(self, kind: str, form: dict[str, str], *, tenant: str | None, sub: str | None,
-                  scope: str | None) -> dict[str, Any]:
+                  scope: str | None, source: str | None = None) -> dict[str, Any]:
         if not is_configured(self.settings):
             raise access_error("not_configured")
         started = time.monotonic()
@@ -220,18 +224,18 @@ class Zer0Exchange:
                     client, "POST", endpoint, data=form, timeout=remaining,
                     headers={"Authorization": self._basic(), "Accept": "application/json"})
         except GitHubAccessError as err:
-            self._note(kind, tenant, sub, scope, "error", err.reason, started)
+            self._note(kind, tenant, sub, scope, "error", err.reason, started, source)
             raise
         except (httpx.HTTPError, OSError, ValueError) as exc:
-            self._note(kind, tenant, sub, scope, "error", type(exc).__name__, started)
+            self._note(kind, tenant, sub, scope, "error", type(exc).__name__, started, source)
             raise access_error("unavailable") from None
         if status == 200 and body is not None:
-            self._note(kind, tenant, sub, scope, "ok", None, started)
+            self._note(kind, tenant, sub, scope, "ok", None, started, source)
             return body
         err = self._map_error(status, body)
         self._note(kind, tenant, sub, scope, "error",
                    (body or {}).get("error") if isinstance((body or {}).get("error"), str)
-                   else f"http_{status}", started)
+                   else f"http_{status}", started, source)
         if status == 401:
             log.error("zer0_exchange_unauthorized", extra={"kind": kind, "status": status})
         raise err
